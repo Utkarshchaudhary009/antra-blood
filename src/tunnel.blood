@@ -1,0 +1,541 @@
+namespace antra.tunnel
+
+pub struct TunnelConfig {
+    pub api_base: str
+    pub slot: str
+    pub local_port: u16
+    pub token: str
+    pub github_token: str
+    pub run_id: str
+    pub repo: str
+    pub workflow: str
+    pub dispatch_ref: str
+    pub dispatch: bool
+    pub cloudflared: str
+    pub log_path: str
+    pub url_file: str
+    pub attempts: u64
+    pub poll_ms: u64
+    pub polls: u64
+    pub backoff_seconds: u64
+    pub local_attempts: u64
+    pub verify_attempts: u64
+    pub verify_interval_seconds: u64
+    pub iterations: u64
+    pub keepalive_seconds: u64
+    pub dead_threshold: u64
+}
+
+pub enum PostOutcome {
+    Published { status: u16 },
+    Skipped,
+    Failed { status: Option<u16>, reason: str },
+}
+
+pub fn default_config() -> TunnelConfig {
+    TunnelConfig {
+        api_base: "https://tubelens-neon.vercel.app",
+        slot: "afterlife",
+        local_port: 8080u16,
+        token: "",
+        github_token: "",
+        run_id: "0",
+        repo: "",
+        workflow: "afterlife-tunnel.yml",
+        dispatch_ref: "main",
+        dispatch: true,
+        cloudflared: "cloudflared",
+        log_path: "/tmp/cloudflared.log",
+        url_file: "tunnel-url.txt",
+        attempts: 6u64,
+        poll_ms: 2000u64,
+        polls: 45u64,
+        backoff_seconds: 30u64,
+        local_attempts: 60u64,
+        verify_attempts: 20u64,
+        verify_interval_seconds: 5u64,
+        iterations: 10u64,
+        keepalive_seconds: 1770u64,
+        dead_threshold: 3u64,
+    }
+}
+
+pub fn extract_tunnel_url(log_text: str) -> Option<str> {
+    let needle: str = "https://"
+    let suffix: str = ".trycloudflare.com"
+    let n: u64 = log_text.len()
+    let i: u64 = 0u64
+    while i + needle.len() < n {
+        if log_text[i..i + needle.len()] == needle {
+            let start: u64 = i
+            let host_start: u64 = i + needle.len()
+            let j: u64 = host_start
+            while j < n {
+                let b: u8 = log_text.byte(j)
+                let ok: bool = (b >= 97u8 && b <= 122u8)
+                    || (b >= 65u8 && b <= 90u8)
+                    || (b >= 48u8 && b <= 57u8)
+                    || b == 45u8
+                    || b == 46u8
+                if !ok { break }
+                j += 1u64
+            }
+            let host: str = log_text[host_start..j]
+            if host.len() > suffix.len() && host[host.len() - suffix.len()..host.len()] == suffix {
+                let head: str = host[..host.len() - suffix.len()]
+                if head.len() > 0u64 && head.byte(0u64) != 45u8 && head.byte(0u64) != 46u8 {
+                    return .Some(log_text[start..j].clone())
+                }
+            }
+            i = j
+        } else {
+            i += 1u64
+        }
+    }
+    .None
+}
+
+pub fn has_throttle(log_text: str) -> bool {
+    log_text.contains("status 429")
+        || log_text.contains("status code: 429")
+        || log_text.contains("429 Too Many Requests")
+}
+
+pub fn publish_payload(slot: str, url: str, run_id: str) -> str {
+    let o: std.json.ObjectBuilder = antra.jsonutil.obj()
+    antra.jsonutil.put_str(mut o, "name", slot)
+    antra.jsonutil.put_str(mut o, "url", url)
+    antra.jsonutil.put_str(mut o, "runId", run_id)
+    std.json.encode(antra.jsonutil.finish(move o))
+}
+
+pub fn dispatch_payload(ref_name: str) -> str {
+    let o: std.json.ObjectBuilder = antra.jsonutil.obj()
+    antra.jsonutil.put_str(mut o, "ref", ref_name)
+    std.json.encode(antra.jsonutil.finish(move o))
+}
+
+fn trim_slash(base: str) -> str {
+    let out: str = base.trim()
+    while out.len() > 0u64 && out.byte(out.len() - 1u64) == 47u8 {
+        out = out[..out.len() - 1u64].clone()
+    }
+    out
+}
+
+fn timeout_default() -> http.ClientTimeout {
+    http.ClientTimeout { connect_ms: 10_000u64, headers_ms: 30_000u64, total_ms: 30_000u64, idle_ms: 10_000u64 }
+}
+
+fn timeout_health() -> http.ClientTimeout {
+    http.ClientTimeout { connect_ms: 5_000u64, headers_ms: 10_000u64, total_ms: 15_000u64, idle_ms: 10_000u64 }
+}
+
+fn post_bearer_json(url: str, token: str, payload: str) -> PostOutcome needs { http.Client } {
+    let built: Option<http.ClientRequest> = try {
+        .Some(http.ClientRequest.post(url).with_bearer(token)?.with_json_body(payload).with_timeout(timeout_default()))
+    } catch {
+        http.InvalidHeader.EmptyName => .None,
+        http.InvalidHeader.BadNameByte { .. } => .None,
+        http.InvalidHeader.BadValueByte { .. } => .None,
+        http.InvalidHeader.EmptyBearerToken => .None,
+    }
+    let req: http.ClientRequest = match built {
+        .Some(v) => v,
+        .None => return .Failed { status: .None, reason: "invalid bearer token" },
+    }
+    let status: Option<u16> = try {
+        let resp: http.ClientResponse = http.Client.execute(req)?
+        .Some(resp.status)
+    } catch {
+        http.ClientError.Request { .. } => .None,
+        http.ClientError.Response { .. } => .None,
+    }
+    match status {
+        .Some(code) => {
+            if code >= 200u16 && code < 300u16 {
+                .Published { status: code }
+            } else {
+                .Failed { status: .Some(code), reason: "HTTP ${code}" }
+            }
+        },
+        .None => .Failed { status: .None, reason: "request failed" },
+    }
+}
+
+pub fn publish_url(config: TunnelConfig, url: str) -> PostOutcome needs { http.Client } {
+    if config.token.len() == 0u64 { return .Skipped }
+    let endpoint: str = "${trim_slash(config.api_base)}/api/v1/tunnel-url"
+    let payload: str = publish_payload(config.slot, url, config.run_id)
+    post_bearer_json(endpoint, config.token, payload)
+}
+
+pub fn dispatch_next(config: TunnelConfig) -> PostOutcome needs { http.Client } {
+    if !config.dispatch || config.repo.len() == 0u64 || config.github_token.len() == 0u64 {
+        return .Skipped
+    }
+    let endpoint: str = "https://api.github.com/repos/${config.repo}/actions/workflows/${config.workflow}/dispatches"
+    post_bearer_json(endpoint, config.github_token, dispatch_payload(config.dispatch_ref))
+}
+
+pub fn health_ok(base_url: str) -> bool needs { http.Client } {
+    let req: http.ClientRequest = http.ClientRequest.get("${trim_slash(base_url)}/health").with_timeout(timeout_health())
+    try {
+        let resp: http.ClientResponse = http.Client.execute(req)?
+        resp.status >= 200u16 && resp.status < 300u16
+    } catch {
+        http.ClientError.Request { .. } => false,
+        http.ClientError.Response { .. } => false,
+    }
+}
+
+fn local_base(config: TunnelConfig) -> str {
+    "http://127.0.0.1:${config.local_port}"
+}
+
+fn note(msg: str) needs { std.sys.Stdio } {
+    std.sys.Stdio.write_out("${msg}\n") ?? ()
+}
+
+fn sleep_ms(ms: u64) needs { std.sys.Clock } {
+    std.sys.Clock.sleep(std.time.millis(ms.to_i64()))
+}
+
+fn sleep_seconds(seconds: u64) needs { std.sys.Clock } {
+    if seconds > 0u64 { std.sys.Clock.sleep(std.time.seconds(seconds.to_i64())) }
+}
+
+fn read_log(config: TunnelConfig) -> str needs { std.sys.Fs, std.sys.Stdio } {
+    try {
+        std.sys.Fs.read_text(config.log_path)?
+    } catch {
+        std.sys.IoError { .. } => {
+            note("could not read cloudflared log ${config.log_path}; treating it as empty.")
+            ""
+        },
+        std.Malformed { .. } => {
+            note("cloudflared log ${config.log_path} is not valid UTF-8; treating it as empty.")
+            ""
+        },
+    }
+}
+
+fn spawn_cloudflared(config: TunnelConfig) -> std.Result<u32, std.sys.IoError> needs { std.sys.Process } {
+    let cmd: std.sys.Command = std.sys.command(config.cloudflared)
+    std.sys.arg(mut cmd, "tunnel")
+    std.sys.arg(mut cmd, "--url")
+    std.sys.arg(mut cmd, "${local_base(config)}")
+    std.sys.arg(mut cmd, "--no-autoupdate")
+    let file_stream: std.sys.Stream = std.sys.Stream.File { path: config.log_path.clone(), append: false }
+    let opts: std.sys.SpawnOptions = std.sys.SpawnOptions {
+        stdin: std.sys.StdinMode.Null,
+        stdout: file_stream,
+        stderr: std.sys.Stream.MergeStdout,
+        own_group: true,
+        reset_sigpipe: false,
+        detached: true,
+    }
+    let child: std.sys.IoChild = try {
+        std.sys.spawn_io(cmd, opts)?
+    } catch {
+        std.sys.IoError { .. } => return .Err(std.sys.IoError {
+            kind: std.sys.IoKind.Other { code: 1 },
+            path: config.cloudflared.clone(),
+        }),
+    }
+    match child.detach() {
+        .Ok(pid) => .Ok(pid),
+        .Err(std.sys.IoDetachError { child, error }) => {
+            std.sys.IoChild.abort(child)
+            .Err(error)
+        },
+    }
+}
+
+fn stop_child(pid: u32) needs { std.sys.Process, std.sys.Stdio } {
+    if pid == 0u32 { return () }
+    try {
+        std.sys.Process.kill(pid.to_u64(), 15)?
+    } catch {
+        std.os.Errno { .. } => note("cloudflared process ${pid} was already gone when asked to stop."),
+    }
+}
+
+fn wait_for_url(config: TunnelConfig) -> Option<str> needs { std.sys.Fs, std.sys.Clock, std.sys.Stdio } {
+    let i: u64 = 0u64
+    while i < config.polls {
+        let log_text: str = read_log(config)
+        match extract_tunnel_url(log_text) {
+            .Some(url) => return .Some(url),
+            .None => (),
+        }
+        if has_throttle(log_text) { return .None }
+        sleep_ms(config.poll_ms)
+        i += 1u64
+    }
+    .None
+}
+
+fn acquire_tunnel(config: TunnelConfig) -> Option<(str, u32)> needs { std.sys.Process, std.sys.Fs, std.sys.Clock, std.sys.Stdio, std.sys.Env } {
+    let attempt: u64 = 1u64
+    while attempt <= config.attempts {
+        let spawned: std.Result<u32, std.sys.IoError> = spawn_cloudflared(config)
+        let pid: u32 = match spawned {
+            .Ok(p) => p,
+            .Err(_) => {
+                note("cloudflared failed to start on attempt ${attempt}/${config.attempts}.")
+                0u32
+            },
+        }
+        if pid != 0u32 {
+            match wait_for_url(config) {
+                .Some(url) => return .Some((url, pid)),
+                .None => {
+                    stop_child(pid)
+                    note("attempt ${attempt}/${config.attempts} failed to produce a tunnel URL.")
+                },
+            }
+        }
+        if attempt >= config.attempts { return .None }
+        let delay: u64 = config.backoff_seconds * attempt
+        note("backing off ${delay}s before retrying cloudflared...")
+        sleep_seconds(delay)
+        attempt += 1u64
+    }
+    .None
+}
+
+fn wait_local(config: TunnelConfig) -> bool needs { http.Client, std.sys.Clock } {
+    let i: u64 = 0u64
+    while i < config.local_attempts {
+        if health_ok(local_base(config)) { return true }
+        sleep_ms(config.poll_ms)
+        i += 1u64
+    }
+    false
+}
+
+fn verify_public(config: TunnelConfig, url: str) -> bool needs { http.Client, std.sys.Clock, std.sys.Stdio } {
+    let i: u64 = 0u64
+    while i < config.verify_attempts {
+        if health_ok(url) { return true }
+        note("tunnel not ready yet (try ${i + 1u64}/${config.verify_attempts})...")
+        sleep_seconds(config.verify_interval_seconds)
+        i += 1u64
+    }
+    false
+}
+
+pub fn run() -> u8 needs { http.Client, std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Stdio, std.sys.Env } {
+    let config: TunnelConfig = load_config()
+    if !wait_local(config) {
+        note("FAILED: local API at ${local_base(config)}/health did not become ready")
+        return 1u8
+    }
+    note("local API is ready on ${local_base(config)}")
+    let acquired: Option<(str, u32)> = acquire_tunnel(config)
+    let (url, child_pid): (str, u32) = match acquired {
+        .Some(v) => v,
+        .None => {
+            note("FAILED: could not obtain a Cloudflare quick tunnel URL")
+            return 1u8
+        },
+    }
+    note("Tunnel URL: ${url}")
+    if config.url_file.len() > 0u64 {
+        std.sys.write_text(config.url_file, url) ?? ()
+    }
+    if verify_public(config, url) {
+        note("tunnel is ready")
+    } else {
+        note("tunnel readiness probe did not pass before publishing")
+    }
+    match publish_url(config, url) {
+        .Published { status } => note("Published ${url} to the ${config.slot} slot (HTTP ${status})."),
+        .Skipped => note("TUNNEL_UPDATE_TOKEN not set; artifact remains the only pointer."),
+        .Failed { status: _, reason } => note("Publish failed (${reason}); will retry next interval."),
+    }
+    note("Keeping the session alive ~5h; a new run cancels this one and replaces the slot.")
+    let dead: u64 = 0u64
+    let completed: bool = true
+    let i: u64 = 1u64
+    while i <= config.iterations {
+        sleep_seconds(config.keepalive_seconds)
+        if health_ok(local_base(config)) && health_ok(url) {
+            dead = 0u64
+            note("[${i}/${config.iterations}] healthy; keepalive only (no re-publish).")
+        } else {
+            dead += 1u64
+            note("[${i}/${config.iterations}] health check failed (${dead}/${config.dead_threshold}).")
+            if dead >= config.dead_threshold {
+                note("Session looks dead; ending early.")
+                completed = false
+                break
+            }
+        }
+        i += 1u64
+    }
+    stop_child(child_pid)
+    if !completed { return 0u8 }
+    note("4h55m keep-alive window complete; dispatching the next AfterLife tunnel run.")
+    match dispatch_next(config) {
+        .Published { status } => note("Next AfterLife tunnel run dispatched (HTTP ${status}); concurrency will replace this run."),
+        .Skipped => note("Next-run dispatch skipped (missing GH_TOKEN/GITHUB_REPOSITORY or dispatch disabled)."),
+        .Failed { status: _, reason } => note("Next-run dispatch failed (${reason})."),
+    }
+    0u8
+}
+
+fn env_str(name: str, fallback: str) -> str needs { std.sys.Env } {
+    match std.sys.Env.var(name) {
+        .Some(v) => v,
+        .None => fallback,
+    }
+}
+
+fn parse_u64_opt(raw: str) -> Option<u64> {
+    let text: str = raw.trim()
+    if text.len() == 0u64 { return .None }
+    let value: u64 = 0u64
+    for i in 0..text.len() {
+        let b: u8 = text.byte(i)
+        if b < 48u8 || b > 57u8 { return .None }
+        value = value * 10u64 + (b - 48u8).to_u64()
+    }
+    .Some(value)
+}
+
+fn env_u64(name: str, fallback: u64) -> u64 needs { std.sys.Env } {
+    match std.sys.Env.var(name) {
+        .Some(v) => parse_u64_opt(v) ?? fallback,
+        .None => fallback,
+    }
+}
+
+fn env_bool(name: str, fallback: bool) -> bool needs { std.sys.Env } {
+    match std.sys.Env.var(name) {
+        .Some(v) => {
+            let t: str = v.trim().lower()
+            if t == "0" || t == "false" || t == "no" || t == "off" || t == "" { false } else { true }
+        },
+        .None => fallback,
+    }
+}
+
+pub fn load_config() -> TunnelConfig needs { std.sys.Env } {
+    let d: TunnelConfig = default_config()
+    let gh_token: str = env_str("GH_TOKEN", env_str("GITHUB_TOKEN", ""))
+    TunnelConfig {
+        api_base: env_str("API_BASE", d.api_base),
+        slot: env_str("TUNNEL_SLOT", d.slot),
+        local_port: env_u64("LOCAL_PORT", d.local_port.to_u64()).to_u16(),
+        token: env_str("TUNNEL_UPDATE_TOKEN", d.token),
+        github_token: gh_token,
+        run_id: env_str("GITHUB_RUN_ID", d.run_id),
+        repo: env_str("GITHUB_REPOSITORY", d.repo),
+        workflow: env_str("ANTRA_TUNNEL_WORKFLOW", d.workflow),
+        dispatch_ref: env_str("ANTRA_TUNNEL_REF", d.dispatch_ref),
+        dispatch: env_bool("ANTRA_TUNNEL_DISPATCH", d.dispatch),
+        cloudflared: env_str("ANTRA_TUNNEL_CLOUDFLARED", d.cloudflared),
+        log_path: env_str("ANTRA_TUNNEL_LOG_PATH", d.log_path),
+        url_file: env_str("ANTRA_TUNNEL_URL_FILE", d.url_file),
+        attempts: env_u64("ANTRA_TUNNEL_ATTEMPTS", d.attempts),
+        poll_ms: env_u64("ANTRA_TUNNEL_POLL_MS", d.poll_ms),
+        polls: env_u64("ANTRA_TUNNEL_POLLS", d.polls),
+        backoff_seconds: env_u64("ANTRA_TUNNEL_BACKOFF_SECONDS", d.backoff_seconds),
+        local_attempts: env_u64("ANTRA_TUNNEL_LOCAL_ATTEMPTS", d.local_attempts),
+        verify_attempts: env_u64("ANTRA_TUNNEL_VERIFY_ATTEMPTS", d.verify_attempts),
+        verify_interval_seconds: env_u64("ANTRA_TUNNEL_VERIFY_INTERVAL_SECONDS", d.verify_interval_seconds),
+        iterations: env_u64("ANTRA_TUNNEL_ITERATIONS", d.iterations),
+        keepalive_seconds: env_u64("ANTRA_TUNNEL_KEEPALIVE_SECONDS", d.keepalive_seconds),
+        dead_threshold: env_u64("ANTRA_TUNNEL_DEAD_THRESHOLD", d.dead_threshold),
+    }
+}
+
+test "tunnel url extraction ignores non-tunnel links and strips log punctuation" {
+    assert extract_tunnel_url("INF |  https://example.com/health\n") == Option.None
+    let log: str = "INF Requesting new quick Tunnel on trycloudflare.com...\nINF |  https://sharp-blue-river.trycloudflare.com  |\n"
+    assert extract_tunnel_url(log) == Option.Some("https://sharp-blue-river.trycloudflare.com")
+    assert extract_tunnel_url("see (https://a-b.trycloudflare.com), ok") == Option.Some("https://a-b.trycloudflare.com")
+    assert extract_tunnel_url("https://.trycloudflare.com") == Option.None
+    assert extract_tunnel_url("http://a.trycloudflare.com") == Option.None
+}
+
+test "tunnel throttle detection" {
+    assert has_throttle("error: status code: 429 Too Many Requests")
+    assert has_throttle("failed to request quick Tunnel: status 429")
+    assert !has_throttle("INF registered tunnel connection")
+}
+
+test "tunnel payloads are exact JSON with escaped values" {
+    assert publish_payload("afterlife", "https://x.trycloudflare.com", "99")
+        == "{\"name\":\"afterlife\",\"url\":\"https://x.trycloudflare.com\",\"runId\":\"99\"}"
+    assert dispatch_payload("main") == "{\"ref\":\"main\"}"
+}
+
+priv fn stub_config() -> TunnelConfig {
+    let cfg: TunnelConfig = default_config()
+    cfg.api_base = "https://api.test"
+    cfg.token = "update-token"
+    cfg.github_token = "gh-token"
+    cfg.run_id = "123"
+    cfg.repo = "owner/repo"
+    cfg.attempts = 1u64
+    cfg.poll_ms = 0u64
+    cfg.polls = 1u64
+    cfg.backoff_seconds = 0u64
+    cfg.local_attempts = 1u64
+    cfg.verify_attempts = 1u64
+    cfg.verify_interval_seconds = 0u64
+    cfg.iterations = 1u64
+    cfg.keepalive_seconds = 0u64
+    cfg.dead_threshold = 1u64
+    cfg
+}
+
+test "tunnel publish posts bearer JSON to the configured slot" {
+    provide { http.Client.Stub(.empty()) } {
+        http.ClientStubCtrl.on_post("/api/v1/tunnel-url", 202u16, "accepted")
+        let c: TunnelConfig = stub_config()
+        let res: PostOutcome = publish_url(c, "https://x.trycloudflare.com")
+        assert res is PostOutcome.Published { status: 202u16 }
+        let sent: Vec<http.ClientRequest> = http.ClientStubCtrl.requests()
+        assert sent.len() == 1u64
+        assert sent[0u64].method == http.Method.Post
+        assert sent[0u64].url == "https://api.test/api/v1/tunnel-url"
+        assert sent[0u64].headers.get("Authorization") == Option.Some("Bearer update-token")
+        assert sent[0u64].body is http.ClientBody.Json {
+            data: "{\"name\":\"afterlife\",\"url\":\"https://x.trycloudflare.com\",\"runId\":\"123\"}",
+        }
+    }
+}
+
+test "tunnel publish skips without token and reports failures" {
+    provide { http.Client.Stub(.empty()) } {
+        let skipped: TunnelConfig = stub_config()
+        skipped.token = ""
+        assert publish_url(skipped, "https://x.trycloudflare.com") is PostOutcome.Skipped
+
+        http.ClientStubCtrl.on_post("/api/v1/tunnel-url", 500u16, "no")
+        let c: TunnelConfig = stub_config()
+        let res: PostOutcome = publish_url(c, "https://x.trycloudflare.com")
+        assert res is PostOutcome.Failed { status: Option.Some(500u16), .. }
+        assert http.ClientStubCtrl.request_count() == 1u64
+    }
+}
+
+test "tunnel health and dispatch use expected endpoints" {
+    provide { http.Client.Stub(.empty()) } {
+        http.ClientStubCtrl.on_get("/health", 200u16, "ok")
+        http.ClientStubCtrl.on_post("/repos/owner/repo/actions/workflows/afterlife-tunnel.yml/dispatches", 201u16, "")
+        let c: TunnelConfig = stub_config()
+        assert health_ok("https://api.test/")
+        assert dispatch_next(c) is PostOutcome.Published { status: 201u16 }
+        let sent: Vec<http.ClientRequest> = http.ClientStubCtrl.requests()
+        assert sent.len() == 2u64
+        assert sent[0u64].url == "https://api.test/health"
+        assert sent[1u64].url == "https://api.github.com/repos/owner/repo/actions/workflows/afterlife-tunnel.yml/dispatches"
+        assert sent[1u64].headers.get("Authorization") == Option.Some("Bearer gh-token")
+        assert sent[1u64].body is http.ClientBody.Json { data: "{\"ref\":\"main\"}" }
+    }
+}

@@ -42,7 +42,7 @@ fn resolve_port(args: Vec<str>) -> u16 needs { std.sys.Env } {
 }
 
 fn print_usage() needs { std.sys.Stdio } fails { std.sys.IoError } {
-    std.sys.Stdio.write_out("antra ${antra.config.VERSION}\n\nusage:\n  antra serve [--port N]\n  antra version\n")?
+    std.sys.Stdio.write_out("antra ${antra.config.VERSION}\n\nusage:\n  antra serve [--port N]\n  antra tunnel\n  antra version\n")?
 }
 
 pub fn main() -> u8 needs { std.sys.Env, std.sys.Stdio } {
@@ -71,6 +71,15 @@ pub fn main() -> u8 needs { std.sys.Env, std.sys.Stdio } {
                 std.sys.Stdio.eprintln("antra: server failed to start")
                 1
             },
+        }
+    } else if command == "tunnel" {
+        let client_cfg: http.ClientReactorConfig = http.ClientReactorConfig.default()
+            .with_allow_http(true)
+            .with_allow_private_ips(true)
+        provide { std.sys.Host, std.tasks.PoolTasks, http.DnsLookup } {
+            provide { http.Client.Reactor(client_cfg) } {
+                antra.tunnel.run()
+            }
         }
     } else if command == "help" || command == "--help" || command == "-h" {
         try {

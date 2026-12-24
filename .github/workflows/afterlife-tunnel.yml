@@ -1,0 +1,147 @@
+# afterlife-tunnel — keep the Blood-native Antra API reachable at a steady
+# TubeLens URL through a free Cloudflare quick tunnel.
+#
+# Flow: build and run the Blood service on the runner -> expose it with
+# cloudflared -> publish the tunnel root to the `afterlife` slot of
+# POST /api/v1/tunnel-url. The Next.js route /afterlife/* reads that slot and
+# 307-redirects callers to the saved tunnel (subpath + query preserved), so
+# clients use https://tubelens-neon.vercel.app/afterlife/... instead of the
+# random host.
+#
+# The Blood `antra tunnel` command publishes the URL once, then keeps the
+# session alive for ~5h (10 x 29 min keepalive) without re-publishing. A new
+# run starts ~4h55m after the previous one, BEFORE the old job reaches its 5h
+# lifetime, and `concurrency.cancel-in-progress` makes that new run replace
+# (cancel) the old one. Last-writer-wins on the slot means the newest tunnel is
+# served, so there is always an overlap instead of a gap.
+#
+# No Python or Node runtime is installed or used by this workflow.
+name: afterlife-tunnel
+
+on:
+  workflow_dispatch:
+
+# A newer dispatch cancels the previous long-running session and takes over.
+concurrency:
+  group: afterlife-tunnel
+  cancel-in-progress: true
+
+permissions:
+  actions: write
+  contents: read
+
+jobs:
+  tunnel:
+    runs-on: ubuntu-latest
+    timeout-minutes: 350
+    env:
+      ANTRA_LIBRARY_ROOT: ${{ runner.temp }}/afterlife-library
+      ANTRA_ALLOW_WRITES: "0"
+      API_BASE: https://tubelens-neon.vercel.app
+      TUNNEL_SLOT: afterlife
+      LOCAL_PORT: "8080"
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Install cloudflared
+        run: |
+          set -euo pipefail
+          curl -fsSL https://github.com/cloudflare/cloudflared/releases/latest/download/cloudflared-linux-amd64 -o /tmp/cloudflared
+          chmod +x /tmp/cloudflared
+          sudo mv /tmp/cloudflared /usr/local/bin/cloudflared
+          cloudflared --version
+
+      - name: Install Blood
+        run: |
+          set -euo pipefail
+          curl -fsSLO https://github.com/anomalyco/blood/raw/HEAD/tools/install/install.sh
+          sh install.sh
+          rm -f install.sh
+          echo "$HOME/.blood/bin" >> "$GITHUB_PATH"
+          export PATH="$HOME/.blood/bin:$PATH"
+          blood --version
+
+      - name: Build Blood service and tunnel orchestrator
+        run: |
+          set -euo pipefail
+          export PATH="$HOME/.blood/bin:$PATH"
+          blood pkg fetch
+          blood build --release -o /tmp/antra
+          chmod +x /tmp/antra
+          sudo mv /tmp/antra /usr/local/bin/antra
+          antra version
+
+      - name: Start Antra API (127.0.0.1:${{ env.LOCAL_PORT }})
+        run: |
+          set -euo pipefail
+          mkdir -p "$ANTRA_LIBRARY_ROOT"
+          nohup antra serve --port "$LOCAL_PORT" > /tmp/antra.log 2>&1 < /dev/null &
+          for i in $(seq 1 60); do
+            if curl -sf "http://127.0.0.1:$LOCAL_PORT/health" >/dev/null; then
+              echo "antra API is up"
+              curl -s "http://127.0.0.1:$LOCAL_PORT/health"; echo ""
+              exit 0
+            fi
+            sleep 2
+          done
+          echo "antra API did not become ready; log:"
+          cat /tmp/antra.log
+          exit 1
+
+      - name: Start Blood tunnel session
+        env:
+          TUNNEL_UPDATE_TOKEN: ${{ secrets.TUNNEL_UPDATE_TOKEN }}
+          GH_TOKEN: ${{ github.token }}
+          ANTRA_TUNNEL_URL_FILE: tunnel-url.txt
+        run: |
+          set -euo pipefail
+          rm -f tunnel-url.txt /tmp/tunnel.exit /tmp/antra-tunnel.log
+          nohup sh -c 'antra tunnel; code=$?; echo "$code" > /tmp/tunnel.exit' \
+            > /tmp/antra-tunnel.log 2>&1 < /dev/null &
+          echo "$!" > /tmp/tunnel.pid
+          for i in $(seq 1 600); do
+            if [ -s tunnel-url.txt ]; then
+              echo "Tunnel URL: $(cat tunnel-url.txt)"
+              exit 0
+            fi
+            if [ -f /tmp/tunnel.exit ]; then
+              echo "tunnel session exited before producing a URL; log:"
+              cat /tmp/antra-tunnel.log
+              exit "$(cat /tmp/tunnel.exit)"
+            fi
+            sleep 2
+          done
+          echo "timed out waiting for tunnel URL; log:"
+          cat /tmp/antra-tunnel.log
+          exit 1
+
+      - name: Upload tunnel URL (artifact fallback)
+        uses: actions/upload-artifact@v4
+        with:
+          name: afterlife-tunnel-url
+          path: tunnel-url.txt
+          if-no-files-found: error
+          retention-days: 1
+
+      - name: Publish + keep alive status (replaces the previous session)
+        run: |
+          set -euo pipefail
+          while [ ! -f /tmp/tunnel.exit ]; do
+            if ! kill -0 "$(cat /tmp/tunnel.pid)" 2>/dev/null; then
+              sleep 2
+              if [ ! -f /tmp/tunnel.exit ]; then
+                echo "tunnel session process disappeared unexpectedly; log:"
+                cat /tmp/antra-tunnel.log
+                exit 1
+              fi
+              break
+            fi
+            sleep 60
+          done
+          cat /tmp/antra-tunnel.log
+          code="$(cat /tmp/tunnel.exit)"
+          if [ "$code" != "0" ]; then
+            echo "tunnel session exited with status $code"
+            exit "$code"
+          fi
+          echo "tunnel session completed cleanly"

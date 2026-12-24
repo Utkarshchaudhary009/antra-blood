@@ -11,11 +11,11 @@ binary answers HTTP requests. Parity gaps are listed explicitly in the README.
 ## Milestones
 
 - [x] M0: Bootstrap docs, plan, ideas, and decision trail on `main`.
-- [ ] M1: Blood package scaffold (`package.blood` + locked `http` dependency) and config module.
-- [ ] M2: Error envelope, request context (request id, CORS, rate limit) and system routes.
-- [ ] M3: Playlist formats/export/import in Blood.
-- [ ] M4: Jobs manager and job routes.
-- [ ] M5: Native library duplicate/cleanup scans and file stat inspection.
-- [ ] M6: Feature-status engine table + 503 feature_unavailable stubs for ported-later features.
-- [ ] M7: Blood tunnel workflow orchestrator (`antra tunnel`) with tests + GitHub Actions workflow.
+- [x] M1: Blood package scaffold (`package.blood` + locked `http` dependency) and config module.
+- [x] M2: Error envelope, request context (request id, CORS, rate limit) and system routes.
+- [x] M3: Playlist formats/export/import in Blood.
+- [x] M4: Jobs manager and job routes.
+- [x] M5: Native library duplicate/cleanup scans and file stat inspection.
+- [x] M6: Feature-status engine table + 503 feature_unavailable stubs for ported-later features.
+- [x] M7: Blood tunnel workflow orchestrator (`antra tunnel`) with tests + GitHub Actions workflow.
 - [ ] M8: README, parity matrix, live smoke verification, PR, and `main` merge.
