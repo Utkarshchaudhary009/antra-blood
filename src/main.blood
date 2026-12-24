@@ -1,16 +1,87 @@
 namespace antra.main
 
 pub fn usage() -> str {
-    "usage: antra <command> [options]\n\ncommands:\n  serve     start the Antra API server\n  tunnel    run the AfterLife tunnel orchestrator\n  version   print the version\n"
+    "antra ${antra.config.VERSION}\n\nusage:\n  antra serve [--port N]\n  antra tunnel\n  antra version\n  antra help\n"
 }
 
-pub fn run(args: Vec<str>) -> u8 needs { std.sys.Stdio } {
-    let _ = args
+pub fn parse_port(raw: str) -> Option<u16> {
+    let text: str = raw.trim()
+    if text.len() == 0u64 { return .None }
+    let value: u64 = 0u64
+    for i in 0..text.len() {
+        let b: u8 = text.byte(i)
+        if b < 48u8 || b > 57u8 { return .None }
+        value = value * 10u64 + (b - 48u8).to_u64()
+        if value > 65535u64 { return .None }
+    }
+    if value == 0u64 { return .None }
+    .Some(value.to_u16())
+}
+
+pub fn resolve_port(args: Vec<str>) -> u16 needs { std.sys.Env } {
+    let i: u64 = 0u64
+    while i < args.len() {
+        if args[i] == "--port" && i + 1u64 < args.len() {
+            match parse_port(args[i + 1u64]) {
+                .Some(port) => return port,
+                .None => (),
+            }
+        }
+        i += 1u64
+    }
+    match std.sys.Env.var("PORT") {
+        .Some(raw) => match parse_port(raw) {
+            .Some(port) => return port,
+            .None => (),
+        },
+        .None => (),
+    }
+    match std.sys.Env.var("ANTRA_API_PORT") {
+        .Some(raw) => match parse_port(raw) {
+            .Some(port) => return port,
+            .None => (),
+        },
+        .None => (),
+    }
+    8080u16
+}
+
+pub fn run(args: Vec<str>) -> u8 needs { std.sys.Env, std.sys.Stdio } {
+    if args.len() == 0u64 {
+        return write_stdout(usage(), 0u8, 1u8)
+    }
+    let command: str = args[0u64]
+    if command == "version" || command == "--version" {
+        return write_stdout("${antra.config.VERSION}\n", 0u8, 1u8)
+    }
+    if command == "help" || command == "--help" || command == "-h" {
+        return write_stdout(usage(), 0u8, 1u8)
+    }
+    if command == "serve" {
+        if missing_port_value(args) {
+            std.sys.Stdio.eprintln("antra: --port requires a value")
+            std.sys.Stdio.eprintln(usage())
+            return 2u8
+        }
+        let port: u16 = resolve_port(args)
+        std.sys.Stdio.eprintln("antra: serve is not implemented yet (port ${port})")
+        return 1u8
+    }
+    if command == "tunnel" {
+        std.sys.Stdio.eprintln("antra: tunnel is not implemented yet")
+        return 1u8
+    }
+    std.sys.Stdio.eprintln("antra: unknown command '${command}'")
+    std.sys.Stdio.eprintln(usage())
+    2u8
+}
+
+priv fn write_stdout(text: str, success: u8, failure: u8) -> u8 needs { std.sys.Stdio } {
     try {
-        std.sys.Stdio.write_out(usage())?
-        0
+        std.sys.Stdio.write_out(text)?
+        success
     } catch {
-        std.sys.IoError { .. } => 1,
+        std.sys.IoError { .. } => failure,
     }
 }
 
@@ -18,22 +89,168 @@ pub fn main() -> u8 needs { std.sys.Env, std.sys.Stdio } {
     run(std.os.args())
 }
 
-test "prints usage and exits zero without args and with help" {
-    provide { std.sys.Stdio.Capture } {
+priv fn missing_port_value(args: Vec<str>) -> bool {
+    let i: u64 = 0u64
+    while i < args.len() {
+        if args[i] == "--port" {
+            if i + 1u64 >= args.len() { return true }
+            i += 2u64
+        } else {
+            i += 1u64
+        }
+    }
+    false
+}
+
+priv fn one_arg(value: str) -> Vec<str> {
+    let args: Vec<str> = Vec.new()
+    args.push(value.clone())
+    args
+}
+
+priv fn serve_args(port: str) -> Vec<str> {
+    let args: Vec<str> = Vec.new()
+    args.push("serve")
+    args.push("--port")
+    args.push(port.clone())
+    args
+}
+
+test "no args and help forms print usage and exit zero" {
+    provide { std.sys.Env.Test, std.sys.Stdio.Capture } {
         std.sys.Stdio.CaptureControl.clear_stdout()
         assert run(Vec.new()) == 0u8
-        assert std.sys.Stdio.CaptureControl.stdout_text()? == "usage: antra <command> [options]\n\ncommands:\n  serve     start the Antra API server\n  tunnel    run the AfterLife tunnel orchestrator\n  version   print the version\n"
-
-        std.sys.Stdio.CaptureControl.clear_stdout()
-        let help: Vec<str> = Vec.new()
-        help.push("--help")
-        assert run(help) == 0u8
         assert std.sys.Stdio.CaptureControl.stdout_text()? == usage()
+
+        for value in ["help", "--help", "-h"] {
+            std.sys.Stdio.CaptureControl.clear_stdout()
+            assert run(one_arg(value)) == 0u8
+            assert std.sys.Stdio.CaptureControl.stdout_text()? == usage()
+        }
     }
 }
 
-test "returns one when stdout write fails" {
-    provide { std.sys.Stdio.BrokenPipe } {
+test "version forms print version and exit zero" {
+    provide { std.sys.Env.Test, std.sys.Stdio.Capture } {
+        assert run(one_arg("version")) == 0u8
+        assert std.sys.Stdio.CaptureControl.stdout_text()? == "1.0.0\n"
+
+        std.sys.Stdio.CaptureControl.clear_stdout()
+        assert run(one_arg("--version")) == 0u8
+        assert std.sys.Stdio.CaptureControl.stdout_text()? == "1.0.0\n"
+    }
+}
+
+test "unknown command prints error and usage to stderr and exits two" {
+    provide { std.sys.Env.Test, std.sys.Stdio.Capture } {
+        std.sys.Stdio.CaptureControl.clear_stdout()
+        std.sys.Stdio.CaptureControl.clear_stderr()
+        assert run(one_arg("bogus")) == 2u8
+        assert std.sys.Stdio.CaptureControl.stdout_text()? == ""
+        let err: str = std.sys.Stdio.CaptureControl.stderr_text()?
+        assert err.starts_with("antra: unknown command 'bogus'\n")
+        assert err.contains(usage())
+    }
+}
+
+test "trailing --port without a value is a usage error" {
+    provide { std.sys.Env.Test, std.sys.Stdio.Capture } {
+        let args: Vec<str> = Vec.new()
+        args.push("serve")
+        args.push("--port")
+        std.sys.Stdio.CaptureControl.clear_stdout()
+        std.sys.Stdio.CaptureControl.clear_stderr()
+        assert run(args) == 2u8
+        assert std.sys.Stdio.CaptureControl.stdout_text()? == ""
+        let err: str = std.sys.Stdio.CaptureControl.stderr_text()?
+        assert err.starts_with("antra: --port requires a value\n")
+        assert err.contains(usage())
+
+        let later: Vec<str> = Vec.new()
+        later.push("serve")
+        later.push("--port")
+        later.push("9000")
+        later.push("--port")
+        std.sys.Stdio.CaptureControl.clear_stderr()
+        assert run(later) == 2u8
+        assert std.sys.Stdio.CaptureControl.stderr_text()?.starts_with("antra: --port requires a value\n")
+    }
+}
+
+test "serve and tunnel report unavailable and exit one" {
+    provide { std.sys.Env.Test, std.sys.Stdio.Capture } {
+        std.sys.Env.Test.unset("PORT")
+        std.sys.Env.Test.unset("ANTRA_API_PORT")
+        std.sys.Stdio.CaptureControl.clear_stderr()
+        assert run(one_arg("serve")) == 1u8
+        assert std.sys.Stdio.CaptureControl.stderr_text()? == "antra: serve is not implemented yet (port 8080)\n"
+
+        std.sys.Stdio.CaptureControl.clear_stderr()
+        assert run(one_arg("tunnel")) == 1u8
+        assert std.sys.Stdio.CaptureControl.stderr_text()? == "antra: tunnel is not implemented yet\n"
+    }
+}
+
+test "port precedence args then PORT then ANTRA_API_PORT then default" {
+    provide { std.sys.Env.Test } {
+        std.sys.Env.Test.unset("PORT")
+        std.sys.Env.Test.unset("ANTRA_API_PORT")
+        let serve: Vec<str> = Vec.new()
+        serve.push("serve")
+        assert resolve_port(serve) == 8080u16
+
+        std.sys.Env.Test.set("ANTRA_API_PORT", "9001")
+        assert resolve_port(serve) == 9001u16
+        std.sys.Env.Test.set("PORT", "9002")
+        assert resolve_port(serve) == 9002u16
+
+        assert resolve_port(serve_args("9003")) == 9003u16
+        assert resolve_port(serve_args("9003")) != 9002u16
+    }
+}
+
+test "invalid port values fall back through precedence" {
+    provide { std.sys.Env.Test } {
+        std.sys.Env.Test.unset("PORT")
+        std.sys.Env.Test.unset("ANTRA_API_PORT")
+        assert resolve_port(serve_args("")) == 8080u16
+        assert resolve_port(serve_args("abc")) == 8080u16
+        assert resolve_port(serve_args("80x")) == 8080u16
+        assert resolve_port(serve_args("0")) == 8080u16
+        assert resolve_port(serve_args("65536")) == 8080u16
+        assert resolve_port(serve_args("999999999999999999999999")) == 8080u16
+
+        let missing: Vec<str> = Vec.new()
+        missing.push("serve")
+        missing.push("--port")
+        assert resolve_port(missing) == 8080u16
+
+        let serve: Vec<str> = Vec.new()
+        serve.push("serve")
+        std.sys.Env.Test.set("PORT", "0")
+        std.sys.Env.Test.set("ANTRA_API_PORT", "9004")
+        assert resolve_port(serve) == 9004u16
+        assert resolve_port(serve_args("bad")) == 9004u16
+        assert resolve_port(serve_args("7001")) == 7001u16
+
+        std.sys.Env.Test.set("PORT", "99999")
+        std.sys.Env.Test.set("ANTRA_API_PORT", "nope")
+        assert resolve_port(serve) == 8080u16
+    }
+}
+
+test "port boundaries are accepted" {
+    provide { std.sys.Env.Test } {
+        assert resolve_port(serve_args("1")) == 1u16
+        assert resolve_port(serve_args("65535")) == 65535u16
+        assert resolve_port(serve_args(" 0080 ")) == 80u16
+    }
+}
+
+test "write failures return failure codes" {
+    provide { std.sys.Env.Test, std.sys.Stdio.BrokenPipe } {
         assert run(Vec.new()) == 1u8
+        assert run(one_arg("version")) == 1u8
+        assert run(one_arg("bogus")) == 2u8
     }
 }
