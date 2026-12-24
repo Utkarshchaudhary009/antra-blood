@@ -8,14 +8,446 @@ code with unit tests, and a GitHub Actions workflow runs it without Python or No
 `blood check`, `blood lint`, `blood test`, and `blood build` pass, and a live smoke run proves the
 binary answers HTTP requests. Parity gaps are listed explicitly in the README.
 
+## Delivery rules
+
+Every phase below is exactly one PR off up-to-date `main`, small enough to write, review, and merge
+inside one hour. Phases are ordered; do not start a phase until its dependencies are merged.
+
+Mandatory gate for every phase PR:
+
+- Branch from latest `main`; change only the files listed in the phase (plus inline Blood tests in
+  those listed `.blood` files, the checkbox tick, and one `decisions.tsv` row). Tick the phase
+  checkbox in the same PR.
+- `blood check`, `blood lint`, `blood test`, and `blood build` all pass. Paste the exact commands
+  and test counts in the PR body.
+- Every new behavior has a Blood test that asserts observable behavior (CLI exit code, HTTP
+  status, headers, exact JSON shape, emitted file bytes), including at least one error or edge
+  case. No test asserts private helpers.
+- Re-read the diff for: silent error swallowing, unchecked indexes/None, unbounded memory or disk,
+  missing timeouts, path traversal, SSRF, CRLF/header injection, secret leakage in responses or
+  logs, flaky sleeps, and Python/Node runtime creep.
+- No Python or Node runtime is added for the service, scripts, or tests. No secrets in repo,
+  fixtures, logs, or responses; `/api/v1/system/config` never returns credentials.
+- PR body states Problem, Fix, and `Verification: <exact commands and results>`.
+- Target at most ~300 changed lines and ~1 hour. If a phase grows past that, split it into smaller
+  PRs and add the split as new phases before implementation.
+
 ## Milestones
 
 - [x] M0: Bootstrap docs, plan, ideas, and decision trail on `main`.
-- [ ] M1: Blood package scaffold (`package.blood` + locked `http` dependency) and config module.
-- [ ] M2: Error envelope, request context (request id, CORS, rate limit) and system routes.
-- [ ] M3: Playlist formats/export/import in Blood.
+- [ ] M1: Blood package scaffold, config, and CLI.
+- [ ] M2: HTTP core: JSON, errors, request context, CORS, rate limit, system routes.
+- [ ] M3: Playlist formats, export, and import in Blood.
 - [ ] M4: Jobs manager and job routes.
-- [ ] M5: Native library duplicate/cleanup scans and file stat inspection.
-- [ ] M6: Feature-status engine table + 503 feature_unavailable stubs for ported-later features.
-- [ ] M7: Blood tunnel workflow orchestrator (`antra tunnel`) with tests + GitHub Actions workflow.
-- [ ] M8: README, parity matrix, live smoke verification, PR, and `main` merge.
+- [ ] M5: Native library duplicate/cleanup scans and file inspection.
+- [ ] M6: Feature-status table and truthful 503 `feature_unavailable` stubs.
+- [ ] M7: Blood tunnel workflow orchestrator (`antra tunnel`), tests, and GitHub Actions workflow.
+- [ ] M8: README, parity matrix, live smoke verification, and final audit.
+
+## Phase breakdown (one PR per phase)
+
+### M1 — Package scaffold, config, CLI
+
+- [ ] P01: Blood package scaffold.
+  - Scope: `package.blood` with `antra.main.main` entry and locked `http` dependency in
+    `package.lock`; `.gitignore` entries for `.blood/` and `target/`; stub entrypoint that prints
+    usage and exits 0. Files: `package.blood`, `package.lock`, `src/main.blood`, `.gitignore`.
+  - Verify: `blood build` produces the `antra` binary; running it with no args and with `--help`
+    exits 0 and prints usage; package resolves from the lockfile without network.
+
+- [ ] P02: Config module environment parsing.
+  - Scope: `Settings` struct and env helpers for engine path, library root (`~` expanded), writes
+    flag parsing (`1/true/yes/on`), CORS list, rate limit, artwork bytes, timeouts, payload defaults,
+    and artwork host allowlist defaults matching Antra `config.py`. Files: `src/config.blood`.
+  - Verify: unit tests for defaults, empty/whitespace env, boolean variants, invalid ints falling
+    back, comma-list trimming, and `~` expansion; exact default allowlist and limits asserted.
+
+- [ ] P03: CLI command dispatch and port resolution.
+  - Scope: dispatch `serve`, `tunnel`, `version`/`--version`, `help`/`--help`/`-h`; unknown command
+    prints usage to stderr and exits 2; port precedence `--port N` > `PORT` > `ANTRA_API_PORT` >
+    `8080` with range validation and invalid-value fallback. Files: `src/main.blood`.
+  - Verify: tests for each command exit code and output, port precedence matrix, and invalid
+    `--port` (empty, non-digit, overflow, 0, >65535) fallback. Bind-failure behavior is tested in
+    P16.
+
+- [ ] P04: Non-secret config snapshot.
+  - Scope: one serializer producing the `/api/v1/system/config` field set (engine path, library
+    root, allow writes, rate limit, max artwork bytes, CORS origins, opencode model or null) and no
+    credential field. Files: `src/config.blood`, `src/jsonutil.blood`.
+  - Verify: test sets every secret env var (`OPENCODE_SERVER_PASSWORD`, `OLLAMA_API_KEY`, any
+    token/cookie) to sentinel values and asserts output contains none of them and has exactly the
+    expected keys.
+
+### M2 — HTTP core and system routes
+
+- [ ] P05: JSON utility module.
+  - Scope: builders/serializers for object, array, string, integer, boolean, and null values with
+    deterministic key order and correct JSON escaping. Files: `src/jsonutil.blood`.
+  - Verify: golden-byte tests for nested objects/arrays, empty containers, unicode, control
+    characters, quotes, backslashes, and nulls; parse-back round trips.
+
+- [ ] P06: Error taxonomy and envelope.
+  - Scope: `AppError` variants with exact status/code pairs (`bad_request` 400, `unsafe_request`
+    400, `forbidden` 403, `not_found` 404, `method_not_allowed` 405, `rate_limited` 429,
+    `upstream_error` 502, `engine_unavailable` 503, `feature_unavailable` 503, `internal_error`
+    500) and envelope `{"error":{"code","message","details"},"request_id"}`; `details` is null
+    unless supplied. Files: `src/errors.blood`.
+  - Verify: table-driven test asserting bytes, status, and `details: null` or supplied value for
+    every variant, plus custom code/status override path.
+
+- [ ] P07: Request ID handling.
+  - Scope: accept incoming `X-Request-ID` only when non-empty, trimmed, <=128 bytes, and free of
+    CR/LF; otherwise generate a unique id; echo the id on success and every error response. Files:
+    `src/app.blood`.
+  - Verify: tests for accepted custom id, rejected blank/overlong/CRLF ids generating a fresh one,
+    uniqueness across concurrent requests, and header present on 200/400/404/405/429/500.
+
+- [ ] P08: CORS layer.
+  - Scope: apply configured origins (default `*`), expose `X-Request-ID`, allow all methods and
+    headers, no credentials, and answer `OPTIONS` preflight with an empty body. Files:
+    `src/app.blood`.
+  - Verify: tests for default wildcard, explicit origin allowlist match/mismatch, preflight status
+    and headers, and `X-Request-ID` exposure on error responses.
+
+- [ ] P09: Sliding-window rate limiter core.
+  - Scope: per-key 60-second sliding window with configurable limit, pruning expired hits, and
+    retry-after seconds rounded up to at least 1. Files: `src/app.blood`.
+  - Verify: unit tests with injected clock for under-limit pass, exact-limit rejection, expiry
+    recovery, retry-after rounding, and cap floor when configured limit <= 0.
+
+- [ ] P10: Rate-limit middleware integration.
+  - Scope: enforce limiter on `/api/v1/*` except health routes; never limit `/health`; emit 429
+    through the error envelope with `retry_after_seconds` details. Files: `src/app.blood`.
+  - Verify: integration test sending limit+1 requests returns 429 envelope and `X-Request-ID`;
+    health endpoint remains 200 past the limit; limiter state isolated per client key.
+
+- [ ] P11: Router skeleton and method dispatch.
+  - Scope: method/path registration and dispatch with centralized 404 `not_found` and 405
+    `method_not_allowed` envelopes, both `details: null`. Files: `src/app.blood`.
+  - Verify: tests for known path wrong method (405 with `method_not_allowed`, `details: null`),
+    unknown path (404 `not_found`), trailing-slash behavior, HEAD/OPTIONS handling, and
+    `X-Request-ID` on every error.
+
+- [ ] P12: Root route.
+  - Scope: `GET /` returning `name`, `version`, `docs`, `openapi`, and `health` with exact values
+    from config. Files: `src/app.blood`.
+  - Verify: exact JSON body assertion plus content-type and request-id header; rate-limit behavior
+    recorded and tested.
+
+- [ ] P13: Health routes.
+  - Scope: shared health payload for `GET /health` and `GET /api/v1/system/health`: status `ok`
+    when engine available else `degraded`, version, engine status object, writes enabled, resolved
+    library root. Files: `src/app.blood`, `src/features.blood`.
+  - Verify: tests with engine path missing (404-free degraded response) and present feature state;
+    exact key set and types; no rate limit applied.
+
+- [ ] P14: System status route.
+  - Scope: `GET /api/v1/system/status` returning `engine_path`, `engine_found`, overall
+    `available`, and per-feature map. Files: `src/app.blood`, `src/features.blood`.
+  - Verify: exact JSON shape tests for missing engine path, partial feature availability, and all
+    unavailable; booleans are real JSON booleans and paths are not rewritten.
+
+- [ ] P15: System config route and secret regression test.
+  - Scope: `GET /api/v1/system/config` wired to P04 snapshot with rate limiting. Files:
+    `src/app.blood`.
+  - Verify: live request test asserts exact keys, `opencode_model: null` when unset, configured
+    model when set, and absence of sentinel secrets in raw response bytes and logs.
+
+- [ ] P16: Server entry lifecycle.
+  - Scope: `antra serve [--port]` binds host service, reports bind error as stderr message and exit
+    1, and shuts down cleanly on termination without stack traces. Files: `src/main.blood`,
+    `src/app.blood`.
+  - Verify: test binds occupied port and asserts exit 1/no secret output; integration test starts
+    server on ephemeral port, checks `GET /health`, and stops it without orphan process.
+
+- [ ] P17: Live HTTP smoke harness in Blood.
+  - Scope: Blood integration test that builds/runs the binary and exercises `/`, `/health`,
+    `/api/v1/system/health`, `/api/v1/system/status`, `/api/v1/system/config`, a 404, and a 429
+    with exact status/JSON/header assertions. Files: test file under `src/` or `tests/` per Blood
+    test layout.
+  - Verify: the harness passes against the built binary; deliberately breaking one JSON key makes
+    it fail (confirmed once, then restored).
+
+### M3 — Playlists
+
+- [ ] P18: Playlist formats route.
+  - Scope: `GET /api/v1/playlists/formats` returning `{"formats":["csv","m3u8","xspf","json","txt"]}`
+    in that exact order. Files: `src/playlist.blood`, `src/app.blood`.
+  - Verify: exact body bytes test, rate-limit application, and request-id header.
+
+- [ ] P19: Playlist request model and validation.
+  - Scope: validated export request (tracks payload, format, optional `save_path`) and helper for
+    common track fields; malformed body or unknown format returns 400 `bad_request`. Files:
+    `src/playlist.blood`.
+  - Verify: tests for empty track list, missing fields, unknown format, non-object body, oversized
+    input rejection, and accepted minimal payload.
+
+- [ ] P20: CSV exporter.
+  - Scope: deterministic header and row order, RFC-style quoting for commas/quotes/newlines/unicode.
+    Files: `src/playlist.blood`.
+  - Verify: golden-byte tests with empty list, special characters, windows newlines, and unicode;
+    parse-back or exact string assertions.
+
+- [ ] P21: M3U8 exporter.
+  - Scope: `#EXTM3U` header, `#EXTINF` duration/title/artist formatting, path/URL lines with stable
+    ordering and safe escaping. Files: `src/playlist.blood`.
+  - Verify: golden-byte tests for local paths, remote URLs, missing duration defaults, and special
+    characters in metadata.
+
+- [ ] P22: XSPF exporter.
+  - Scope: valid XML document with namespace, title, track list, location, title/creator fields, and
+    XML escaping. Files: `src/playlist.blood`.
+  - Verify: golden output parsed with a strict XML check or exact bytes for `&<>"'`, unicode, empty
+    playlist, and track ordering.
+
+- [ ] P23: JSON and TXT exporters.
+  - Scope: stable JSON structure for playlist payload and human-readable TXT lines; empty playlist
+    behavior defined. Files: `src/playlist.blood`.
+  - Verify: golden-byte tests for both formats, unicode, missing optional fields, and JSON round
+    trip of exported bytes.
+
+- [ ] P24: Playlist export route and file-safety rules.
+  - Scope: `POST /api/v1/playlists/export`: return download with correct content type and
+    Content-Disposition filename for inline export; for `save_path`, enforce library-root
+    confinement, filename sanitization, and `allow_writes` gate. Files: `src/playlist.blood`,
+    `src/app.blood`.
+  - Verify: tests for all five formats' content types/filenames, traversal path rejected with 400
+    `unsafe_request`, writes disabled returns 403 `forbidden`, writes enabled writes only inside
+    root, and failed write does not leave temp file.
+
+- [ ] P25: Playlist import route.
+  - Scope: `POST /api/v1/playlists/import` accepting multipart Antra JSON playlist payload and
+    returning normalized import response. Files: `src/playlist.blood`, `src/app.blood`.
+  - Verify: tests for valid payload, missing file part, non-JSON, wrong top-level type, empty
+    tracks, extra fields, and unicode; malformed cases return exact error envelope.
+
+### M4 — Jobs
+
+- [ ] P26: Job model and public representation.
+  - Scope: job fields (`id`, `name`, `status`, timestamps, duration seconds rounded to 3 decimals,
+    result, error), terminal status set, and snapshot serialization. Files: `src/jobs.blood`.
+  - Verify: unit tests for queued/running/succeeded/failed public JSON exact keys, duration
+    rounding with injected timestamps, and terminal predicate.
+
+- [ ] P27: Bounded job manager.
+  - Scope: in-process executor with worker limit, bounded retained history (default 200), FIFO
+    eviction order, unique alphanumeric job ids, and failure capture. Files: `src/jobs.blood`.
+  - Verify: tests for success/failure result recording, keep limit eviction, order preservation,
+    safe id charset, and concurrent submissions not losing jobs.
+
+- [ ] P28: Job snapshot persistence.
+  - Scope: optional jobs directory writes snapshots atomically via temp file + replace; load
+    snapshots for cross-worker reads; ignore corrupt files and reject unsafe ids; eviction is one
+    shared `keep` policy derived from the persisted creation order (not per-worker state), so the
+    globally oldest snapshot is the only file deleted and a worker never removes a job another
+    worker still lists as retained. Files: `src/jobs.blood`.
+  - Verify: tests for persist/reload round trip, temp file cleanup, corrupt snapshot skipped,
+    traversal-like job id rejected, directory disabled path leaving no files, and a long run past
+    `keep` jobs asserting snapshot file count stays <= `keep` with evicted files removed; a
+    multi-worker test shares one store directory between two managers, prunes past `keep`, then
+    asserts both load the same retained set and no retained job's snapshot disappeared.
+
+- [ ] P29: List jobs route.
+  - Scope: `GET /api/v1/jobs` returning list payload with stable ordering and public job objects.
+    Files: `src/jobs.blood`, `src/app.blood`.
+  - Verify: exact JSON shape for empty list, multiple jobs with different statuses, and ordering
+    after eviction; rate limit and request id present.
+
+- [ ] P30: Get job route.
+  - Scope: `GET /api/v1/jobs/{job_id}` returning full job status object, 404 envelope for unknown
+    id, and validation for malformed ids. Files: `src/jobs.blood`, `src/app.blood`.
+  - Verify: tests for existing job, terminal job, missing id, non-alphanumeric id, and snapshot-only
+    job loaded from disk.
+
+- [ ] P31: Job events SSE route.
+  - Scope: `GET /api/v1/jobs/{job_id}/events` with SSE headers, event frames for status updates,
+    terminal event and stream close, and 404 for unknown ids. Files: `src/jobs.blood`,
+    `src/app.blood`.
+  - Verify: test reads frames for a completed job, checks content type, event name/data JSON, no
+    secret/error leakage, and missing-job envelope; timing-free via injected job state.
+
+### M5 — Library scans and file inspection
+
+- [ ] P32: Path confinement helper.
+  - Scope: accept optional requested root, default to settings library root, expand `~`, resolve
+    symlinks, and reject any path outside root or unresolvable path as `unsafe_request`. Files:
+    `src/config.blood`, `src/library.blood`.
+  - Verify: table tests for default root, subdir, absolute escape, `..` traversal, prefix-sibling
+    confusion (e.g. `/music-evil`), symlink pointing outside root, and empty string.
+
+- [ ] P33: Duplicate album scan.
+  - Scope: `GET /api/v1/library/duplicates/albums` deterministic grouping/report JSON for duplicate
+    album folders under confined root. Files: `src/library.blood`, `src/app.blood`.
+  - Verify: fixture tree test asserts exact group count, sorted paths and sizes, repeated request
+    stability, empty root behavior, and root confinement error.
+
+- [ ] P34: Duplicate song scan.
+  - Scope: `GET /api/v1/library/duplicates/songs` deterministic duplicate audio report (keyed by
+    metadata/signature as defined in Antra) with sizes and paths. Files: `src/library.blood`,
+    `src/app.blood`.
+  - Verify: fixture tree golden JSON for duplicates, non-duplicates, nested dirs, and unreadable
+    file handling; second call yields identical bytes.
+
+- [ ] P35: Cleanup candidates scan.
+  - Scope: `GET /api/v1/library/cleanup/candidates` reporting reclaimable cache/temp candidates,
+    file list, and reclaimable byte total deterministically. Files: `src/library.blood`,
+    `src/app.blood`.
+  - Verify: fixture tree tests for candidate filters, empty tree, nested dirs, size sum, sorted
+    output, and confinement error.
+
+- [ ] P36: Async library write routes.
+  - Scope: `POST /api/v1/library/dedupe/albums`, `/dedupe/songs`, and `/cleanup` returning 202
+    JobAccepted with job id, default `dry_run=true`, requiring writes enabled for destructive
+    execution. Files: `src/library.blood`, `src/jobs.blood`, `src/app.blood`.
+  - Verify: tests for dry-run default (no files touched), writes disabled non-dry-run returns 403,
+    writes enabled executes and job finishes with report, invalid root rejected before enqueue.
+
+- [ ] P37: File inspect happy path.
+  - Scope: `POST /api/v1/files/inspect` request validation plus stat and embedded tag/art/sidecar
+    summary fields matching Antra. Files: `src/library.blood`, `src/app.blood`.
+  - Verify: fixture audio/tag/sidecar tests assert exact key set and values for present/absent art
+    and sidecars; non-audio and missing-path cases return exact error envelopes.
+
+- [ ] P38: File inspect safety edges.
+  - Scope: missing file 404, outside-root/traversal 400 `unsafe_request`, directory instead of
+    file 400, oversize/unreadable file handled without panic. Files: `src/library.blood`.
+  - Verify: table-driven tests for each case, asserting status, code, and no path leakage outside
+    root; large sparse fixture does not get fully loaded.
+
+- [ ] P39: Unported file feature stubs.
+  - Scope: `POST /api/v1/files/analyze`, `/files/lyrics`, and `/files/tag` return 503
+    `feature_unavailable` with truthful reason; tag checks writes-disabled first or matches Antra
+    order. Files: `src/features.blood`, `src/app.blood`.
+  - Verify: tests assert exact status/envelope for each route, malformed body still rejected as
+    400 where Antra does, and no subprocess/engine call occurs.
+
+- [ ] P40: Library/files traversal regression suite.
+  - Scope: single table-driven regression over every library/file route attempting traversal,
+    symlink escape, absolute outside root, and null/empty root. Files: tests only.
+  - Verify: every route returns 400 `unsafe_request` (or documented equivalent) with no file
+    access side effect; test fails if one route bypasses confinement.
+
+### M6 — Feature status and ported-later stubs
+
+- [ ] P41: Feature registry table.
+  - Scope: exact 12 feature keys and labels from Antra `_FEATURE_MODULES`, native set (`playlist`,
+    `library`, `cleanup`), and unavailable reason logic. Files: `src/features.blood`.
+  - Verify: unit tests assert exact key set/order, native predicates per key, and reason strings
+    for unported vs partially ported (`files`) vs unknown.
+
+- [ ] P42: Feature map and flags JSON.
+  - Scope: `feature_map` (`available`, plus `error` only when unavailable) and flat `feature_flags`
+    serializers. Files: `src/features.blood`, `src/jsonutil.blood`.
+  - Verify: exact JSON shape tests for native, unavailable, and partially ported features; ensure
+    no extra keys and deterministic ordering.
+
+- [ ] P43: Catalog feature stubs.
+  - Scope: 503 `feature_unavailable` responses for `GET /api/v1/search`,
+    `/api/v1/artists/search`, `/api/v1/discography`, `/api/v1/discovery`, and
+    `/api/v1/discovery/genres`. Files: `src/app.blood`, `src/features.blood`.
+  - Verify: tests for each route's exact envelope and reason, rate-limit application, request id,
+    and no outbound network call.
+
+- [ ] P44: Metadata, download, and suggest stubs.
+  - Scope: 503 `feature_unavailable` stubs for `GET /api/v1/track/metadata`, `/api/v1/artwork`,
+    `/api/v1/track/download`, `/api/v1/availability`, and `GET/POST /api/v1/suggest`. Files:
+    `src/app.blood`, `src/features.blood`.
+  - Verify: tests for each route, including input validation order where applicable, exact envelope,
+    and no SSRF/network attempt even with crafted URLs.
+
+- [ ] P45: Routing precedence and unported surface audit.
+  - Scope: verify stubs cover every Antra route not natively ported, wrong methods return 405
+    `method_not_allowed`, unknown paths 404, and record intentionally omitted
+    `/docs`/`/openapi.json` in the route inventory test (or provide them truthfully). Files:
+    `src/app.blood`, `TODO/ideas.md` if deferred.
+  - Verify: route inventory test enumerates every method/path from Antra contract and asserts
+    native/stub/404 classification and omission list match the checked-in inventory; README parity
+    is reconciled separately in P56/P57.
+
+### M7 — Tunnel workflow
+
+- [ ] P46: Tunnel config parsing.
+  - Scope: env-driven tunnel settings (API base, slot, token, GitHub token/repo/workflow/ref,
+    local port, cloudflared path, log/url files, attempt/poll/backoff/keepalive timing) with safe
+    defaults matching the workflow. Files: `src/tunnel.blood`.
+  - Verify: tests for defaults, env overrides, invalid numeric fallback/bounds, and a redaction
+    test proving tokens never appear in debug output or errors.
+
+- [ ] P47: Tunnel URL extraction.
+  - Scope: parse `https://<subdomain>.trycloudflare.com` from cloudflared logs, rejecting malformed
+    hosts and handling multiple occurrences. Files: `src/tunnel.blood`.
+  - Verify: edge-case tests for prefix/suffix text, multiple URLs, hyphens/dots rules, lookalike
+    domains, missing scheme, and absence returning none.
+
+- [ ] P48: Throttle and backoff classification.
+  - Scope: detect Cloudflare 429 log variants and classify retryable vs terminal publish/readiness
+    outcomes with configured backoff. Files: `src/tunnel.blood`.
+  - Verify: tests for `status 429`, `status code: 429`, non-429 errors, and backoff delay sequence
+    with injected clock/configuration.
+
+- [ ] P49: Slot publisher.
+  - Scope: publish tunnel URL once to `POST {api_base}/api/v1/tunnel-url` for configured slot with
+    auth header; skip when token absent; retry/backoff on throttle; never republish on keepalive.
+    Files: `src/tunnel.blood`.
+  - Verify: stub-client tests asserting method/path/body/headers, publish-once across loop
+    iterations, skip outcome, retry count on 429, and failure outcome without secret logging.
+
+- [ ] P50: Local readiness and tunnel verification.
+  - Scope: poll local service health until ready and probe tunnel URL until 2xx, with bounded
+    attempts and injectable sleep/client. Files: `src/tunnel.blood`.
+  - Verify: tests for immediate ready, delayed ready, timeout exhausted, non-2xx tunnel responses,
+    and exact retry count/interval; no real network or wall-clock sleep.
+
+- [ ] P51: Keepalive loop.
+  - Scope: keep session alive for configured iterations/interval, track consecutive dead checks
+    against threshold, and exit with meaningful code without republishing. Files:
+    `src/tunnel.blood`.
+  - Verify: injected-clock tests for healthy full run, dead-threshold exit, early failure path,
+    and zero republish calls; wall-clock independence.
+
+- [ ] P52: Next-run workflow dispatch.
+  - Scope: dispatch `workflow_dispatch` to GitHub API with repo/workflow/ref payload and auth,
+    making dispatch failure non-fatal after URL publication. Files: `src/tunnel.blood`.
+  - Verify: stub-client tests for exact URL/method/body/headers, missing token/repo skip, API error
+    handling that still keeps tunnel alive, and no token in logs.
+
+- [ ] P53: Cloudflared process lifecycle.
+  - Scope: spawn cloudflared with quick-tunnel args and log capture path, extract URL from log
+    file, and tear down process on exit/error. Files: `src/tunnel.blood`.
+  - Verify: fake-cloudflared script test (fixture binary, no network) writes URL log and exits;
+    assert args, extracted URL, cleanup on success/failure, and no orphan process.
+
+- [ ] P54: `antra tunnel` command wiring.
+  - Scope: connect config, spawn, readiness, publish, dispatch, and keepalive; allow HTTP/private
+    IPs only inside tunnel subcommand via injected client policy while `serve` keeps strict host
+    policy; require needed env with clear exit codes. Files: `src/main.blood`, `src/tunnel.blood`.
+  - Verify: unit tests use stub client; E2E fake-cloudflared run exits 0, captures URL artifact,
+    publishes once, and missing-required-env exits non-zero with actionable message.
+
+- [ ] P55: GitHub Actions tunnel workflow rewrite.
+  - Scope: replace Python/Node workflow steps with Blood install + build + `antra tunnel`
+    background supervision, URL artifact upload, concurrency cancel, timeout, pinned action refs,
+    no secrets in logs. Files: `.github/workflows/afterlife-tunnel.yml`.
+  - Verify: parse YAML with the runner's pre-installed Ruby (`ruby -ryaml -e ...`, validation
+    only) or `actionlint`; do not install or invoke Python/Node. `git grep` proves no
+    setup-python/npm/node/opencode steps; manual dry-run job dispatch documented as remaining
+    live check.
+
+### M8 — Docs, parity, final audit
+
+- [ ] P56: README and parity matrix.
+  - Scope: document CLI (`antra serve`, `antra tunnel`, `antra version`), environment table
+    (non-secret defaults), endpoint table, error envelope, and explicit parity gaps (search,
+    metadata, stream/download, lyrics, tagger, loudness, suggest, multi-worker scaling). Files:
+    `README.md`.
+  - Verify: read-through against `src/config.blood` defaults and route inventory; secret scan of
+    README; every stubbed feature appears in gaps with its 503 behavior.
+
+- [ ] P57: Contract diff and final verification PR.
+  - Scope: compare every route/method/status/JSON shape against Antra source/tests; fix remaining
+    mismatches in small follow-ups or record them in README; run full gate and live smoke; update
+    `decisions.tsv` with final evidence and tick M8. Files: `README.md`, `TODO/plan.md`,
+    `decisions.tsv`, fixes as needed.
+  - Verify: `blood check`, `blood lint`, `blood test`, `blood build`; start `antra serve` and
+    curl the full route matrix with assertions; tunnel fake-cloudflared E2E; `git grep` secret
+    scan; PR body Verification line lists exact commands and observed results.
