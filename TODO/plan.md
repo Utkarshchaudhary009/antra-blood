@@ -80,7 +80,7 @@ Mandatory gate for every phase PR:
 
 ### M2 — HTTP core and system routes
 
-- [ ] P05: JSON utility module.
+- [x] P05: JSON utility module.
   - Scope: builders/serializers for object, array, string, integer, boolean, and null values with
     deterministic key order and correct JSON escaping. Files: `src/jsonutil.blood`.
   - Verify: golden-byte tests for nested objects/arrays, empty containers, unicode, control
