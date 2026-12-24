@@ -70,7 +70,7 @@ Mandatory gate for every phase PR:
     `--port` (empty, non-digit, overflow, 0, >65535) fallback. Bind-failure behavior is tested in
     P16.
 
-- [ ] P04: Non-secret config snapshot.
+- [x] P04: Non-secret config snapshot.
   - Scope: one serializer producing the `/api/v1/system/config` field set (engine path, library
     root, allow writes, rate limit, max artwork bytes, CORS origins, opencode model or null) and no
     credential field. Files: `src/config.blood`, `src/jsonutil.blood`.

@@ -141,7 +141,7 @@ priv fn default_artwork_hosts() -> Vec<str> {
     out
 }
 
-priv fn load() -> Settings needs { std.sys.Env } {
+pub fn load() -> Settings needs { std.sys.Env } {
     Settings {
         engine_path: env_str("ANTRA_ENGINE_PATH", "/tmp/antra"),
         library_root: env_path("ANTRA_LIBRARY_ROOT", "~/Music"),
@@ -161,6 +161,26 @@ priv fn load() -> Settings needs { std.sys.Env } {
         ollama_timeout_seconds: env_positive_int("OLLAMA_TIMEOUT", 120i64),
         artwork_hosts: env_list("ANTRA_API_ARTWORK_HOSTS", default_artwork_hosts()),
     }
+}
+
+pub fn snapshot_json(settings: Settings) -> str {
+    let origins: buf<std.json.Value> = std.buf.new<std.json.Value>()
+    for origin in settings.cors_origins.clone() {
+        std.buf.push(mut origins, std.json.Value.Str { value: origin.clone() })
+    }
+    let o: std.json.ObjectBuilder = std.json.object()
+    std.json.ObjectBuilder.push(mut o, "engine_path", std.json.Value.Str { value: settings.engine_path.clone() })
+    std.json.ObjectBuilder.push(mut o, "library_root", std.json.Value.Str { value: settings.library_root.clone() })
+    std.json.ObjectBuilder.push(mut o, "allow_writes", std.json.Value.Bool { value: settings.allow_writes })
+    std.json.ObjectBuilder.push(mut o, "rate_limit_per_minute", std.json.Value.from_i64(settings.rate_limit_per_minute))
+    std.json.ObjectBuilder.push(mut o, "max_artwork_bytes", std.json.Value.from_i64(settings.max_artwork_bytes))
+    std.json.ObjectBuilder.push(mut o, "cors_origins", std.json.Value.List { items: origins })
+    if settings.opencode_model.len() > 0u64 {
+        std.json.ObjectBuilder.push(mut o, "opencode_model", std.json.Value.Str { value: settings.opencode_model.clone() })
+    } else {
+        std.json.ObjectBuilder.push(mut o, "opencode_model", std.json.Value.Null)
+    }
+    antra.jsonutil.encode(std.json.ObjectBuilder.finish(move o))
 }
 
 test "defaults match the reference contract" {
@@ -300,4 +320,68 @@ test "tilde expands only for the current user prefix" {
 
 test "version matches the reference package" {
     assert VERSION == "1.0.0"
+}
+
+test "config snapshot has exact non-secret fields and no credentials" {
+    provide { std.sys.Env.Test } {
+        std.sys.Env.Test.set("HOME", "/home/tester")
+        std.sys.Env.Test.set("ANTRA_ENGINE_PATH", "/var/lib/antra-engine")
+        std.sys.Env.Test.set("ANTRA_LIBRARY_ROOT", "~/Music/Library")
+        std.sys.Env.Test.set("ANTRA_ALLOW_WRITES", "yes")
+        std.sys.Env.Test.set("ANTRA_API_RATE_LIMIT", "77")
+        std.sys.Env.Test.set("ANTRA_API_MAX_ARTWORK_BYTES", "12345")
+        std.sys.Env.Test.set("ANTRA_API_CORS_ORIGINS", "https://a.test, https://b.test")
+        std.sys.Env.Test.unset("OPENCODE_MODEL")
+        std.sys.Env.Test.set("OPENCODE_SERVER_PASSWORD", "PASSWORD_SENTINEL_9f2a")
+        std.sys.Env.Test.set("OLLAMA_API_KEY", "OLLAMA_KEY_SENTINEL_4b7c")
+        std.sys.Env.Test.set("OPENCODE_SERVER_USERNAME", "USERNAME_SENTINEL_1d3e")
+        std.sys.Env.Test.set("GITHUB_TOKEN", "TOKEN_SENTINEL_8c1f")
+        std.sys.Env.Test.set("API_COOKIE", "COOKIE_SENTINEL_6a90")
+        let body: str = snapshot_json(load())
+        assert !body.contains("PASSWORD_SENTINEL_9f2a")
+        assert !body.contains("OLLAMA_KEY_SENTINEL_4b7c")
+        assert !body.contains("USERNAME_SENTINEL_1d3e")
+        assert !body.contains("TOKEN_SENTINEL_8c1f")
+        assert !body.contains("COOKIE_SENTINEL_6a90")
+        let parsed: std.json.Value = std.json.Value.parse(body)?
+        match parsed {
+            .Object { keys, values } => {
+                assert std.buf.len(keys) == 7u64
+                assert keys[0u64] == "engine_path"
+                assert keys[1u64] == "library_root"
+                assert keys[2u64] == "allow_writes"
+                assert keys[3u64] == "rate_limit_per_minute"
+                assert keys[4u64] == "max_artwork_bytes"
+                assert keys[5u64] == "cors_origins"
+                assert keys[6u64] == "opencode_model"
+                assert (values[0u64].as_str() ?? "") == "/var/lib/antra-engine"
+                assert (values[1u64].as_str() ?? "") == "/home/tester/Music/Library"
+                assert (values[2u64].as_bool() ?? false) == true
+                assert (values[3u64].as_i64() ?? 0i64) == 77i64
+                assert (values[4u64].as_i64() ?? 0i64) == 12345i64
+                match values[5u64] {
+                    .List { items } => {
+                        assert std.buf.len(items) == 2u64
+                        assert (items[0u64].as_str() ?? "") == "https://a.test"
+                        assert (items[1u64].as_str() ?? "") == "https://b.test"
+                    },
+                    _ => { assert false },
+                }
+                assert values[6u64].is_null()
+            },
+            _ => { assert false },
+        }
+    }
+}
+
+test "config snapshot includes opencode model only when configured" {
+    provide { std.sys.Env.Test } {
+        std.sys.Env.Test.unset("OPENCODE_MODEL")
+        let absent: str = snapshot_json(load())
+        assert absent.contains("\"opencode_model\":null")
+        std.sys.Env.Test.set("OPENCODE_MODEL", "  qwen-coder  ")
+        let present: str = snapshot_json(load())
+        assert present.contains("\"opencode_model\":\"qwen-coder\"")
+        assert !present.contains("null")
+    }
 }

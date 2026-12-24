@@ -1,0 +1,5 @@
+namespace antra.jsonutil
+
+pub fn encode(value: std.json.Value) -> str {
+    std.json.Value.encode(value)
+}
