@@ -3,3 +3,152 @@ namespace antra.jsonutil
 pub fn encode(value: std.json.Value) -> str {
     std.json.Value.encode(value)
 }
+
+pub fn obj() -> std.json.ObjectBuilder {
+    std.json.object()
+}
+
+pub fn finish(move o: std.json.ObjectBuilder) -> std.json.Value {
+    std.json.ObjectBuilder.finish(move o)
+}
+
+pub fn arr() -> buf<std.json.Value> {
+    std.buf.new<std.json.Value>()
+}
+
+pub fn list(move items: buf<std.json.Value>) -> std.json.Value {
+    std.json.Value.List { items: items }
+}
+
+pub fn str_value(value: str) -> std.json.Value {
+    std.json.Value.Str { value: value.clone() }
+}
+
+pub fn int_value(value: i64) -> std.json.Value {
+    std.json.Value.from_i64(value)
+}
+
+pub fn uint_value(value: u64) -> std.json.Value {
+    std.json.Value.from_u64(value)
+}
+
+pub fn bool_value(value: bool) -> std.json.Value {
+    std.json.Value.Bool { value: value }
+}
+
+pub fn null_value() -> std.json.Value {
+    std.json.Value.Null
+}
+
+pub fn put_value(mut o: std.json.ObjectBuilder, key: str, value: std.json.Value) {
+    std.json.ObjectBuilder.push(mut o, key, value)
+}
+
+pub fn put_str(mut o: std.json.ObjectBuilder, key: str, value: str) {
+    put_value(mut o, key, str_value(value))
+}
+
+pub fn put_i64(mut o: std.json.ObjectBuilder, key: str, value: i64) {
+    put_value(mut o, key, int_value(value))
+}
+
+pub fn put_u64(mut o: std.json.ObjectBuilder, key: str, value: u64) {
+    put_value(mut o, key, uint_value(value))
+}
+
+pub fn put_bool(mut o: std.json.ObjectBuilder, key: str, value: bool) {
+    put_value(mut o, key, bool_value(value))
+}
+
+pub fn put_null(mut o: std.json.ObjectBuilder, key: str) {
+    put_value(mut o, key, null_value())
+}
+
+pub fn push_value(mut items: buf<std.json.Value>, move value: std.json.Value) {
+    std.buf.push(mut items, move value)
+}
+
+pub fn push_str(mut items: buf<std.json.Value>, value: str) {
+    push_value(mut items, str_value(value))
+}
+
+pub fn push_i64(mut items: buf<std.json.Value>, value: i64) {
+    push_value(mut items, int_value(value))
+}
+
+pub fn push_u64(mut items: buf<std.json.Value>, value: u64) {
+    push_value(mut items, uint_value(value))
+}
+
+pub fn push_bool(mut items: buf<std.json.Value>, value: bool) {
+    push_value(mut items, bool_value(value))
+}
+
+pub fn push_null(mut items: buf<std.json.Value>) {
+    push_value(mut items, null_value())
+}
+
+test "golden bytes for nested objects arrays and empty containers" {
+    let root: std.json.ObjectBuilder = obj()
+    put_str(mut root, "name", "antra")
+    put_i64(mut root, "count", -42i64)
+    put_u64(mut root, "big", 9007199254740993u64)
+    put_bool(mut root, "ok", true)
+    let tags: buf<std.json.Value> = arr()
+    push_str(mut tags, "alpha")
+    push_i64(mut tags, 7i64)
+    let nested: std.json.ObjectBuilder = obj()
+    put_null(mut nested, "missing")
+    put_bool(mut nested, "ready", false)
+    push_value(mut tags, finish(move nested))
+    put_value(mut root, "tags", list(move tags))
+    put_value(mut root, "empty_obj", finish(move obj()))
+    put_value(mut root, "empty_arr", list(move arr()))
+    let body: str = encode(finish(move root))
+    assert body == "{\"name\":\"antra\",\"count\":-42,\"big\":9007199254740993,\"ok\":true,\"tags\":[\"alpha\",7,{\"missing\":null,\"ready\":false}],\"empty_obj\":{},\"empty_arr\":[]}"
+}
+
+test "golden bytes for escaping quotes backslashes controls and unicode" {
+    let o: std.json.ObjectBuilder = obj()
+    put_str(mut o, "quote", "a\"b\\c")
+    put_str(mut o, "newline", "line\nbreak\ttab\rcr")
+    put_str(mut o, "controls", "\x01\x08\x0c\x1f")
+    put_str(mut o, "unicode", "caf\u{e9} \u{1F600}")
+    let body: str = encode(finish(move o))
+    assert body == "{\"quote\":\"a\\\"b\\\\c\",\"newline\":\"line\\nbreak\\ttab\\rcr\",\"controls\":\"\\u0001\\b\\f\\u001f\",\"unicode\":\"caf\u{e9} \u{1F600}\"}"
+}
+
+test "parse-back round trips nested values and escapes" {
+    let root: std.json.ObjectBuilder = obj()
+    put_str(mut root, "text", "quote \" slash \\ newline \n unicode \u{e9}")
+    put_i64(mut root, "negative", -17i64)
+    put_bool(mut root, "flag", true)
+    put_null(mut root, "none")
+    let items: buf<std.json.Value> = arr()
+    push_null(mut items)
+    push_bool(mut items, false)
+    push_u64(mut items, 18446744073709551615u64)
+    put_value(mut root, "items", list(move items))
+    let encoded: str = encode(finish(move root))
+    let parsed: std.json.Value = std.json.Value.parse(encoded)?
+    assert (parsed.get("text")?.as_str() ?? "") == "quote \" slash \\ newline \n unicode \u{e9}"
+    assert (parsed.get("negative")?.as_i64() ?? 0i64) == -17i64
+    assert (parsed.get("flag")?.as_bool() ?? false) == true
+    assert parsed.get("none")?.is_null()
+    let parsed_items: std.json.Value = parsed.get("items")?
+    assert parsed_items.len() == 3u64
+    assert parsed_items.at(0u64)?.is_null()
+    assert (parsed_items.at(1u64)?.as_bool() ?? true) == false
+    assert (parsed_items.at(2u64)?.as_u64() ?? 0u64) == 18446744073709551615u64
+}
+
+test "empty root containers encode canonically" {
+    assert encode(finish(move obj())) == "{}"
+    assert encode(list(move arr())) == "[]"
+    assert encode(str_value("")) == "\"\""
+    assert encode(null_value()) == "null"
+    assert encode(bool_value(true)) == "true"
+    assert encode(bool_value(false)) == "false"
+    assert encode(int_value(-1i64)) == "-1"
+    assert encode(uint_value(0u64)) == "0"
+}
