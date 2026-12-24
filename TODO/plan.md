@@ -62,7 +62,7 @@ Mandatory gate for every phase PR:
   - Verify: unit tests for defaults, empty/whitespace env, boolean variants, invalid ints falling
     back, comma-list trimming, and `~` expansion; exact default allowlist and limits asserted.
 
-- [ ] P03: CLI command dispatch and port resolution.
+- [x] P03: CLI command dispatch and port resolution.
   - Scope: dispatch `serve`, `tunnel`, `version`/`--version`, `help`/`--help`/`-h`; unknown command
     prints usage to stderr and exits 2; port precedence `--port N` > `PORT` > `ANTRA_API_PORT` >
     `8080` with range validation and invalid-value fallback. Files: `src/main.blood`.
