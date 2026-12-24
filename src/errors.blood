@@ -1,0 +1,164 @@
+namespace antra.errors
+
+pub struct AppError {
+    pub status: u16
+    pub code: str
+    pub message: str
+    pub details: Option<std.json.Value>
+}
+
+priv fn make(status: u16, code: str, message: str) -> AppError {
+    AppError {
+        status: status,
+        code: code.clone(),
+        message: message.clone(),
+        details: .None,
+    }
+}
+
+pub fn bad_request(message: str) -> AppError {
+    make(400u16, "bad_request", message)
+}
+
+pub fn unsafe_request(message: str) -> AppError {
+    make(400u16, "unsafe_request", message)
+}
+
+pub fn forbidden(message: str) -> AppError {
+    make(403u16, "forbidden", message)
+}
+
+pub fn not_found(message: str) -> AppError {
+    make(404u16, "not_found", message)
+}
+
+pub fn method_not_allowed(message: str) -> AppError {
+    make(405u16, "method_not_allowed", message)
+}
+
+pub fn rate_limited(message: str) -> AppError {
+    make(429u16, "rate_limited", message)
+}
+
+pub fn upstream_error(message: str) -> AppError {
+    make(502u16, "upstream_error", message)
+}
+
+pub fn engine_unavailable(message: str) -> AppError {
+    make(503u16, "engine_unavailable", message)
+}
+
+pub fn feature_unavailable(message: str) -> AppError {
+    make(503u16, "feature_unavailable", message)
+}
+
+pub fn internal_error(message: str) -> AppError {
+    make(500u16, "internal_error", message)
+}
+
+pub fn custom(message: str, code: str, status: u16) -> AppError {
+    make(status, code, message)
+}
+
+pub fn with_details(e: AppError, move details: std.json.Value) -> AppError {
+    AppError {
+        status: e.status,
+        code: e.code.clone(),
+        message: e.message.clone(),
+        details: .Some(details),
+    }
+}
+
+pub fn payload(e: AppError, request_id: Option<str>) -> std.json.Value {
+    let inner: std.json.ObjectBuilder = antra.jsonutil.obj()
+    antra.jsonutil.put_str(mut inner, "code", e.code)
+    antra.jsonutil.put_str(mut inner, "message", e.message)
+    match e.details {
+        .Some(d) => antra.jsonutil.put_value(mut inner, "details", d),
+        .None => antra.jsonutil.put_null(mut inner, "details"),
+    }
+    let root: std.json.ObjectBuilder = antra.jsonutil.obj()
+    antra.jsonutil.put_value(mut root, "error", antra.jsonutil.finish(move inner))
+    match request_id {
+        .Some(id) => antra.jsonutil.put_str(mut root, "request_id", id),
+        .None => antra.jsonutil.put_null(mut root, "request_id"),
+    }
+    antra.jsonutil.finish(move root)
+}
+
+pub fn body(e: AppError, request_id: Option<str>) -> str {
+    antra.jsonutil.encode(payload(e, request_id))
+}
+
+pub fn to_response(e: AppError, request_id: Option<str>) -> http.Response {
+    let status: u16 = e.status
+    http.Response.json(status, payload(e, request_id))
+}
+
+priv struct ErrorCase {
+    status: u16
+    code: str
+}
+
+priv fn variant_for(code: str) -> AppError {
+    match code {
+        "bad_request" => bad_request("boom"),
+        "unsafe_request" => unsafe_request("boom"),
+        "forbidden" => forbidden("boom"),
+        "not_found" => not_found("boom"),
+        "method_not_allowed" => method_not_allowed("boom"),
+        "rate_limited" => rate_limited("boom"),
+        "upstream_error" => upstream_error("boom"),
+        "engine_unavailable" => engine_unavailable("boom"),
+        "feature_unavailable" => feature_unavailable("boom"),
+        "internal_error" => internal_error("boom"),
+        _ => custom("boom", code, 400u16),
+    }
+}
+
+test "every error variant has exact status code and null-detail envelope bytes" {
+    let cases: [ErrorCase; 10] = [
+        ErrorCase { status: 400u16, code: "bad_request" },
+        ErrorCase { status: 400u16, code: "unsafe_request" },
+        ErrorCase { status: 403u16, code: "forbidden" },
+        ErrorCase { status: 404u16, code: "not_found" },
+        ErrorCase { status: 405u16, code: "method_not_allowed" },
+        ErrorCase { status: 429u16, code: "rate_limited" },
+        ErrorCase { status: 502u16, code: "upstream_error" },
+        ErrorCase { status: 503u16, code: "engine_unavailable" },
+        ErrorCase { status: 503u16, code: "feature_unavailable" },
+        ErrorCase { status: 500u16, code: "internal_error" },
+    ]
+    for c in cases {
+        let e: AppError = variant_for(c.code)
+        assert e.status == c.status
+        assert e.code == c.code
+        assert e.message == "boom"
+        let expected: str = "{\"error\":{\"code\":\"${c.code}\",\"message\":\"boom\",\"details\":null},\"request_id\":null}"
+        assert body(e, .None) == expected
+        assert to_response(e, .None).status == c.status
+    }
+}
+
+test "envelope renders supplied details and request id" {
+    let supplied: std.json.Value = antra.jsonutil.list(move antra.jsonutil.arr())
+    let e: AppError = with_details(rate_limited("slow down"), move supplied)
+    assert body(e, .Some("req-42")) == "{\"error\":{\"code\":\"rate_limited\",\"message\":\"slow down\",\"details\":[]},\"request_id\":\"req-42\"}"
+    let details: std.json.ObjectBuilder = antra.jsonutil.obj()
+    antra.jsonutil.put_i64(mut details, "retry_after_seconds", 7i64)
+    let limited: AppError = with_details(rate_limited("rate limit exceeded (60/min)"), move antra.jsonutil.finish(move details))
+    assert body(limited, .Some("req-7")) == "{\"error\":{\"code\":\"rate_limited\",\"message\":\"rate limit exceeded (60/min)\",\"details\":{\"retry_after_seconds\":7}},\"request_id\":\"req-7\"}"
+}
+
+test "custom code and status override constructors" {
+    let e: AppError = custom("teapot", "custom_error", 418u16)
+    assert e.status == 418u16
+    assert e.code == "custom_error"
+    assert e.message == "teapot"
+    assert body(e, .None) == "{\"error\":{\"code\":\"custom_error\",\"message\":\"teapot\",\"details\":null},\"request_id\":null}"
+    assert to_response(e, .None).status == 418u16
+    let with: AppError = with_details(e, move antra.jsonutil.str_value("extra"))
+    assert with.status == 418u16
+    assert with.code == "custom_error"
+    assert body(with, .Some("abc")) == "{\"error\":{\"code\":\"custom_error\",\"message\":\"teapot\",\"details\":\"extra\"},\"request_id\":\"abc\"}"
+}

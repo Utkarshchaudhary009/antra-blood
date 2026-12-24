@@ -86,7 +86,7 @@ Mandatory gate for every phase PR:
   - Verify: golden-byte tests for nested objects/arrays, empty containers, unicode, control
     characters, quotes, backslashes, and nulls; parse-back round trips.
 
-- [ ] P06: Error taxonomy and envelope.
+- [x] P06: Error taxonomy and envelope.
   - Scope: `AppError` variants with exact status/code pairs (`bad_request` 400, `unsafe_request`
     400, `forbidden` 403, `not_found` 404, `method_not_allowed` 405, `rate_limited` 429,
     `upstream_error` 502, `engine_unavailable` 503, `feature_unavailable` 503, `internal_error`
