@@ -1,0 +1,303 @@
+namespace antra.config
+
+pub const VERSION: str = "1.0.0"
+
+pub struct Settings {
+    pub engine_path: str
+    pub library_root: str
+    pub allow_writes: bool
+    pub cors_origins: Vec<str>
+    pub rate_limit_per_minute: i64
+    pub max_artwork_bytes: i64
+    pub request_timeout_seconds: i64
+    pub opencode_base_url: str
+    pub opencode_model: str
+    pub opencode_server_username: str
+    pub opencode_server_password: str
+    pub opencode_timeout_seconds: i64
+    pub ollama_base_url: str
+    pub ollama_api_key: str
+    pub ollama_model: str
+    pub ollama_timeout_seconds: i64
+    pub artwork_hosts: Vec<str>
+}
+
+priv fn env_bool(name: str, fallback: bool) -> bool needs { std.sys.Env } {
+    match std.sys.Env.var(name) {
+        .Some(raw) => {
+            let low: str = std.text.ascii_lower_str(raw.trim())
+            low == "1" || low == "true" || low == "yes" || low == "on"
+        },
+        .None => fallback,
+    }
+}
+
+priv fn env_int(name: str, fallback: i64) -> i64 needs { std.sys.Env } {
+    match std.sys.Env.var(name) {
+        .Some(raw) => std.num.parse_i64(raw.trim()) ?? fallback,
+        .None => fallback,
+    }
+}
+
+priv fn env_positive_int(name: str, fallback: i64) -> i64 needs { std.sys.Env } {
+    let value: i64 = env_int(name, fallback)
+    if value > 0i64 { value } else { fallback }
+}
+
+priv fn env_list(name: str, fallback: Vec<str>) -> Vec<str> needs { std.sys.Env } {
+    match std.sys.Env.var(name) {
+        .Some(raw) => {
+            if raw.len() == 0u64 { return fallback.clone() }
+            let out: Vec<str> = Vec.new()
+            for part in raw.split(",") {
+                let item: str = part.trim()
+                if item.len() > 0u64 { out.push(item) }
+            }
+            out
+        },
+        .None => fallback,
+    }
+}
+
+priv fn env_str(name: str, fallback: str) -> str needs { std.sys.Env } {
+    match std.sys.Env.var(name) {
+        .Some(raw) => raw,
+        .None => fallback.clone(),
+    }
+}
+
+priv fn env_trimmed(name: str, fallback: str) -> str needs { std.sys.Env } {
+    match std.sys.Env.var(name) {
+        .Some(raw) => raw.trim(),
+        .None => fallback.clone(),
+    }
+}
+
+priv fn env_trimmed_or(name: str, fallback: str) -> str needs { std.sys.Env } {
+    match std.sys.Env.var(name) {
+        .Some(raw) => {
+            let value: str = raw.trim()
+            if value.len() == 0u64 { fallback.clone() } else { value }
+        },
+        .None => fallback.clone(),
+    }
+}
+
+priv fn strip_trailing_slashes(raw: str) -> str {
+    let out: str = raw.clone()
+    while out.len() > 0u64 && out.ends_with("/") {
+        out = out[..out.len() - 1u64].clone()
+    }
+    out
+}
+
+priv fn env_url(name: str, fallback: str) -> str needs { std.sys.Env } {
+    match std.sys.Env.var(name) {
+        .Some(raw) => {
+            let value: str = strip_trailing_slashes(raw.trim())
+            if value.len() == 0u64 { fallback.clone() } else { value }
+        },
+        .None => fallback.clone(),
+    }
+}
+
+priv fn expand_user(raw: str) -> str needs { std.sys.Env } {
+    if raw == "~" {
+        match std.sys.home_dir() {
+            .Some(home) => home,
+            .None => raw,
+        }
+    } else if raw.starts_with("~/") {
+        match std.sys.home_dir() {
+            .Some(home) => std.path.join(home, raw[2u64..].clone()),
+            .None => raw,
+        }
+    } else {
+        raw
+    }
+}
+
+priv fn env_path(name: str, fallback: str) -> str needs { std.sys.Env } {
+    expand_user(env_str(name, fallback))
+}
+
+priv fn default_cors_origins() -> Vec<str> {
+    let out: Vec<str> = Vec.new()
+    out.push("*")
+    out
+}
+
+priv fn default_artwork_hosts() -> Vec<str> {
+    let out: Vec<str> = Vec.new()
+    out.push("mzstatic.com")
+    out.push("scdn.co")
+    out.push("spotifycdn.com")
+    out.push("dzcdn.net")
+    out.push("deezer.com")
+    out.push("qobuz.com")
+    out.push("tidal.com")
+    out.push("amazon.com")
+    out.push("media-amazon.com")
+    out
+}
+
+priv fn load() -> Settings needs { std.sys.Env } {
+    Settings {
+        engine_path: env_str("ANTRA_ENGINE_PATH", "/tmp/antra"),
+        library_root: env_path("ANTRA_LIBRARY_ROOT", "~/Music"),
+        allow_writes: env_bool("ANTRA_ALLOW_WRITES", false),
+        cors_origins: env_list("ANTRA_API_CORS_ORIGINS", default_cors_origins()),
+        rate_limit_per_minute: env_int("ANTRA_API_RATE_LIMIT", 120i64),
+        max_artwork_bytes: env_int("ANTRA_API_MAX_ARTWORK_BYTES", 8388608i64),
+        request_timeout_seconds: env_int("ANTRA_API_REQUEST_TIMEOUT", 60i64),
+        opencode_base_url: env_url("OPENCODE_BASE_URL", "http://127.0.0.1:4096"),
+        opencode_model: env_trimmed("OPENCODE_MODEL", ""),
+        opencode_server_username: env_trimmed_or("OPENCODE_SERVER_USERNAME", "opencode"),
+        opencode_server_password: env_trimmed("OPENCODE_SERVER_PASSWORD", ""),
+        opencode_timeout_seconds: env_positive_int("OPENCODE_TIMEOUT", 90i64),
+        ollama_base_url: env_url("OLLAMA_BASE_URL", "http://127.0.0.1:11434/v1"),
+        ollama_api_key: env_trimmed("OLLAMA_API_KEY", ""),
+        ollama_model: env_trimmed_or("OLLAMA_MODEL", "qwen3.5:0.8b-mlx"),
+        ollama_timeout_seconds: env_positive_int("OLLAMA_TIMEOUT", 120i64),
+        artwork_hosts: env_list("ANTRA_API_ARTWORK_HOSTS", default_artwork_hosts()),
+    }
+}
+
+test "defaults match the reference contract" {
+    provide { std.sys.Env.Test } {
+        std.sys.Env.Test.set("HOME", "/home/tester")
+        let s: Settings = load()
+        assert s.engine_path == "/tmp/antra"
+        assert s.library_root == "/home/tester/Music"
+        assert s.allow_writes == false
+        assert s.cors_origins.len() == 1u64 && s.cors_origins[0u64] == "*"
+        assert s.rate_limit_per_minute == 120i64
+        assert s.max_artwork_bytes == 8388608i64
+        assert s.request_timeout_seconds == 60i64
+        assert s.opencode_base_url == "http://127.0.0.1:4096"
+        assert s.opencode_model.len() == 0u64
+        assert s.opencode_server_username == "opencode"
+        assert s.opencode_server_password.len() == 0u64
+        assert s.opencode_timeout_seconds == 90i64
+        assert s.ollama_base_url == "http://127.0.0.1:11434/v1"
+        assert s.ollama_api_key.len() == 0u64
+        assert s.ollama_model == "qwen3.5:0.8b-mlx"
+        assert s.ollama_timeout_seconds == 120i64
+        assert s.artwork_hosts.len() == 9u64
+        assert s.artwork_hosts[0u64] == "mzstatic.com"
+        assert s.artwork_hosts[1u64] == "scdn.co"
+        assert s.artwork_hosts[2u64] == "spotifycdn.com"
+        assert s.artwork_hosts[3u64] == "dzcdn.net"
+        assert s.artwork_hosts[4u64] == "deezer.com"
+        assert s.artwork_hosts[5u64] == "qobuz.com"
+        assert s.artwork_hosts[6u64] == "tidal.com"
+        assert s.artwork_hosts[7u64] == "amazon.com"
+        assert s.artwork_hosts[8u64] == "media-amazon.com"
+    }
+}
+
+test "empty and whitespace env parsing follows the reference" {
+    provide { std.sys.Env.Test } {
+        std.sys.Env.Test.set("HOME", "/home/tester")
+        std.sys.Env.Test.set("ANTRA_ENGINE_PATH", "")
+        std.sys.Env.Test.set("ANTRA_ALLOW_WRITES", "   ")
+        std.sys.Env.Test.set("ANTRA_API_RATE_LIMIT", "   ")
+        std.sys.Env.Test.set("OPENCODE_BASE_URL", "   ")
+        std.sys.Env.Test.set("OLLAMA_MODEL", "   ")
+        std.sys.Env.Test.set("ANTRA_API_ARTWORK_HOSTS", "   ")
+        let s: Settings = load()
+        assert s.engine_path.len() == 0u64
+        assert s.allow_writes == false
+        assert s.rate_limit_per_minute == 120i64
+        assert s.opencode_base_url == "http://127.0.0.1:4096"
+        assert s.ollama_model == "qwen3.5:0.8b-mlx"
+        assert s.artwork_hosts.len() == 0u64
+        std.sys.Env.Test.set("ANTRA_API_ARTWORK_HOSTS", "")
+        assert load().artwork_hosts.len() == 9u64
+    }
+}
+
+test "boolean variants accept truthy tokens only" {
+    provide { std.sys.Env.Test } {
+        let truthy: [str; 5] = ["1", "true", "TRUE", " yes ", "On"]
+        for value in truthy {
+            std.sys.Env.Test.set("ANTRA_ALLOW_WRITES", value)
+            assert load().allow_writes
+        }
+        let falsy: [str; 6] = ["0", "false", "", "   ", "no", "off"]
+        for value in falsy {
+            std.sys.Env.Test.set("ANTRA_ALLOW_WRITES", value)
+            assert !load().allow_writes
+        }
+    }
+}
+
+test "invalid and overflowing ints fall back" {
+    provide { std.sys.Env.Test } {
+        std.sys.Env.Test.set("ANTRA_API_RATE_LIMIT", " 42 ")
+        assert load().rate_limit_per_minute == 42i64
+        std.sys.Env.Test.set("ANTRA_API_RATE_LIMIT", "abc")
+        assert load().rate_limit_per_minute == 120i64
+        std.sys.Env.Test.set("ANTRA_API_RATE_LIMIT", "999999999999999999999999999")
+        assert load().rate_limit_per_minute == 120i64
+        std.sys.Env.Test.set("ANTRA_API_MAX_ARTWORK_BYTES", "-1")
+        assert load().max_artwork_bytes == -1i64
+        std.sys.Env.Test.set("ANTRA_API_REQUEST_TIMEOUT", " not-an-int ")
+        assert load().request_timeout_seconds == 60i64
+    }
+}
+
+test "positive ints reject zero and negatives" {
+    provide { std.sys.Env.Test } {
+        std.sys.Env.Test.set("OPENCODE_TIMEOUT", "15")
+        assert load().opencode_timeout_seconds == 15i64
+        std.sys.Env.Test.set("OPENCODE_TIMEOUT", "0")
+        assert load().opencode_timeout_seconds == 90i64
+        std.sys.Env.Test.set("OLLAMA_TIMEOUT", "-7")
+        assert load().ollama_timeout_seconds == 120i64
+        std.sys.Env.Test.set("OLLAMA_TIMEOUT", "30")
+        assert load().ollama_timeout_seconds == 30i64
+    }
+}
+
+test "comma lists trim items and drop empties" {
+    provide { std.sys.Env.Test } {
+        std.sys.Env.Test.set("ANTRA_API_CORS_ORIGINS", " https://a.test , https://b.test ,, ")
+        let s: Settings = load()
+        assert s.cors_origins.len() == 2u64
+        assert s.cors_origins[0u64] == "https://a.test"
+        assert s.cors_origins[1u64] == "https://b.test"
+        std.sys.Env.Test.set("ANTRA_API_CORS_ORIGINS", "")
+        let fallback: Settings = load()
+        assert fallback.cors_origins.len() == 1u64 && fallback.cors_origins[0u64] == "*"
+    }
+}
+
+test "urls strip whitespace and trailing slashes" {
+    provide { std.sys.Env.Test } {
+        std.sys.Env.Test.set("OPENCODE_BASE_URL", " http://example.test:4096/// ")
+        assert load().opencode_base_url == "http://example.test:4096"
+        std.sys.Env.Test.set("OLLAMA_BASE_URL", "/")
+        assert load().ollama_base_url == "http://127.0.0.1:11434/v1"
+    }
+}
+
+test "tilde expands only for the current user prefix" {
+    provide { std.sys.Env.Test } {
+        std.sys.Env.Test.set("HOME", "/home/tester")
+        std.sys.Env.Test.set("ANTRA_LIBRARY_ROOT", "~/Audio")
+        assert load().library_root == "/home/tester/Audio"
+        std.sys.Env.Test.set("ANTRA_LIBRARY_ROOT", "~")
+        assert load().library_root == "/home/tester"
+        std.sys.Env.Test.set("ANTRA_LIBRARY_ROOT", "/abs/music")
+        assert load().library_root == "/abs/music"
+        std.sys.Env.Test.set("ANTRA_LIBRARY_ROOT", "relative/music")
+        assert load().library_root == "relative/music"
+        std.sys.Env.Test.set("ANTRA_LIBRARY_ROOT", "~other/music")
+        assert load().library_root == "~other/music"
+    }
+}
+
+test "version matches the reference package" {
+    assert VERSION == "1.0.0"
+}

@@ -55,7 +55,7 @@ Mandatory gate for every phase PR:
   - Verify: `blood build` produces the `antra` binary; running it with no args and with `--help`
     exits 0 and prints usage; package resolves from the lockfile without network.
 
-- [ ] P02: Config module environment parsing.
+- [x] P02: Config module environment parsing.
   - Scope: `Settings` struct and env helpers for engine path, library root (`~` expanded), writes
     flag parsing (`1/true/yes/on`), CORS list, rate limit, artwork bytes, timeouts, payload defaults,
     and artwork host allowlist defaults matching Antra `config.py`. Files: `src/config.blood`.
