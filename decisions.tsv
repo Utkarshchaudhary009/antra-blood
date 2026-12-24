@@ -1,0 +1,2 @@
+step	decision	why	evidence	verdict
+d1	Bootstrap main once with docs, then use feature branches and PRs	Remote main is empty; no PR can exist until a base commit exists; AGENTS.md still forbids direct pushes after bootstrap	gh api repos/Utkarshchaudhary009/antra-blood/commits returned 409 "Git Repository is empty"	accepted

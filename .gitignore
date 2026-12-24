@@ -1,0 +1,5 @@
+.blood/
+target/
+*.o
+*.tmp
+.DS_Store
