@@ -95,7 +95,7 @@ Mandatory gate for every phase PR:
   - Verify: table-driven test asserting bytes, status, and `details: null` or supplied value for
     every variant, plus custom code/status override path.
 
-- [ ] P07: Request ID handling.
+- [x] P07: Request ID handling.
   - Scope: accept incoming `X-Request-ID` only when non-empty, trimmed, <=128 bytes, and free of
     CR/LF; otherwise generate a unique id; echo the id on success and every error response. Files:
     `src/app.blood`.
