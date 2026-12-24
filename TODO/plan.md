@@ -237,12 +237,15 @@ Mandatory gate for every phase PR:
 
 - [ ] P28: Job snapshot persistence.
   - Scope: optional jobs directory writes snapshots atomically via temp file + replace; load
-    snapshots for cross-worker reads; ignore corrupt files and reject unsafe ids; retain at most
-    the configured `keep` snapshots and delete the evicted job's file so disk use stays bounded.
-    Files: `src/jobs.blood`.
+    snapshots for cross-worker reads; ignore corrupt files and reject unsafe ids; eviction is one
+    shared `keep` policy derived from the persisted creation order (not per-worker state), so the
+    globally oldest snapshot is the only file deleted and a worker never removes a job another
+    worker still lists as retained. Files: `src/jobs.blood`.
   - Verify: tests for persist/reload round trip, temp file cleanup, corrupt snapshot skipped,
     traversal-like job id rejected, directory disabled path leaving no files, and a long run past
-    `keep` jobs asserting snapshot file count stays <= `keep` with evicted files removed.
+    `keep` jobs asserting snapshot file count stays <= `keep` with evicted files removed; a
+    multi-worker test shares one store directory between two managers, prunes past `keep`, then
+    asserts both load the same retained set and no retained job's snapshot disappeared.
 
 - [ ] P29: List jobs route.
   - Scope: `GET /api/v1/jobs` returning list payload with stable ordering and public job objects.
