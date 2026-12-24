@@ -1,0 +1,39 @@
+namespace antra.main
+
+pub fn usage() -> str {
+    "usage: antra <command> [options]\n\ncommands:\n  serve     start the Antra API server\n  tunnel    run the AfterLife tunnel orchestrator\n  version   print the version\n"
+}
+
+pub fn run(args: Vec<str>) -> u8 needs { std.sys.Stdio } {
+    let _ = args
+    try {
+        std.sys.Stdio.write_out(usage())?
+        0
+    } catch {
+        std.sys.IoError { .. } => 1,
+    }
+}
+
+pub fn main() -> u8 needs { std.sys.Env, std.sys.Stdio } {
+    run(std.os.args())
+}
+
+test "prints usage and exits zero without args and with help" {
+    provide { std.sys.Stdio.Capture } {
+        std.sys.Stdio.CaptureControl.clear_stdout()
+        assert run(Vec.new()) == 0u8
+        assert std.sys.Stdio.CaptureControl.stdout_text()? == "usage: antra <command> [options]\n\ncommands:\n  serve     start the Antra API server\n  tunnel    run the AfterLife tunnel orchestrator\n  version   print the version\n"
+
+        std.sys.Stdio.CaptureControl.clear_stdout()
+        let help: Vec<str> = Vec.new()
+        help.push("--help")
+        assert run(help) == 0u8
+        assert std.sys.Stdio.CaptureControl.stdout_text()? == usage()
+    }
+}
+
+test "returns one when stdout write fails" {
+    provide { std.sys.Stdio.BrokenPipe } {
+        assert run(Vec.new()) == 1u8
+    }
+}
