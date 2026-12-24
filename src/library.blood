@@ -1,0 +1,1076 @@
+namespace antra.library
+
+struct TrackEntry {
+    path: str
+    identity: str
+    identity_keys: Vec<str>
+    title: str
+    artist: str
+    album: str
+}
+
+struct AlbumEntry {
+    path: str
+    artist: str
+    album: str
+    tracks: Vec<TrackEntry>
+}
+
+struct DuplicateAlbumGroup {
+    artist: str
+    album: str
+    canonical: str
+    duplicates: Vec<str>
+}
+
+struct DuplicateSongGroup {
+    identity: str
+    title: str
+    artist: str
+    canonical: str
+    duplicates: Vec<str>
+}
+
+struct CleanupCandidate {
+    path: str
+    kind: str
+    size_bytes: u64
+}
+
+struct SongGroup {
+    ids: Vec<str>
+    members: Vec<TrackEntry>
+    live: bool
+}
+
+fn basename(path: str) -> str {
+    try {
+        std.path.file_name(path)?
+    } catch {
+        std.NotFound { .. } => path.clone(),
+    }
+}
+
+fn extension_lower(path: str) -> str {
+    let name: str = basename(path)
+    let dot: i64 = -1i64
+    for i in 0..name.len() {
+        if name.byte(i) == 46u8 {
+            dot = i.to_i64()
+        }
+    }
+    if dot < 0i64 { return "" }
+    name[dot.to_u64() + 1u64..].lower()
+}
+
+fn stem(path: str) -> str {
+    let name: str = basename(path)
+    let dot: i64 = -1i64
+    for i in 0..name.len() {
+        if name.byte(i) == 46u8 {
+            dot = i.to_i64()
+        }
+    }
+    if dot <= 0i64 { return name }
+    name[..dot.to_u64()].clone()
+}
+
+fn is_audio_name(name: str) -> bool {
+    let low: str = name.lower()
+    low.ends_with(".flac") || low.ends_with(".mp3") || low.ends_with(".aac")
+        || low.ends_with(".m4a") || low.ends_with(".mp4") || low.ends_with(".opus")
+}
+
+fn is_audio_path(path: str) -> bool {
+    is_audio_name(basename(path))
+}
+
+fn is_under_albums(path: str) -> bool {
+    for part in path.split("/") {
+        if part == "Albums" { return true }
+    }
+    false
+}
+
+fn parent_or(path: str, fallback: str) -> str {
+    try {
+        std.path.parent(path)?
+    } catch {
+        std.NotFound { .. } => fallback,
+    }
+}
+
+fn path_depth(path: str) -> u64 {
+    let n: u64 = 1u64
+    for i in 0..path.len() {
+        if path.byte(i) == 47u8 { n += 1u64 }
+    }
+    n
+}
+
+fn is_digit(b: u8) -> bool {
+    b >= 48u8 && b <= 57u8
+}
+
+fn strip_year_suffix(name: str) -> str {
+    let t: str = name.trim()
+    if t.len() < 6u64 || !t.ends_with(")") { return t.clone() }
+    let p: u64 = t.len() - 6u64
+    if t.byte(p) != 40u8 { return t.clone() }
+    for i in 0..4u64 {
+        if !is_digit(t.byte(p + 1u64 + i)) { return t.clone() }
+    }
+    t[..p].clone().trim()
+}
+
+fn has_year_suffix(name: str) -> bool {
+    let t: str = name.trim()
+    if t.len() < 6u64 || !t.ends_with(")") { return false }
+    let p: u64 = t.len() - 6u64
+    if t.byte(p) != 40u8 { return false }
+    for i in 0..4u64 {
+        if !is_digit(t.byte(p + 1u64 + i)) { return false }
+    }
+    true
+}
+
+fn filename_title(path: str) -> str {
+    let raw: str = stem(path)
+    let t: str = raw.trim()
+    let i: u64 = 0u64
+    while i < t.len() && is_digit(t.byte(i)) {
+        i += 1u64
+    }
+    if i > 0u64 {
+        while i < t.len() && (t.byte(i) == 32u8 || t.byte(i) == 9u8) {
+            i += 1u64
+        }
+        if i < t.len() && t.byte(i) == 45u8 {
+            i += 1u64
+            while i < t.len() && (t.byte(i) == 32u8 || t.byte(i) == 9u8) {
+                i += 1u64
+            }
+            let cleaned: str = t[i..].clone().trim()
+            if cleaned.len() > 0u64 { return cleaned }
+        }
+    }
+    if t.len() > 0u64 { t.clone() } else { raw.clone() }
+}
+
+fn normalize_key(value: str) -> str {
+    let low: str = value.lower()
+    let out: str = ""
+    let pending_space: bool = false
+    for i in 0..low.len() {
+        let b: u8 = low.byte(i)
+        let keep: bool = (b >= 97u8 && b <= 122u8) || (b >= 48u8 && b <= 57u8) || b >= 128u8
+        if keep {
+            if pending_space && out.len() > 0u64 { out.push(" ") }
+            pending_space = false
+            out.push(low[i..i + 1u64])
+        } else {
+            pending_space = true
+        }
+    }
+    out
+}
+
+fn identity_keys(title: str, artist: str, album: str) -> Vec<str> {
+    let out: Vec<str> = Vec.new()
+    let tk: str = normalize_key(title)
+    let ak: str = normalize_key(artist)
+    let bk: str = normalize_key(album)
+    if tk.len() > 0u64 {
+        out.push("title:${tk}")
+        if ak.len() > 0u64 {
+            out.push("title_artist:${tk}:${ak}")
+            if bk.len() > 0u64 {
+                out.push("title_artist_album:${tk}:${ak}:${bk}")
+            }
+        }
+    }
+    out
+}
+
+fn track_from_path(path: str) -> TrackEntry {
+    let title: str = filename_title(path)
+    let artist: str = ""
+    let album: str = ""
+    if is_under_albums(path) {
+        let parent: str = parent_or(path, "")
+        if parent.len() > 0u64 {
+            album = strip_year_suffix(basename(parent))
+            let grand: str = parent_or(parent, "")
+            if grand.len() > 0u64 { artist = basename(grand) }
+        }
+    }
+    let keys: Vec<str> = identity_keys(title, artist, album)
+    let identity: str = if keys.len() > 0u64 { keys[0].clone() } else { "" }
+    TrackEntry {
+        path: path.clone(),
+        identity: identity,
+        identity_keys: keys,
+        title: title,
+        artist: artist,
+        album: album,
+    }
+}
+
+fn list_dir(dir: str) -> Vec<std.sys.DirEntry> needs { std.sys.Fs } {
+    try {
+        std.sys.Fs.list(dir)?
+    } catch {
+        std.sys.IoError { .. } => Vec.new<std.sys.DirEntry>(),
+    }
+}
+
+fn walk_audio(dir: str, mut out: Vec<str>) needs { std.sys.Fs } {
+    for entry in list_dir(dir) {
+        let path: str = std.path.join(dir, entry.name)
+        match entry.kind {
+            .Dir => walk_audio(path, mut out),
+            .File => {
+                if is_audio_name(entry.name) { out.push(path) }
+            },
+            _ => (),
+        }
+    }
+}
+
+fn scan_album_entries(root: str, mut out: Vec<AlbumEntry>) needs { std.sys.Fs } {
+    let albums_root: str = std.path.join(root, "Albums")
+    let exists: bool = try {
+        std.sys.Fs.exists(albums_root)?
+    } catch {
+        std.sys.IoError { .. } => false,
+    }
+    if !exists { return () }
+    collect_album_dirs(albums_root, mut out)
+}
+
+fn collect_album_dirs(dir: str, mut out: Vec<AlbumEntry>) needs { std.sys.Fs } {
+    let audio: Vec<str> = Vec.new()
+    let subdirs: Vec<str> = Vec.new()
+    for entry in list_dir(dir) {
+        let path: str = std.path.join(dir, entry.name)
+        match entry.kind {
+            .Dir => subdirs.push(path),
+            .File => {
+                if is_audio_name(entry.name) { audio.push(path) }
+            },
+            _ => (),
+        }
+    }
+    if audio.len() > 0u64 {
+        let tracks: Vec<TrackEntry> = Vec.new()
+        for p in audio {
+            tracks.push(track_from_path(p))
+        }
+        let album: str = majority_track(tracks, "album")
+        let artist: str = majority_track(tracks, "artist")
+        let fallback_album: str = strip_year_suffix(basename(dir))
+        let parent: str = parent_or(dir, "")
+        let fallback_artist: str = if parent.len() > 0u64 { basename(parent) } else { "" }
+        out.push(AlbumEntry {
+            path: dir.clone(),
+            artist: if artist.len() > 0u64 { artist } else { fallback_artist },
+            album: if album.len() > 0u64 { album } else { fallback_album },
+            tracks: tracks,
+        })
+    }
+    for sub in subdirs {
+        collect_album_dirs(sub, mut out)
+    }
+}
+
+fn majority_track(tracks: Vec<TrackEntry>, field: str) -> str {
+    let names: Vec<str> = Vec.new()
+    let counts: Vec<i64> = Vec.new()
+    for t in tracks {
+        let v: str = if field == "album" { t.album.clone() } else { t.artist.clone() }
+        if v.len() == 0u64 { continue }
+        let key: str = normalize_key(v)
+        if key.len() == 0u64 { continue }
+        let found: i64 = -1i64
+        for i in 0..names.len() {
+            if names[i] == key { found = i.to_i64() }
+        }
+        if found >= 0i64 {
+            let idx: u64 = found.to_u64()
+            counts[idx] = counts[idx] + 1i64
+        } else {
+            names.push(key)
+            counts.push(1i64)
+        }
+    }
+    let best: i64 = -1i64
+    for i in 0..names.len() {
+        if best < 0i64 {
+            best = i.to_i64()
+        } else {
+            let bi: u64 = best.to_u64()
+            if counts[i] > counts[bi]
+                || (counts[i] == counts[bi] && names[i] < names[bi]) {
+                best = i.to_i64()
+            }
+        }
+    }
+    if best < 0i64 { return "" }
+    let wanted: str = names[best.to_u64()]
+    for t in tracks {
+        let v: str = if field == "album" { t.album.clone() } else { t.artist.clone() }
+        if normalize_key(v) == wanted { return v.clone() }
+    }
+    ""
+}
+
+fn distinct_ids(tracks: Vec<TrackEntry>) -> u64 {
+    let seen: Vec<str> = Vec.new()
+    for t in tracks {
+        let found: bool = for s in seen { if s == t.identity { break true } } else { false }
+        if !found { seen.push(t.identity.clone()) }
+    }
+    seen.len()
+}
+
+fn album_key(a: AlbumEntry) -> str {
+    "${normalize_key(a.artist)}::${normalize_key(strip_year_suffix(a.album))}"
+}
+
+fn better_album(a: AlbumEntry, b: AlbumEntry) -> bool {
+    let ay: bool = has_year_suffix(basename(a.path))
+    let by: bool = has_year_suffix(basename(b.path))
+    if ay != by { return !ay }
+    let ad: u64 = distinct_ids(a.tracks)
+    let bd: u64 = distinct_ids(b.tracks)
+    if ad != bd { return ad > bd }
+    let ap: u64 = path_depth(a.path)
+    let bp: u64 = path_depth(b.path)
+    if ap != bp { return ap < bp }
+    a.path.lower() < b.path.lower()
+}
+
+fn find_duplicate_albums_inner(root: str) -> Vec<DuplicateAlbumGroup> needs { std.sys.Fs } {
+    let entries: Vec<AlbumEntry> = Vec.new()
+    scan_album_entries(root, mut entries)
+    let keys: Vec<str> = Vec.new()
+    let groups: Vec<Vec<AlbumEntry>> = Vec.new()
+    for entry in entries {
+        let key: str = album_key(entry)
+        let found: i64 = -1i64
+        for i in 0..keys.len() {
+            if keys[i] == key { found = i.to_i64() }
+        }
+        if found >= 0i64 {
+            groups[found.to_u64()].push(entry.clone())
+        } else {
+            keys.push(key)
+            let g: Vec<AlbumEntry> = Vec.new()
+            g.push(entry.clone())
+            groups.push(g)
+        }
+    }
+    let out: Vec<DuplicateAlbumGroup> = Vec.new()
+    for g in groups {
+        if g.len() < 2u64 { continue }
+        let canonical: u64 = 0u64
+        for i in 1..g.len() {
+            if better_album(g[i], g[canonical]) { canonical = i }
+        }
+        let dup_paths: Vec<str> = Vec.new()
+        for i in 0..g.len() {
+            if i != canonical { dup_paths.push(g[i].path.clone()) }
+        }
+        out.push(DuplicateAlbumGroup {
+            artist: g[canonical].artist.clone(),
+            album: g[canonical].album.clone(),
+            canonical: g[canonical].path.clone(),
+            duplicates: dup_paths,
+        })
+    }
+    let sorted: Vec<DuplicateAlbumGroup> = Vec.new()
+    let used: Vec<bool> = Vec.new()
+    for i in 0..out.len() { used.push(false) }
+    while sorted.len() < out.len() {
+        let best: i64 = -1i64
+        let best_key: str = ""
+        for i in 0..out.len() {
+            if used[i] { continue }
+            let key: str = "${out[i].artist.lower()}|${out[i].album.lower()}|${out[i].canonical.lower()}"
+            if best < 0i64 || key < best_key {
+                best = i.to_i64()
+                best_key = key
+            }
+        }
+        if best < 0i64 { break }
+        used[best.to_u64()] = true
+        sorted.push(out[best.to_u64()].clone())
+    }
+    sorted
+}
+
+fn quality_rank(path: str) -> i64 {
+    let ext: str = extension_lower(path)
+    if ext == "flac" { return 3i64 }
+    if ext == "m4a" || ext == "mp4" { return 2i64 }
+    if ext == "mp3" || ext == "aac" || ext == "opus" { return 1i64 }
+    0i64
+}
+
+fn mtime_ns(path: str) -> i64 needs { std.sys.Fs } {
+    try {
+        let st: std.sys.Stat = std.sys.Fs.stat(path)?
+        st.modified.ns
+    } catch {
+        std.sys.IoError { .. } => 0i64,
+    }
+}
+
+fn better_track(a: TrackEntry, b: TrackEntry) -> bool needs { std.sys.Fs } {
+    let aq: i64 = quality_rank(a.path)
+    let bq: i64 = quality_rank(b.path)
+    if aq != bq { return aq > bq }
+    let aa: bool = is_under_albums(a.path)
+    let ba: bool = is_under_albums(b.path)
+    if aa != ba { return !aa }
+    let am: i64 = mtime_ns(a.path)
+    let bm: i64 = mtime_ns(b.path)
+    if am != bm { return am < bm }
+    let ap: u64 = path_depth(a.path)
+    let bp: u64 = path_depth(b.path)
+    if ap != bp { return ap < bp }
+    a.path.lower() < b.path.lower()
+}
+
+fn has_id(ids: Vec<str>, key: str) -> bool {
+    for item in ids {
+        if item == key { return true }
+    }
+    false
+}
+
+fn is_group_key(key: str) -> bool {
+    !key.starts_with("title:")
+}
+
+fn find_duplicate_songs_inner(root: str) -> Vec<DuplicateSongGroup> needs { std.sys.Fs } {
+    let files: Vec<str> = Vec.new()
+    walk_audio(root, mut files)
+    let groups: Vec<SongGroup> = Vec.new()
+    for file in files {
+        let track: TrackEntry = track_from_path(file)
+        let gkeys: Vec<str> = Vec.new()
+        for k in track.identity_keys {
+            if is_group_key(k) { gkeys.push(k.clone()) }
+        }
+        let matched: i64 = -1i64
+        let matched_ids: Vec<u64> = Vec.new()
+        for gi in 0..groups.len() {
+            if !groups[gi].live { continue }
+            let hit: bool = false
+            for key in gkeys {
+                if has_id(groups[gi].ids, key) { hit = true }
+            }
+            if hit {
+                matched_ids.push(gi)
+                if matched < 0i64 { matched = gi.to_i64() }
+            }
+        }
+        if matched < 0i64 {
+            let ids: Vec<str> = Vec.new()
+            for k in track.identity_keys { ids.push(k.clone()) }
+            let members: Vec<TrackEntry> = Vec.new()
+            members.push(track)
+            groups.push(SongGroup { ids: ids, members: members, live: true })
+            continue
+        }
+        let target: u64 = matched.to_u64()
+        let target_members: Vec<TrackEntry> = groups[target].members.clone()
+        let target_ids: Vec<str> = groups[target].ids.clone()
+        target_members.push(track)
+        for k in gkeys {
+            if !has_id(target_ids, k) { target_ids.push(k.clone()) }
+        }
+        for oi in matched_ids {
+            if oi == target { continue }
+            if !groups[oi].live { continue }
+            for m in groups[oi].members { target_members.push(m.clone()) }
+            for id in groups[oi].ids {
+                if !has_id(target_ids, id) { target_ids.push(id.clone()) }
+            }
+            for m in groups[oi].members {
+                for mk in m.identity_keys {
+                    if is_group_key(mk) && !has_id(target_ids, mk) {
+                        target_ids.push(mk.clone())
+                    }
+                }
+            }
+            groups[oi].members = Vec.new<TrackEntry>()
+            groups[oi].ids = Vec.new<str>()
+            groups[oi].live = false
+        }
+        groups[target].members = target_members
+        groups[target].ids = target_ids
+    }
+    let out: Vec<DuplicateSongGroup> = Vec.new()
+    for g in groups {
+        if !g.live || g.members.len() < 2u64 { continue }
+        let canonical: u64 = 0u64
+        for i in 1..g.members.len() {
+            if better_track(g.members[i], g.members[canonical]) { canonical = i }
+        }
+        let dup_paths: Vec<str> = Vec.new()
+        for i in 0..g.members.len() {
+            if i != canonical { dup_paths.push(g.members[i].path.clone()) }
+        }
+        out.push(DuplicateSongGroup {
+            identity: g.members[canonical].identity.clone(),
+            title: g.members[canonical].title.clone(),
+            artist: g.members[canonical].artist.clone(),
+            canonical: g.members[canonical].path.clone(),
+            duplicates: dup_paths,
+        })
+    }
+    let sorted: Vec<DuplicateSongGroup> = Vec.new()
+    let used: Vec<bool> = Vec.new()
+    for i in 0..out.len() { used.push(false) }
+    while sorted.len() < out.len() {
+        let best: i64 = -1i64
+        let best_key: str = ""
+        for i in 0..out.len() {
+            if used[i] { continue }
+            let key: str = "${out[i].artist.lower()}|${out[i].title.lower()}|${out[i].canonical.lower()}"
+            if best < 0i64 || key < best_key {
+                best = i.to_i64()
+                best_key = key
+            }
+        }
+        if best < 0i64 { break }
+        used[best.to_u64()] = true
+        sorted.push(out[best.to_u64()].clone())
+    }
+    sorted
+}
+
+fn str_list_value(items: Vec<str>) -> std.json.Value {
+    let arr: buf<std.json.Value> = std.buf.new<std.json.Value>()
+    for s in items {
+        std.buf.push(mut arr, antra.jsonutil.str_value(s))
+    }
+    antra.jsonutil.list(move arr)
+}
+
+fn album_group_value(g: DuplicateAlbumGroup) -> std.json.Value {
+    let o: std.json.ObjectBuilder = antra.jsonutil.obj()
+    antra.jsonutil.put_str(mut o, "artist", g.artist)
+    antra.jsonutil.put_str(mut o, "album", g.album)
+    antra.jsonutil.put_str(mut o, "canonical", g.canonical)
+    antra.jsonutil.put_value(mut o, "duplicates", str_list_value(g.duplicates))
+    antra.jsonutil.finish(move o)
+}
+
+fn song_group_value(g: DuplicateSongGroup) -> std.json.Value {
+    let o: std.json.ObjectBuilder = antra.jsonutil.obj()
+    antra.jsonutil.put_str(mut o, "identity", g.identity)
+    antra.jsonutil.put_str(mut o, "title", g.title)
+    antra.jsonutil.put_str(mut o, "artist", g.artist)
+    antra.jsonutil.put_str(mut o, "canonical", g.canonical)
+    antra.jsonutil.put_value(mut o, "duplicates", str_list_value(g.duplicates))
+    antra.jsonutil.finish(move o)
+}
+
+fn candidate_value(c: CleanupCandidate) -> std.json.Value {
+    let o: std.json.ObjectBuilder = antra.jsonutil.obj()
+    antra.jsonutil.put_str(mut o, "path", c.path)
+    antra.jsonutil.put_str(mut o, "kind", c.kind)
+    antra.jsonutil.put_u64(mut o, "size_bytes", c.size_bytes)
+    antra.jsonutil.finish(move o)
+}
+
+pub fn duplicate_albums_value(root: str) -> std.json.Value needs { std.sys.Fs } {
+    let groups: Vec<DuplicateAlbumGroup> = find_duplicate_albums_inner(root)
+    let arr: buf<std.json.Value> = std.buf.new<std.json.Value>()
+    for g in groups {
+        std.buf.push(mut arr, album_group_value(g))
+    }
+    let o: std.json.ObjectBuilder = antra.jsonutil.obj()
+    antra.jsonutil.put_str(mut o, "root", root)
+    antra.jsonutil.put_u64(mut o, "count", std.buf.len(arr))
+    antra.jsonutil.put_value(mut o, "groups", antra.jsonutil.list(move arr))
+    antra.jsonutil.finish(move o)
+}
+
+pub fn duplicate_songs_value(root: str) -> std.json.Value needs { std.sys.Fs } {
+    let groups: Vec<DuplicateSongGroup> = find_duplicate_songs_inner(root)
+    let arr: buf<std.json.Value> = std.buf.new<std.json.Value>()
+    for g in groups {
+        std.buf.push(mut arr, song_group_value(g))
+    }
+    let o: std.json.ObjectBuilder = antra.jsonutil.obj()
+    antra.jsonutil.put_str(mut o, "root", root)
+    antra.jsonutil.put_u64(mut o, "count", std.buf.len(arr))
+    antra.jsonutil.put_value(mut o, "groups", antra.jsonutil.list(move arr))
+    antra.jsonutil.finish(move o)
+}
+
+fn safe_root_file(name: str) -> bool {
+    name == ".cache" || name == ".spotipyoauthcache" || name == "antra.log"
+}
+
+fn safe_root_dir(name: str) -> bool {
+    name == "build" || name == "dist"
+}
+
+fn skip_dir(name: str) -> bool {
+    name == ".git" || name == "Music" || name == "Albums" || name == "Playlists"
+        || name == "venv" || name == "build" || name == "dist"
+}
+
+fn cache_dir(name: str) -> bool {
+    name == "__pycache__" || name == ".pytest_cache" || name == ".mypy_cache"
+        || name == ".ruff_cache"
+}
+
+fn temp_suffix(path: str) -> bool {
+    let ext: str = extension_lower(path)
+    ext == "pyc" || ext == "pyo" || ext == "tmp" || ext == "temp" || ext == "part"
+        || ext == "aria2" || ext == "ytdl"
+}
+
+fn measure_path(path: str) -> u64 needs { std.sys.Fs } {
+    let exists: bool = try {
+        std.sys.Fs.exists(path)?
+    } catch {
+        std.sys.IoError { .. } => false,
+    }
+    if !exists { return 0u64 }
+    let st: std.sys.Stat = try {
+        std.sys.Fs.stat(path)?
+    } catch {
+        std.sys.IoError { .. } => return 0u64,
+    }
+    match st.kind {
+        .File => st.len,
+        .Dir => {
+            let total: u64 = 0u64
+            for entry in list_dir(path) {
+                total += measure_path(std.path.join(path, entry.name))
+            }
+            total
+        },
+        _ => 0u64,
+    }
+}
+
+fn add_candidate(
+    mut candidates: Vec<CleanupCandidate>,
+    path: str,
+    kind: str,
+) needs { std.sys.Fs } {
+    for c in candidates {
+        if c.path == path { return () }
+    }
+    candidates.push(CleanupCandidate { path: path.clone(), kind: kind.clone(), size_bytes: measure_path(path) })
+}
+
+fn scan_cleanup_dir(
+    dir: str,
+    mut candidates: Vec<CleanupCandidate>,
+) needs { std.sys.Fs } {
+    for entry in list_dir(dir) {
+        let path: str = std.path.join(dir, entry.name)
+        match entry.kind {
+            .Dir => {
+                if cache_dir(entry.name) {
+                    add_candidate(mut candidates, path, "dir")
+                } else if !skip_dir(entry.name) {
+                    scan_cleanup_dir(path, mut candidates)
+                }
+            },
+            .File => {
+                if temp_suffix(path) {
+                    add_candidate(mut candidates, path, "file")
+                }
+            },
+            _ => (),
+        }
+    }
+}
+
+fn scan_cleanup(root: str) -> Vec<CleanupCandidate> needs { std.sys.Fs } {
+    let candidates: Vec<CleanupCandidate> = Vec.new()
+    for entry in list_dir(root) {
+        let path: str = std.path.join(root, entry.name)
+        match entry.kind {
+            .File => {
+                if safe_root_file(entry.name) { add_candidate(mut candidates, path, "file") }
+            },
+            .Dir => {
+                if safe_root_dir(entry.name) {
+                    add_candidate(mut candidates, path, "dir")
+                }
+            },
+            _ => (),
+        }
+    }
+    scan_cleanup_dir(root, mut candidates)
+    let sorted: Vec<CleanupCandidate> = Vec.new()
+    let used: Vec<bool> = Vec.new()
+    for i in 0..candidates.len() { used.push(false) }
+    while sorted.len() < candidates.len() {
+        let best: i64 = -1i64
+        for i in 0..candidates.len() {
+            if used[i] { continue }
+            if best < 0i64 || candidates[i].path.lower() < candidates[best.to_u64()].path.lower() {
+                best = i.to_i64()
+            }
+        }
+        if best < 0i64 { break }
+        used[best.to_u64()] = true
+        sorted.push(candidates[best.to_u64()].clone())
+    }
+    candidates = sorted
+    candidates
+}
+
+pub fn cleanup_candidates_value(root: str) -> std.json.Value needs { std.sys.Fs } {
+    let candidates: Vec<CleanupCandidate> = scan_cleanup(root)
+    let arr: buf<std.json.Value> = std.buf.new<std.json.Value>()
+    let total: u64 = 0u64
+    for c in candidates {
+        total += c.size_bytes
+        std.buf.push(mut arr, candidate_value(c))
+    }
+    let o: std.json.ObjectBuilder = antra.jsonutil.obj()
+    antra.jsonutil.put_str(mut o, "root", root)
+    antra.jsonutil.put_u64(mut o, "count", std.buf.len(arr))
+    antra.jsonutil.put_value(mut o, "candidates", antra.jsonutil.list(move arr))
+    antra.jsonutil.finish(move o)
+}
+
+pub fn writes_error() -> antra.errors.AppError {
+    antra.errors.forbidden("write operations are disabled; set ANTRA_ALLOW_WRITES=1 to enable")
+}
+
+fn sidecar_path(audio: str, ext: str) -> str {
+    let base: str = audio[..audio.len() - extension_lower(audio).len() - 1u64].clone()
+    "${base}.${ext}"
+}
+
+fn remove_path(path: str) -> bool needs { std.sys.Fs } {
+    try {
+        std.sys.Fs.remove(path)?
+        true
+    } catch {
+        std.sys.IoError { .. } => false,
+    }
+}
+
+fn delete_bundle(path: str) -> bool needs { std.sys.Fs } {
+    let removed: bool = remove_path(path)
+    for ext in ["lrc", "txt"] {
+        let side: str = sidecar_path(path, ext)
+        if remove_path(side) { removed = true }
+    }
+    removed
+}
+
+fn resolve_move_target(canonical_dir: str, name: str) -> str needs { std.sys.Fs } {
+    let first: str = std.path.join(canonical_dir, name)
+    let exists: bool = try { std.sys.Fs.exists(first)? } catch { std.sys.IoError { .. } => false }
+    if !exists { return first }
+    let dot: i64 = -1i64
+    for i in 0..name.len() {
+        if name.byte(i) == 46u8 { dot = i.to_i64() }
+    }
+    let stem_part: str = if dot > 0i64 { name[..dot.to_u64()].clone() } else { name.clone() }
+    let suffix: str = if dot > 0i64 { name[dot.to_u64()..].clone() } else { "" }
+    let counter: u64 = 2u64
+    loop {
+        let candidate: str = std.path.join(canonical_dir, "${stem_part} (${counter})${suffix}")
+        let taken: bool = try { std.sys.Fs.exists(candidate)? } catch { std.sys.IoError { .. } => false }
+        if !taken { return candidate }
+        counter += 1u64
+    }
+}
+
+fn rename_path(from: str, to: str) -> bool needs { std.sys.Fs } {
+    try {
+        std.sys.Fs.rename(from, to)?
+        true
+    } catch {
+        std.sys.IoError { .. } => false,
+    }
+}
+
+fn move_bundle(source: str, target: str) -> bool needs { std.sys.Fs } {
+    let moved: bool = rename_path(source, target)
+    for ext in ["lrc", "txt"] {
+        let from: str = sidecar_path(source, ext)
+        let to: str = sidecar_path(target, ext)
+        let exists: bool = try { std.sys.Fs.exists(from)? } catch { std.sys.IoError { .. } => false }
+        if exists {
+            if rename_path(from, to) { moved = true }
+        }
+    }
+    moved
+}
+
+fn empty_dir(dir: str, root: str) -> bool needs { std.sys.Fs } {
+    if dir == root || !dir.starts_with(root) { return false }
+    let entries: Vec<std.sys.DirEntry> = list_dir(dir)
+    if entries.len() > 0u64 { return false }
+    remove_path(dir)
+}
+
+pub fn dedupe_albums_run(root: str, dry_run: bool) -> std.json.Value needs { std.sys.Fs } {
+    if dry_run {
+        let groups: Vec<DuplicateAlbumGroup> = find_duplicate_albums_inner(root)
+        let arr: buf<std.json.Value> = std.buf.new<std.json.Value>()
+        let dups: u64 = 0u64
+        for g in groups {
+            dups += g.duplicates.len()
+            std.buf.push(mut arr, album_group_value(g))
+        }
+        let o: std.json.ObjectBuilder = antra.jsonutil.obj()
+        antra.jsonutil.put_bool(mut o, "dry_run", true)
+        antra.jsonutil.put_value(mut o, "groups", antra.jsonutil.list(move arr))
+        antra.jsonutil.put_u64(mut o, "duplicate_albums", dups)
+        return antra.jsonutil.finish(move o)
+    }
+    let entries: Vec<AlbumEntry> = Vec.new()
+    scan_album_entries(root, mut entries)
+    let groups_found: u64 = 0u64
+    let removed_albums: u64 = 0u64
+    let tracks_moved: u64 = 0u64
+    let tracks_deleted: u64 = 0u64
+    let kept_quality: u64 = 0u64
+    for g in find_duplicate_albums_inner(root) {
+        groups_found += 1u64
+        let canonical_entry: Option<AlbumEntry> = find_album(entries, g.canonical)
+        if canonical_entry is .None { continue }
+        let ce: AlbumEntry = match canonical_entry { .Some(v) => v, .None => continue }
+        let canonical_dir: str = ce.path
+        let canon_paths: Vec<str> = Vec.new()
+        let canon_ids: Vec<str> = Vec.new()
+        for t in ce.tracks {
+            canon_ids.push(t.identity.clone())
+            canon_paths.push(t.path.clone())
+        }
+        for dup_dir in g.duplicates {
+            let dup_entry: Option<AlbumEntry> = find_album(entries, dup_dir)
+            if dup_entry is .None { continue }
+            let de: AlbumEntry = match dup_entry { .Some(v) => v, .None => continue }
+            for t in de.tracks {
+                let ci: i64 = find_str(canon_ids, t.identity)
+                if ci >= 0i64 {
+                    let cpath: str = canon_paths[ci.to_u64()]
+                    if quality_rank(cpath) >= quality_rank(t.path) {
+                        if delete_bundle(t.path) { tracks_deleted += 1u64 }
+                    } else {
+                        kept_quality += 1u64
+                    }
+                } else {
+                    let target: str = resolve_move_target(canonical_dir, basename(t.path))
+                    if !move_bundle(t.path, target) { continue }
+                    canon_ids.push(t.identity.clone())
+                    canon_paths.push(target)
+                    tracks_moved += 1u64
+                }
+            }
+            let pruned_dir: bool = empty_dir(dup_dir, root)
+            let still: bool = if pruned_dir { false } else {
+                try { std.sys.Fs.exists(dup_dir)? } catch { std.sys.IoError { .. } => true }
+            }
+            if !still { removed_albums += 1u64 }
+        }
+    }
+    let o: std.json.ObjectBuilder = antra.jsonutil.obj()
+    antra.jsonutil.put_bool(mut o, "dry_run", false)
+    antra.jsonutil.put_u64(mut o, "groups_found", groups_found)
+    antra.jsonutil.put_u64(mut o, "duplicate_albums_removed", removed_albums)
+    antra.jsonutil.put_u64(mut o, "tracks_moved", tracks_moved)
+    antra.jsonutil.put_u64(mut o, "duplicate_tracks_deleted", tracks_deleted)
+    antra.jsonutil.put_u64(mut o, "tracks_kept_for_quality", kept_quality)
+    antra.jsonutil.finish(move o)
+}
+
+fn find_album(entries: Vec<AlbumEntry>, path: str) -> Option<AlbumEntry> {
+    for e in entries {
+        if e.path == path { return .Some(e.clone()) }
+    }
+    .None
+}
+
+fn find_str(items: Vec<str>, needle: str) -> i64 {
+    for i in 0..items.len() {
+        if items[i] == needle { return i.to_i64() }
+    }
+    -1i64
+}
+
+pub fn dedupe_songs_run(root: str, dry_run: bool) -> std.json.Value needs { std.sys.Fs } {
+    if dry_run {
+        let groups: Vec<DuplicateSongGroup> = find_duplicate_songs_inner(root)
+        let arr: buf<std.json.Value> = std.buf.new<std.json.Value>()
+        let dups: u64 = 0u64
+        for g in groups {
+            dups += g.duplicates.len()
+            std.buf.push(mut arr, song_group_value(g))
+        }
+        let o: std.json.ObjectBuilder = antra.jsonutil.obj()
+        antra.jsonutil.put_bool(mut o, "dry_run", true)
+        antra.jsonutil.put_value(mut o, "groups", antra.jsonutil.list(move arr))
+        antra.jsonutil.put_u64(mut o, "duplicate_songs", dups)
+        return antra.jsonutil.finish(move o)
+    }
+    let groups_found: u64 = 0u64
+    let deleted: u64 = 0u64
+    for g in find_duplicate_songs_inner(root) {
+        groups_found += 1u64
+        for path in g.duplicates {
+            if delete_bundle(path) { deleted += 1u64 }
+            let parent: str = parent_or(path, "")
+            if parent.len() > 0u64 { let _ = empty_dir(parent, root) }
+        }
+    }
+    let o: std.json.ObjectBuilder = antra.jsonutil.obj()
+    antra.jsonutil.put_bool(mut o, "dry_run", false)
+    antra.jsonutil.put_u64(mut o, "groups_found", groups_found)
+    antra.jsonutil.put_u64(mut o, "duplicate_tracks_deleted", deleted)
+    antra.jsonutil.put_u64(mut o, "playlist_entries_rewritten", 0u64)
+    antra.jsonutil.finish(move o)
+}
+
+pub fn cleanup_run(root: str, dry_run: bool) -> std.json.Value needs { std.sys.Fs } {
+    let candidates: Vec<CleanupCandidate> = scan_cleanup(root)
+    if dry_run {
+        let arr: buf<std.json.Value> = std.buf.new<std.json.Value>()
+        let total: u64 = 0u64
+        for c in candidates {
+            total += c.size_bytes
+            std.buf.push(mut arr, candidate_value(c))
+        }
+        let o: std.json.ObjectBuilder = antra.jsonutil.obj()
+        antra.jsonutil.put_bool(mut o, "dry_run", true)
+        antra.jsonutil.put_value(mut o, "candidates", antra.jsonutil.list(move arr))
+        antra.jsonutil.put_u64(mut o, "reclaimable_bytes", total)
+        return antra.jsonutil.finish(move o)
+    }
+    let arr: buf<std.json.Value> = std.buf.new<std.json.Value>()
+    let files_removed: u64 = 0u64
+    let dirs_removed: u64 = 0u64
+    let reclaimed: u64 = 0u64
+    for c in candidates {
+        let exists: bool = try { std.sys.Fs.exists(c.path)? } catch { std.sys.IoError { .. } => false }
+        std.buf.push(mut arr, candidate_value(c))
+        if !exists { continue }
+        if c.kind == "dir" {
+            let ok: bool = try {
+                std.sys.Fs.remove_tree(c.path)?
+                true
+            } catch {
+                std.sys.IoError { .. } => false,
+            }
+            if ok {
+                dirs_removed += 1u64
+                reclaimed += c.size_bytes
+            }
+        } else {
+            let ok: bool = try {
+                std.sys.Fs.remove(c.path)?
+                true
+            } catch {
+                std.sys.IoError { .. } => false,
+            }
+            if ok {
+                files_removed += 1u64
+                reclaimed += c.size_bytes
+            }
+        }
+    }
+    let o: std.json.ObjectBuilder = antra.jsonutil.obj()
+    antra.jsonutil.put_bool(mut o, "dry_run", false)
+    antra.jsonutil.put_value(mut o, "candidates", antra.jsonutil.list(move arr))
+    antra.jsonutil.put_u64(mut o, "files_removed", files_removed)
+    antra.jsonutil.put_u64(mut o, "dirs_removed", dirs_removed)
+    antra.jsonutil.put_u64(mut o, "bytes_reclaimed", reclaimed)
+    antra.jsonutil.finish(move o)
+}
+
+pub fn inspect_file_value(path: str) -> std.json.Value needs { std.sys.Fs } {
+    let exists: bool = try { std.sys.Fs.exists(path)? } catch { std.sys.IoError { .. } => false }
+    let ext: str = extension_lower(path)
+    let dot_ext: str = if ext.len() > 0u64 { ".${ext}" } else { "" }
+    let lrc: bool = try { std.sys.Fs.exists("${path}.lrc")? } catch { std.sys.IoError { .. } => false }
+    let txt: bool = try { std.sys.Fs.exists("${path}.txt")? } catch { std.sys.IoError { .. } => false }
+    let side_lrc: bool = try {
+        std.sys.Fs.exists(sidecar_path(path, "lrc"))?
+    } catch {
+        std.sys.IoError { .. } => lrc,
+    }
+    let side_txt: bool = try {
+        std.sys.Fs.exists(sidecar_path(path, "txt"))?
+    } catch {
+        std.sys.IoError { .. } => txt,
+    }
+    let o: std.json.ObjectBuilder = antra.jsonutil.obj()
+    antra.jsonutil.put_str(mut o, "path", path)
+    antra.jsonutil.put_bool(mut o, "exists", exists)
+    antra.jsonutil.put_str(mut o, "ext", dot_ext)
+    antra.jsonutil.put_bool(mut o, "embedded_artwork", false)
+    antra.jsonutil.put_bool(mut o, "embedded_lyrics", false)
+    antra.jsonutil.put_bool(mut o, "synced_lyrics", false)
+    antra.jsonutil.put_bool(mut o, "sidecar_lrc", side_lrc)
+    antra.jsonutil.put_bool(mut o, "sidecar_txt", side_txt)
+    antra.jsonutil.put_value(mut o, "album", std.json.Value.Null)
+    antra.jsonutil.put_value(mut o, "title", std.json.Value.Null)
+    antra.jsonutil.put_value(mut o, "artist", std.json.Value.Null)
+    antra.jsonutil.put_bool(mut o, "taggable_format", ext == "mp3" || ext == "flac" || ext == "m4a" || ext == "mp4")
+    if exists {
+        let st: std.sys.Stat = try { std.sys.Fs.stat(path)? } catch { std.sys.IoError { .. } => return antra.jsonutil.finish(move o) }
+        antra.jsonutil.put_u64(mut o, "size_bytes", st.len)
+        antra.jsonutil.put_i64(mut o, "modified_ms", st.modified.ns / 1000000i64)
+    }
+    antra.jsonutil.finish(move o)
+}
+
+test "duplicate albums detect and choose canonical" {
+    provide { std.sys.MemFs(), std.sys.Env.Test } {
+        std.sys.Fs.make_dir_all("/lib/Albums/Artist/Album")?
+        std.sys.Fs.make_dir_all("/lib/Albums/Artist/Album (2020)")?
+        std.sys.Fs.write("/lib/Albums/Artist/Album/01 - Song.flac", b"x")?
+        std.sys.Fs.write("/lib/Albums/Artist/Album (2020)/01 - Song.flac", b"y")?
+        let groups: Vec<DuplicateAlbumGroup> = find_duplicate_albums_inner("/lib")
+        assert groups.len() == 1u64
+        assert groups[0].canonical == "/lib/Albums/Artist/Album"
+        assert groups[0].duplicates.len() == 1u64
+        assert groups[0].duplicates[0] == "/lib/Albums/Artist/Album (2020)"
+    }
+}
+
+test "duplicate songs group by title and artist" {
+    provide { std.sys.MemFs(), std.sys.Env.Test } {
+        std.sys.Fs.make_dir_all("/lib/Albums/Artist/AlbumA")?
+        std.sys.Fs.make_dir_all("/lib/Albums/Artist/AlbumB")?
+        std.sys.Fs.write("/lib/Albums/Artist/AlbumA/Song.flac", b"x")?
+        std.sys.Fs.write("/lib/Albums/Artist/AlbumB/Song.mp3", b"y")?
+        std.sys.Fs.write("/lib/Albums/Artist/AlbumB/Other.flac", b"z")?
+        let groups: Vec<DuplicateSongGroup> = find_duplicate_songs_inner("/lib")
+        assert groups.len() == 1u64
+        assert groups[0].canonical == "/lib/Albums/Artist/AlbumA/Song.flac"
+    }
+}
+
+test "cleanup candidates find root junk and temp files" {
+    provide { std.sys.MemFs(), std.sys.Env.Test } {
+        std.sys.Fs.make_dir_all("/repo/Albums")?
+        std.sys.Fs.make_dir_all("/repo/src/__pycache__")?
+        std.sys.Fs.write("/repo/antra.log", b"abc")?
+        std.sys.Fs.write("/repo/Albums/a.flac", b"keep")?
+        std.sys.Fs.write("/repo/src/x.pyc", b"12")?
+        std.sys.Fs.write("/repo/src/__pycache__/y.pyc", b"xyz")?
+        let found: Vec<CleanupCandidate> = scan_cleanup("/repo")
+        assert found.len() == 3u64
+    }
+}

@@ -123,7 +123,128 @@ fn root_value() -> std.json.Value {
 fn with_request_id(req: http.Request, move response: http.Response, request_id: str, cors: http.CorsConfig) -> http.Response {
     let ans: http.Response = response
     req.apply_cors(mut ans, cors)
-    ans.with_added_header("X-Request-ID", request_id.clone())
+    ans.with_added_header("X-Request-ID", request_id)
+}
+
+fn query_param(req: http.Request, key: str) -> Option<str> {
+    let raw: str = std.text.from_utf8_lossy(req.query())
+    let pairs: Vec<(str, str)> = try {
+        http.parse_query_pairs(raw)?
+    } catch {
+        http.QueryError.MalformedQuery { .. } => return .None,
+        http.QueryError.MissingField { .. } => return .None,
+        http.QueryError.DuplicateField { .. } => return .None,
+        http.QueryError.InvalidField { .. } => return .None,
+    }
+    for pair in pairs {
+        if pair.0 == key { return .Some(pair.1.clone()) }
+    }
+    .None
+}
+
+fn parse_obj_body(req: http.Request) -> Option<std.json.Value> {
+    let parsed: std.json.Value = std.json.Value.parse_bytes(req.body_bytes()) ?? std.json.Value.Null
+    if parsed.is_object() { .Some(parsed) } else { .None }
+}
+
+fn root_for(raw: Option<str>, settings: antra.config.Settings) -> Option<str> needs { std.sys.Env } {
+    match raw {
+        .Some(r) => {
+            let t: str = r.trim()
+            if t.len() == 0u64 { return .Some(settings.library_root.clone()) }
+            let p: str = antra.config.normalize_user_path(t)
+            if antra.config.path_confined(p, settings.library_root) {
+                .Some(p)
+            } else {
+                .None
+            }
+        },
+        .None => .Some(settings.library_root.clone()),
+    }
+}
+
+fn json_error(e: antra.errors.AppError, request_id: str) -> http.Response {
+    antra.errors.to_response(e, .Some(request_id.clone()))
+}
+
+fn accepted_response(job: antra.jobs.Job) -> http.Response {
+    let o: std.json.ObjectBuilder = antra.jsonutil.obj()
+    antra.jsonutil.put_str(mut o, "job_id", job.id)
+    antra.jsonutil.put_str(mut o, "status", job.status)
+    antra.jsonutil.put_str(mut o, "poll_url", "/api/v1/jobs/${job.id}")
+    antra.jsonutil.put_str(mut o, "events_url", "/api/v1/jobs/${job.id}/events")
+    http.Response.json(202u16, antra.jsonutil.finish(move o))
+}
+
+fn library_job(
+    req: http.Request,
+    settings: antra.config.Settings,
+    request_id: str,
+    jobs: std.sync.Shared<std.sync.Mutex<antra.jobs.JobStore>>,
+    kind: str,
+) -> http.Response needs { std.sys.Env, std.sys.Fs, std.sys.Clock } {
+    let parsed: std.json.Value = match parse_obj_body(req) {
+        .Some(v) => v,
+        .None => return json_error(antra.errors.validation_error("request body must be a JSON object"), request_id),
+    }
+    let raw_root: Option<str> = antra.jsonutil.vstr(parsed, "root")
+    let root: str = match root_for(raw_root, settings) {
+        .Some(v) => v,
+        .None => return json_error(
+            antra.errors.unsafe_request("library root must be inside ${settings.library_root}"), request_id),
+    }
+    let dry_run: bool = antra.jsonutil.vbool(parsed, "dry_run") ?? true
+    let name: str = if kind == "albums" {
+        "library.dedupe.albums"
+    } else if kind == "songs" {
+        "library.dedupe.songs"
+    } else {
+        "library.cleanup"
+    }
+    if !dry_run && !settings.allow_writes {
+        let failed: antra.jobs.Job = antra.jobs.submit_failed(
+            jobs, name, "write operations are disabled; set ANTRA_ALLOW_WRITES=1 to enable")
+        return accepted_response(failed)
+    }
+    let result: std.json.Value = if kind == "albums" {
+        antra.library.dedupe_albums_run(root, dry_run)
+    } else if kind == "songs" {
+        antra.library.dedupe_songs_run(root, dry_run)
+    } else {
+        antra.library.cleanup_run(root, dry_run)
+    }
+    let job: antra.jobs.Job = antra.jobs.submit(jobs, name, std.json.encode(result))
+    accepted_response(job)
+}
+
+fn files_inspect(
+    req: http.Request,
+    settings: antra.config.Settings,
+    request_id: str,
+) -> http.Response needs { std.sys.Env, std.sys.Fs } {
+    let parsed: std.json.Value = match parse_obj_body(req) {
+        .Some(v) => v,
+        .None => return json_error(antra.errors.validation_error("request body must be a JSON object"), request_id),
+    }
+    let raw_path: str = match antra.jsonutil.vstr(parsed, "path") {
+        .Some(v) if v.trim().len() > 0u64 => v.trim(),
+        _ => return json_error(antra.errors.validation_error("path: field required"), request_id),
+    }
+    let path: str = antra.config.normalize_user_path(raw_path)
+    if !antra.config.path_confined(path, settings.library_root) {
+        return json_error(
+            antra.errors.unsafe_request("path must live inside the library root (${settings.library_root})"),
+            request_id)
+    }
+    let exists: bool = try {
+        std.sys.Fs.exists(path)?
+    } catch {
+        std.sys.IoError { .. } => false,
+    }
+    if !exists {
+        return json_error(antra.errors.not_found("file not found: ${path}"), request_id)
+    }
+    http.Response.json(200u16, antra.library.inspect_file_value(path))
 }
 
 fn stub_response(request_id: str, feature: str) -> http.Response {
@@ -245,16 +366,40 @@ layer AntraApp: http.App needs { std.sys.Env, std.sys.Clock, std.sys.Fs } {
             18u32 => stub_response(request_id, "metadata"),
             19u32 => stub_response(request_id, "metadata"),
             20u32 => stub_response(request_id, "availability"),
-            21u32 => stub_response(request_id, "files"),
+            21u32 => files_inspect(req, settings, request_id),
             22u32 => stub_response(request_id, "files"),
             23u32 => stub_response(request_id, "lyrics"),
             24u32 => stub_response(request_id, "tagger"),
-            25u32 => stub_response(request_id, "library"),
-            26u32 => stub_response(request_id, "library"),
-            27u32 => stub_response(request_id, "cleanup"),
-            28u32 => stub_response(request_id, "library"),
-            29u32 => stub_response(request_id, "library"),
-            30u32 => stub_response(request_id, "cleanup"),
+            25u32 => {
+                let root: str = match root_for(query_param(req, "root"), settings) {
+                    .Some(v) => v,
+                    .None => return with_request_id(req, json_error(
+                        antra.errors.unsafe_request("library root must be inside ${settings.library_root}"),
+                        request_id), request_id, cors),
+                }
+                http.Response.json(200u16, antra.library.duplicate_albums_value(root))
+            },
+            26u32 => {
+                let root: str = match root_for(query_param(req, "root"), settings) {
+                    .Some(v) => v,
+                    .None => return with_request_id(req, json_error(
+                        antra.errors.unsafe_request("library root must be inside ${settings.library_root}"),
+                        request_id), request_id, cors),
+                }
+                http.Response.json(200u16, antra.library.duplicate_songs_value(root))
+            },
+            27u32 => {
+                let root: str = match root_for(query_param(req, "root"), settings) {
+                    .Some(v) => v,
+                    .None => return with_request_id(req, json_error(
+                        antra.errors.unsafe_request("library root must be inside ${settings.library_root}"),
+                        request_id), request_id, cors),
+                }
+                http.Response.json(200u16, antra.library.cleanup_candidates_value(root))
+            },
+            28u32 => library_job(req, settings, request_id, jobs, "albums"),
+            29u32 => library_job(req, settings, request_id, jobs, "songs"),
+            30u32 => library_job(req, settings, request_id, jobs, "cleanup"),
             31u32 => stub_response(request_id, "suggest"),
             32u32 => stub_response(request_id, "suggest"),
             _ => http.Response.text(404u16, "not found"),
@@ -265,4 +410,107 @@ layer AntraApp: http.App needs { std.sys.Env, std.sys.Clock, std.sys.Fs } {
 
 pub fn serve(port: u16) -> () needs { std.sys.Host, http.App } fails { std.sys.IoError, http.RouteConflict } {
     http.serve_with(port, http.ServeOptions { addr: http.ANY_ADDR }, { _ => .Continue })?
+}
+
+priv fn response_text(r: http.Response) -> str {
+    match r.body {
+        .Text(s) => s.clone(),
+        _ => "",
+    }
+}
+
+test "native library routes, inspect and job outcomes" {
+    provide { std.sys.Env.Test, std.sys.Clock.Fixed, std.sys.MemFs, antra.app.AntraApp } {
+        std.sys.Env.Test.set("ANTRA_LIBRARY_ROOT", "/lib")
+        std.sys.Env.Test.set("ANTRA_ALLOW_WRITES", "0")
+        std.sys.Env.Test.set("ANTRA_API_RATE_LIMIT", "10000")
+        std.sys.Env.Test.set("ANTRA_API_CORS_ORIGINS", "*")
+        std.sys.Env.Test.unset("PORT")
+        std.sys.Env.Test.unset("ANTRA_API_PORT")
+
+        std.sys.Fs.make_dir_all("/lib/Albums/Artist/Album")?
+        std.sys.Fs.make_dir_all("/lib/Albums/Artist/Album (2020)")?
+        std.sys.Fs.write("/lib/Albums/Artist/Album/Song.flac", b"a")?
+        std.sys.Fs.write("/lib/Albums/Artist/Album (2020)/Song.flac", b"b")?
+        std.sys.Fs.write("/lib/antra.log", b"log")?
+        std.sys.Fs.write("/lib/scratch.tmp", b"tmp")?
+
+        let albums: http.Response = http.call(.Get, "/api/v1/library/duplicates/albums")
+        assert albums.status == 200u16
+        let albums_body: str = response_text(albums)
+        assert albums_body.contains("\"count\":1")
+        assert albums_body.contains("/lib/Albums/Artist/Album")
+
+        let songs: http.Response = http.call(.Get, "/api/v1/library/duplicates/songs")
+        assert songs.status == 200u16
+        assert response_text(songs).contains("\"count\":1")
+
+        let candidates: http.Response = http.call(.Get, "/api/v1/library/cleanup/candidates?root=/lib")
+        assert candidates.status == 200u16
+        let candidates_body: str = response_text(candidates)
+        assert candidates_body.contains("\"count\":2")
+        assert candidates_body.contains("/lib/antra.log")
+
+        let unsafe_get: http.Response = http.call(.Get, "/api/v1/library/cleanup/candidates?root=/etc")
+        assert unsafe_get.status == 400u16 && response_text(unsafe_get).contains("unsafe_request")
+
+        let dry: http.Response = http.call(
+            .Post, "/api/v1/library/cleanup/dry", "Content-Type: application/json\r\n",
+            "{\"root\":\"/lib\",\"dry_run\":true}")
+        assert dry.status == 404u16
+
+        let dry_ok: http.Response = http.call(
+            .Post, "/api/v1/library/cleanup", "Content-Type: application/json\r\n",
+            "{\"root\":\"/lib\",\"dry_run\":true}")
+        assert dry_ok.status == 202u16
+        let dry_body: str = response_text(dry_ok)
+        assert dry_body.contains("\"status\":\"succeeded\"")
+        assert dry_body.contains("\"job_id\":\"job-")
+
+        let denied: http.Response = http.call(
+            .Post, "/api/v1/library/dedupe/albums", "Content-Type: application/json\r\n",
+            "{\"root\":\"/lib\",\"dry_run\":false}")
+        assert denied.status == 202u16
+        let denied_body: str = response_text(denied)
+        assert denied_body.contains("\"status\":\"failed\"")
+
+        let jobs: http.Response = http.call(.Get, "/api/v1/jobs")
+        assert jobs.status == 200u16
+        let jobs_body: str = response_text(jobs)
+        assert jobs_body.contains("\"count\":2")
+        assert jobs_body.contains("write operations are disabled")
+
+        let inspected: http.Response = http.call(
+            .Post, "/api/v1/files/inspect", "Content-Type: application/json\r\n",
+            "{\"path\":\"/lib/Albums/Artist/Album/Song.flac\"}")
+        assert inspected.status == 200u16
+        let inspected_body: str = response_text(inspected)
+        assert inspected_body.contains("\"path\":\"/lib/Albums/Artist/Album/Song.flac\"")
+        assert inspected_body.contains("\"exists\":true")
+
+        let missing: http.Response = http.call(
+            .Post, "/api/v1/files/inspect", "Content-Type: application/json\r\n",
+            "{\"path\":\"/lib/missing.flac\"}")
+        assert missing.status == 404u16 && response_text(missing).contains("not_found")
+
+        let outside: http.Response = http.call(
+            .Post, "/api/v1/files/inspect", "Content-Type: application/json\r\n",
+            "{\"path\":\"/etc/passwd\"}")
+        assert outside.status == 400u16 && response_text(outside).contains("unsafe_request")
+
+        let bad_json: http.Response = http.call(
+            .Post, "/api/v1/library/cleanup", "Content-Type: application/json\r\n", "[]")
+        assert bad_json.status == 422u16
+
+        let status: http.Response = http.call(.Get, "/api/v1/system/status")
+        assert status.status == 200u16
+        let status_body: str = response_text(status)
+        assert status_body.contains("\"library\":{\"available\":true}")
+        assert status_body.contains("\"playlist\":{\"available\":true}")
+        assert status_body.contains("\"cleanup\":{\"available\":true}")
+        assert status_body.contains("\"search\":{\"available\":false,\"error\":\"feature is not yet ported")
+
+        let search: http.Response = http.call(.Get, "/api/v1/search?q=x")
+        assert search.status == 503u16 && response_text(search).contains("feature_unavailable")
+    }
 }

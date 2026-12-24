@@ -28,7 +28,7 @@ pub fn put_bool(mut o: std.json.ObjectBuilder, key: str, value: bool) {
 }
 
 pub fn put_value(mut o: std.json.ObjectBuilder, key: str, value: std.json.Value) {
-    std.json.ObjectBuilder.push(mut o, key, value.clone())
+    std.json.ObjectBuilder.push(mut o, key, value)
 }
 
 pub fn finish(move o: std.json.ObjectBuilder) -> std.json.Value {

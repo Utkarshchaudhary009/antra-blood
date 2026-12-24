@@ -13,7 +13,7 @@ fn parse_port(raw: str) -> Option<u16> {
     .Some(value.to_u16())
 }
 
-fn resolve_port(args: Vec<str>) -> u16 needs { std.sys.Env, std.sys.Stdio } {
+fn resolve_port(args: Vec<str>) -> u16 needs { std.sys.Env } {
     let i: u64 = 1u64
     while i < args.len() {
         if args[i] == "--port" && i + 1u64 < args.len() {

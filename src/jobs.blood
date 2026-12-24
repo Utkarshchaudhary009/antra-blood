@@ -81,6 +81,35 @@ pub fn submit(
     job
 }
 
+pub fn submit_failed(
+    store: std.sync.Shared<std.sync.Mutex<JobStore>>,
+    name: str,
+    message: str,
+) -> Job needs { std.sys.Clock } {
+    let created: i64 = clock_ms()
+    let started: i64 = clock_ms()
+    let finished: i64 = clock_ms()
+    let events: Vec<JobEvent> = Vec.new()
+    events.push(JobEvent { kind: "queued", status: "queued", at_ms: created })
+    events.push(JobEvent { kind: "started", status: "running", at_ms: started })
+    events.push(JobEvent { kind: "finished", status: "failed", at_ms: finished })
+    let job: Job = Job {
+        id: next_id(store),
+        name: name.clone(),
+        status: "failed",
+        created_ms: created,
+        started_ms: started,
+        finished_ms: finished,
+        result_json: "null",
+        error: .Some(message.clone()),
+        events: events,
+    }
+    std.sync.Shared.with_mutex<JobStore, ()>(store, |mut state: JobStore| -> () {
+        state.jobs.push(job.clone())
+    })
+    job
+}
+
 pub fn list(store: std.sync.Shared<std.sync.Mutex<JobStore>>) -> Vec<Job> {
     std.sync.Shared.with_mutex<JobStore, Vec<Job>>(store, |mut state: JobStore| -> Vec<Job> {
         state.jobs.clone()

@@ -655,7 +655,7 @@ pub fn handle_import(
     req: http.Request,
     settings: antra.config.Settings,
     request_id: str,
-) -> http.Response needs { std.sys.Env, std.sys.Fs } {
+) -> http.Response {
     let parsed: Option<(str, str)> = multipart_file(req)
     let (filename, content): (str, str) = match parsed {
         .Some(pair) => pair,

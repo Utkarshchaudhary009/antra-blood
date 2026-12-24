@@ -23,7 +23,19 @@ fn defs() -> Vec<FeatureDef> {
 }
 
 pub fn is_native(key: str) -> bool {
-    key == "playlist"
+    key == "playlist" || key == "library" || key == "cleanup"
+}
+
+pub fn unavailable_reason(key: str) -> str {
+    if key == "search" || key == "metadata" || key == "discography"
+        || key == "discovery" || key == "availability" || key == "lyrics"
+        || key == "tagger" || key == "loudness" {
+        return "feature is not yet ported to the Blood-native engine"
+    }
+    if key == "files" {
+        return "only POST /api/v1/files/inspect is ported; analyze, lyrics and tagging are not"
+    }
+    "feature is not fully ported to the Blood-native engine"
 }
 
 pub fn feature_map() -> std.json.Value {
@@ -32,7 +44,7 @@ pub fn feature_map() -> std.json.Value {
         let o: std.json.ObjectBuilder = antra.jsonutil.obj()
         antra.jsonutil.put_bool(mut o, "available", is_native(f.key))
         if !is_native(f.key) {
-            antra.jsonutil.put_str(mut o, "error", "feature is not yet ported to the Blood-native engine")
+            antra.jsonutil.put_str(mut o, "error", unavailable_reason(f.key))
         }
         antra.jsonutil.put_value(mut map, f.key, antra.jsonutil.finish(move o))
     }
