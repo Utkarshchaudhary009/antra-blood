@@ -15,8 +15,9 @@ inside one hour. Phases are ordered; do not start a phase until its dependencies
 
 Mandatory gate for every phase PR:
 
-- Branch from latest `main`; change only the files listed in the phase (plus the checkbox tick and
-  one `decisions.tsv` row). Tick the phase checkbox in the same PR.
+- Branch from latest `main`; change only the files listed in the phase (plus inline Blood tests in
+  those listed `.blood` files, the checkbox tick, and one `decisions.tsv` row). Tick the phase
+  checkbox in the same PR.
 - `blood check`, `blood lint`, `blood test`, and `blood build` all pass. Paste the exact commands
   and test counts in the PR body.
 - Every new behavior has a Blood test that asserts observable behavior (CLI exit code, HTTP
@@ -50,7 +51,7 @@ Mandatory gate for every phase PR:
 - [ ] P01: Blood package scaffold.
   - Scope: `package.blood` with `antra.main.main` entry and locked `http` dependency in
     `package.lock`; `.gitignore` entries for `.blood/` and `target/`; stub entrypoint that prints
-    usage and exits 0. Files: `package.blood`, `package.lock`, `src/main.blood`.
+    usage and exits 0. Files: `package.blood`, `package.lock`, `src/main.blood`, `.gitignore`.
   - Verify: `blood build` produces the `antra` binary; running it with no args and with `--help`
     exits 0 and prints usage; package resolves from the lockfile without network.
 
@@ -65,8 +66,9 @@ Mandatory gate for every phase PR:
   - Scope: dispatch `serve`, `tunnel`, `version`/`--version`, `help`/`--help`/`-h`; unknown command
     prints usage to stderr and exits 2; port precedence `--port N` > `PORT` > `ANTRA_API_PORT` >
     `8080` with range validation and invalid-value fallback. Files: `src/main.blood`.
-  - Verify: tests for each command exit code and output, port precedence matrix, invalid `--port`
-    (empty, non-digit, overflow, 0, >65535) fallback, and bind-failure path.
+  - Verify: tests for each command exit code and output, port precedence matrix, and invalid
+    `--port` (empty, non-digit, overflow, 0, >65535) fallback. Bind-failure behavior is tested in
+    P16.
 
 - [ ] P04: Non-secret config snapshot.
   - Scope: one serializer producing the `/api/v1/system/config` field set (engine path, library
@@ -86,9 +88,10 @@ Mandatory gate for every phase PR:
 
 - [ ] P06: Error taxonomy and envelope.
   - Scope: `AppError` variants with exact status/code pairs (`bad_request` 400, `unsafe_request`
-    400, `forbidden` 403, `not_found` 404, `rate_limited` 429, `upstream_error` 502,
-    `engine_unavailable` 503, `feature_unavailable` 503, `internal_error` 500) and envelope
-    `{"error":{"code","message","details"},"request_id"}`. Files: `src/errors.blood`.
+    400, `forbidden` 403, `not_found` 404, `method_not_allowed` 405, `rate_limited` 429,
+    `upstream_error` 502, `engine_unavailable` 503, `feature_unavailable` 503, `internal_error`
+    500) and envelope `{"error":{"code","message","details"},"request_id"}`; `details` is null
+    unless supplied. Files: `src/errors.blood`.
   - Verify: table-driven test asserting bytes, status, and `details: null` or supplied value for
     every variant, plus custom code/status override path.
 
@@ -120,9 +123,10 @@ Mandatory gate for every phase PR:
 
 - [ ] P11: Router skeleton and method dispatch.
   - Scope: method/path registration and dispatch with centralized 404 `not_found` and 405
-    `method_not_allowed`-equivalent envelope behavior matching Antra. Files: `src/app.blood`.
-  - Verify: tests for known path wrong method, unknown path, trailing-slash behavior, HEAD/OPTIONS
-    handling, and `X-Request-ID` on every error.
+    `method_not_allowed` envelopes, both `details: null`. Files: `src/app.blood`.
+  - Verify: tests for known path wrong method (405 with `method_not_allowed`, `details: null`),
+    unknown path (404 `not_found`), trailing-slash behavior, HEAD/OPTIONS handling, and
+    `X-Request-ID` on every error.
 
 - [ ] P12: Root route.
   - Scope: `GET /` returning `name`, `version`, `docs`, `openapi`, and `health` with exact values
@@ -233,10 +237,12 @@ Mandatory gate for every phase PR:
 
 - [ ] P28: Job snapshot persistence.
   - Scope: optional jobs directory writes snapshots atomically via temp file + replace; load
-    snapshots for cross-worker reads; ignore corrupt files and reject unsafe ids. Files:
-    `src/jobs.blood`.
+    snapshots for cross-worker reads; ignore corrupt files and reject unsafe ids; retain at most
+    the configured `keep` snapshots and delete the evicted job's file so disk use stays bounded.
+    Files: `src/jobs.blood`.
   - Verify: tests for persist/reload round trip, temp file cleanup, corrupt snapshot skipped,
-    traversal-like job id rejected, and directory disabled path leaving no files.
+    traversal-like job id rejected, directory disabled path leaving no files, and a long run past
+    `keep` jobs asserting snapshot file count stays <= `keep` with evicted files removed.
 
 - [ ] P29: List jobs route.
   - Scope: `GET /api/v1/jobs` returning list payload with stable ordering and public job objects.
@@ -347,11 +353,13 @@ Mandatory gate for every phase PR:
     and no SSRF/network attempt even with crafted URLs.
 
 - [ ] P45: Routing precedence and unported surface audit.
-  - Scope: verify stubs cover every Antra route not natively ported, wrong methods return 405,
-    unknown paths 404, and document intentionally omitted `/docs`/`/openapi.json` or provide them
-    truthfully. Files: `src/app.blood`, `TODO/ideas.md` if deferred.
+  - Scope: verify stubs cover every Antra route not natively ported, wrong methods return 405
+    `method_not_allowed`, unknown paths 404, and record intentionally omitted
+    `/docs`/`/openapi.json` in the route inventory test (or provide them truthfully). Files:
+    `src/app.blood`, `TODO/ideas.md` if deferred.
   - Verify: route inventory test enumerates every method/path from Antra contract and asserts
-    native/stub/404 classification matches the README parity list.
+    native/stub/404 classification and omission list match the checked-in inventory; README parity
+    is reconciled separately in P56/P57.
 
 ### M7 — Tunnel workflow
 
@@ -417,9 +425,10 @@ Mandatory gate for every phase PR:
   - Scope: replace Python/Node workflow steps with Blood install + build + `antra tunnel`
     background supervision, URL artifact upload, concurrency cancel, timeout, pinned action refs,
     no secrets in logs. Files: `.github/workflows/afterlife-tunnel.yml`.
-  - Verify: parse YAML with available Ruby/Python one-liner (validation only, not runtime) or
-    actionlint; grep proves no setup-python/npm/node/opencode steps; manual dry-run job dispatch
-    documented as remaining live check.
+  - Verify: parse YAML with the runner's pre-installed Ruby (`ruby -ryaml -e ...`, validation
+    only) or `actionlint`; do not install or invoke Python/Node. `git grep` proves no
+    setup-python/npm/node/opencode steps; manual dry-run job dispatch documented as remaining
+    live check.
 
 ### M8 — Docs, parity, final audit
 
