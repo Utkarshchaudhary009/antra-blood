@@ -1,0 +1,187 @@
+namespace antra.config
+
+pub const VERSION: str = "1.0.0"
+
+pub struct Settings {
+    pub engine_path: str
+    pub library_root: str
+    pub allow_writes: bool
+    pub cors_origins: Vec<str>
+    pub rate_limit_per_minute: i64
+    pub max_artwork_bytes: i64
+    pub request_timeout_seconds: i64
+    pub opencode_base_url: str
+    pub opencode_model: str
+    pub opencode_server_username: str
+    pub opencode_server_password: str
+    pub opencode_timeout_seconds: i64
+    pub ollama_base_url: str
+    pub ollama_api_key: str
+    pub ollama_model: str
+    pub ollama_timeout_seconds: i64
+    pub artwork_hosts: Vec<str>
+    pub load_dir: Option<str>
+}
+
+fn env_raw(name: str) -> Option<str> needs { std.sys.Env } {
+    match std.sys.Env.var(name) {
+        .Some(raw) => {
+            let v: str = raw.trim()
+            if v.len() > 0u64 { .Some(v) } else { .None }
+        },
+        .None => .None,
+    }
+}
+
+fn env_str(name: str, fallback: str) -> str needs { std.sys.Env } {
+    match env_raw(name) {
+        .Some(v) => v,
+        .None => fallback.clone(),
+    }
+}
+
+fn env_bool(name: str, fallback: bool) -> bool needs { std.sys.Env } {
+    match env_raw(name) {
+        .Some(v) => {
+            let low: str = v.lower()
+            low == "1" || low == "true" || low == "yes" || low == "on"
+        },
+        .None => fallback,
+    }
+}
+
+fn env_int(name: str, fallback: i64) -> i64 needs { std.sys.Env } {
+    match env_raw(name) {
+        .Some(v) => std.num.parse_i64(v) ?? fallback,
+        .None => fallback,
+    }
+}
+
+fn env_positive_int(name: str, fallback: i64) -> i64 needs { std.sys.Env } {
+    let v: i64 = env_int(name, fallback)
+    if v > 0i64 { v } else { fallback }
+}
+
+fn default_cors_origins() -> Vec<str> {
+    let out: Vec<str> = Vec.new()
+    out.push("*")
+    out
+}
+
+fn env_list(name: str, fallback: Vec<str>) -> Vec<str> needs { std.sys.Env } {
+    match env_raw(name) {
+        .Some(raw) => {
+            let out: Vec<str> = Vec.new()
+            for part in raw.split(",") {
+                let t: str = part.trim()
+                if t.len() > 0u64 { out.push(t) }
+            }
+            if out.len() == 0u64 { fallback } else { out }
+        },
+        .None => fallback,
+    }
+}
+
+fn default_artwork_hosts() -> Vec<str> {
+    let out: Vec<str> = Vec.new()
+    out.push("mzstatic.com")
+    out.push("scdn.co")
+    out.push("spotifycdn.com")
+    out.push("dzcdn.net")
+    out.push("deezer.com")
+    out.push("qobuz.com")
+    out.push("tidal.com")
+    out.push("amazon.com")
+    out.push("media-amazon.com")
+    out
+}
+
+pub fn strip_trailing_slashes(s: str) -> str {
+    let out: str = s.clone()
+    while out.len() > 1u64 && out.ends_with("/") {
+        out = out[..out.len() - 1u64].clone()
+    }
+    out
+}
+
+pub fn expand_user(raw: str) -> str needs { std.sys.Env } {
+    let s: str = raw.trim()
+    if s == "~" {
+        match std.sys.home_dir() {
+            .Some(home) => home,
+            .None => "~",
+        }
+    } else if s.starts_with("~/") {
+        match std.sys.home_dir() {
+            .Some(home) => std.path.join(home, s[2u64..].clone()),
+            .None => s,
+        }
+    } else if std.path.is_abs(s) {
+        s
+    } else {
+        let base: str = env_str("PWD", "/")
+        std.path.join(base, s)
+    }
+}
+
+pub fn normalize_user_path(raw: str) -> str needs { std.sys.Env } {
+    std.path.normalize(expand_user(raw))
+}
+
+pub fn path_confined(candidate: str, root: str) -> bool {
+    if candidate == root { return true }
+    if root == "/" { return candidate.starts_with("/") }
+    let prefix: str = "${root}/"
+    candidate.starts_with(prefix)
+}
+
+pub fn positive_limit(v: i64) -> i64 {
+    if v < 1i64 { 1i64 } else { v }
+}
+
+pub fn load() -> Settings needs { std.sys.Env } {
+    let load_raw: Option<str> = env_raw("ANTRA_LOAD_DIR")
+    let opencode_model: str = env_str("OPENCODE_MODEL", "")
+    Settings {
+        engine_path: env_str("ANTRA_ENGINE_PATH", "/tmp/antra"),
+        library_root: normalize_user_path(env_str("ANTRA_LIBRARY_ROOT", "~/Music")),
+        allow_writes: env_bool("ANTRA_ALLOW_WRITES", false),
+        cors_origins: env_list("ANTRA_API_CORS_ORIGINS", default_cors_origins()),
+        rate_limit_per_minute: env_int("ANTRA_API_RATE_LIMIT", 120i64),
+        max_artwork_bytes: env_int("ANTRA_API_MAX_ARTWORK_BYTES", 8388608i64),
+        request_timeout_seconds: env_int("ANTRA_API_REQUEST_TIMEOUT", 60i64),
+        opencode_base_url: strip_trailing_slashes(env_str("OPENCODE_BASE_URL", "http://127.0.0.1:4096")),
+        opencode_model: opencode_model.clone(),
+        opencode_server_username: env_str("OPENCODE_SERVER_USERNAME", "opencode"),
+        opencode_server_password: env_str("OPENCODE_SERVER_PASSWORD", ""),
+        opencode_timeout_seconds: env_positive_int("OPENCODE_TIMEOUT", 90i64),
+        ollama_base_url: strip_trailing_slashes(env_str("OLLAMA_BASE_URL", "http://127.0.0.1:11434/v1")),
+        ollama_api_key: env_str("OLLAMA_API_KEY", ""),
+        ollama_model: env_str("OLLAMA_MODEL", "qwen3.5:0.8b-mlx"),
+        ollama_timeout_seconds: env_positive_int("OLLAMA_TIMEOUT", 120i64),
+        artwork_hosts: env_list("ANTRA_API_ARTWORK_HOSTS", default_artwork_hosts()),
+        load_dir: load_raw,
+    }
+}
+
+test "defaults match the reference contract" {
+    provide { std.sys.Env.Test } {
+        std.sys.Env.Test.unset("ANTRA_ENGINE_PATH")
+        std.sys.Env.Test.unset("ANTRA_ALLOW_WRITES")
+        std.sys.Env.Test.unset("ANTRA_API_CORS_ORIGINS")
+        std.sys.Env.Test.set("PWD", "/work")
+        std.sys.Env.Test.set("HOME", "/home/tester")
+        let s: Settings = load()
+        assert s.engine_path == "/tmp/antra"
+        assert s.allow_writes == false
+        assert s.cors_origins.len() == 1u64
+        assert s.rate_limit_per_minute == 120i64
+        assert s.library_root == "/home/tester/Music"
+    }
+}
+
+test "path confinement rejects siblings" {
+    assert path_confined("/music/a/b", "/music/a")
+    assert path_confined("/music/a", "/music/a")
+    assert !path_confined("/music/ab", "/music/a")
+}

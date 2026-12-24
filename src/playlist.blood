@@ -1,0 +1,690 @@
+namespace antra.playlist
+
+const FORMATS: [str; 5] = ["csv", "m3u8", "xspf", "json", "txt"]
+
+pub fn formats_value() -> std.json.Value {
+    let o: std.json.ObjectBuilder = antra.jsonutil.obj()
+    let items: buf<std.json.Value> = std.buf.new<std.json.Value>()
+    for f in FORMATS {
+        std.buf.push(mut items, antra.jsonutil.str_value(f))
+    }
+    antra.jsonutil.put_value(mut o, "formats", antra.jsonutil.list(move items))
+    antra.jsonutil.finish(move o)
+}
+
+fn is_format(fmt: str) -> bool {
+    for f in FORMATS {
+        if f == fmt { return true }
+    }
+    false
+}
+
+fn find_opt(s: str, needle: str) -> Option<u64> {
+    let found: u64 = try {
+        s.find(needle)?
+    } catch {
+        std.NotFound { .. } => return .None,
+    }
+    .Some(found)
+}
+
+fn find_from_opt(s: str, needle: str, from: u64) -> Option<u64> {
+    if from >= s.len() { return .None }
+    let sub: str = s[from..].clone()
+    match find_opt(sub, needle) {
+        .Some(at) => .Some(from + at),
+        .None => .None,
+    }
+}
+
+fn trim_quotes(s: str) -> str {
+    let out: str = s.trim()
+    if out.len() >= 2u64 && out.starts_with("\"") && out.ends_with("\"") {
+        return out[1u64..out.len() - 1u64].clone()
+    }
+    out
+}
+
+fn san_ext(ext: str) -> str {
+    let v: str = ext.trim()
+    if v.len() == 0u64 { return ".flac" }
+    if v.starts_with(".") { return v }
+    ".${v}"
+}
+
+fn track_title(t: std.json.Value) -> str {
+    match antra.jsonutil.vstr(t, "title") {
+        .Some(v) if v.trim().len() > 0u64 => v,
+        _ => "Untitled",
+    }
+}
+
+fn track_artist(t: std.json.Value) -> str {
+    match antra.jsonutil.vstr(t, "artist_string") {
+        .Some(v) if v.trim().len() > 0u64 => return v,
+        _ => (),
+    }
+    match antra.jsonutil.vget(t, "artists") {
+        .Some(found) => match found {
+            .Str { value } => return value,
+            .List { items } => {
+                let out: str = ""
+                for i in 0..std.buf.len(items) {
+                    let item: std.json.Value = std.buf.get(items, i)
+                    match item {
+                        .Str { value } => {
+                            if out.len() > 0u64 { out.push(", ") }
+                            out.push(value)
+                        },
+                        _ => (),
+                    }
+                }
+                if out.len() > 0u64 { return out }
+            },
+            _ => (),
+        },
+        .None => (),
+    }
+    match antra.jsonutil.vstr(t, "artist") {
+        .Some(v) if v.trim().len() > 0u64 => v,
+        _ => "Unknown Artist",
+    }
+}
+
+fn track_album(t: std.json.Value) -> str {
+    antra.jsonutil.vstr(t, "album") ?? ""
+}
+
+fn track_duration_ms(t: std.json.Value) -> Option<i64> {
+    match antra.jsonutil.vget(t, "duration_ms") {
+        .Some(found) => found.as_i64(),
+        .None => .None,
+    }
+}
+
+fn track_location(t: std.json.Value, ext: str) -> str {
+    match antra.jsonutil.vstr(t, "path") {
+        .Some(v) if v.trim().len() > 0u64 => return v,
+        _ => (),
+    }
+    match antra.jsonutil.vstr(t, "url") {
+        .Some(v) if v.trim().len() > 0u64 => return v,
+        _ => (),
+    }
+    let artist: str = track_artist(t)
+    let album: str = track_album(t)
+    let title: str = track_title(t)
+    if album.len() > 0u64 {
+        "${artist}/${album}/${title}${ext}"
+    } else {
+        "${artist}/${title}${ext}"
+    }
+}
+
+fn csv_field(s: str) -> str {
+    let needs: bool = s.contains(",") || s.contains("\"") || s.contains("\n") || s.contains("\r")
+    if !needs { return s.clone() }
+    let out: str = "\""
+    let start: u64 = 0u64
+    for i in 0..s.len() {
+        if s.byte(i) == 34u8 {
+            out.push(s[start..i])
+            out.push("\"\"")
+            start = i + 1u64
+        }
+    }
+    out.push(s[start..])
+    out.push("\"")
+    out
+}
+
+fn xml_escape(s: str) -> str {
+    s.replace("&", "&amp;").replace("<", "&lt;").replace(">", "&gt;").replace("\"", "&quot;")
+}
+
+fn track_json(t: std.json.Value) -> std.json.Value {
+    let o: std.json.ObjectBuilder = antra.jsonutil.obj()
+    antra.jsonutil.put_str(mut o, "title", track_title(t))
+    let artists: buf<std.json.Value> = std.buf.new<std.json.Value>()
+    std.buf.push(mut artists, antra.jsonutil.str_value(track_artist(t)))
+    antra.jsonutil.put_value(mut o, "artists", antra.jsonutil.list(move artists))
+    antra.jsonutil.put_str(mut o, "album", track_album(t))
+    antra.jsonutil.put_str(mut o, "artist_string", track_artist(t))
+    antra.jsonutil.put_str(mut o, "path", track_location(t, ".flac"))
+    antra.jsonutil.finish(move o)
+}
+
+fn build_content(tracks: buf<std.json.Value>, fmt: str, title: str, source_url: Option<str>, ext: str) -> str {
+    let out: str = ""
+    if fmt == "csv" {
+        out.push("title,artist,album,duration_ms,path\n")
+        for i in 0..std.buf.len(tracks) {
+            let t: std.json.Value = std.buf.get(tracks, i)
+            let dur: str = match track_duration_ms(t) {
+                .Some(v) => "${v}",
+                .None => "",
+            }
+            out.push(csv_field(track_title(t)))
+            out.push(",")
+            out.push(csv_field(track_artist(t)))
+            out.push(",")
+            out.push(csv_field(track_album(t)))
+            out.push(",")
+            out.push(dur)
+            out.push(",")
+            out.push(csv_field(track_location(t, ext)))
+            out.push("\n")
+        }
+    } else if fmt == "txt" {
+        for i in 0..std.buf.len(tracks) {
+            let t: std.json.Value = std.buf.get(tracks, i)
+            out.push(track_artist(t))
+            out.push(" - ")
+            out.push(track_title(t))
+            out.push("\n")
+        }
+    } else if fmt == "m3u8" {
+        out.push("#EXTM3U\n")
+        if title.len() > 0u64 {
+            out.push("#PLAYLIST:${title}\n")
+        }
+        for i in 0..std.buf.len(tracks) {
+            let t: std.json.Value = std.buf.get(tracks, i)
+            let secs: i64 = match track_duration_ms(t) {
+                .Some(ms) => ms / 1000i64,
+                .None => -1i64,
+            }
+            out.push("#EXTINF:${secs},${track_artist(t)} - ${track_title(t)}\n")
+            out.push(track_location(t, ext))
+            out.push("\n")
+        }
+    } else if fmt == "xspf" {
+        out.push("<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n")
+        out.push("<playlist version=\"1\" xmlns=\"http://xspf.org/ns/0/\">\n")
+        out.push("  <title>${xml_escape(if title.len() > 0u64 { title } else { "Playlist" })}</title>\n")
+        out.push("  <trackList>\n")
+        for i in 0..std.buf.len(tracks) {
+            let t: std.json.Value = std.buf.get(tracks, i)
+            out.push("    <track>\n")
+            out.push("      <location>${xml_escape(track_location(t, ext))}</location>\n")
+            out.push("      <title>${xml_escape(track_title(t))}</title>\n")
+            out.push("      <creator>${xml_escape(track_artist(t))}</creator>\n")
+            out.push("      <album>${xml_escape(track_album(t))}</album>\n")
+            out.push("    </track>\n")
+        }
+        out.push("  </trackList>\n")
+        out.push("</playlist>\n")
+    } else {
+        let o: std.json.ObjectBuilder = antra.jsonutil.obj()
+        let name: str = if title.len() > 0u64 { title } else { "Playlist" }
+        antra.jsonutil.put_str(mut o, "name", name)
+        antra.jsonutil.put_opt_str(mut o, "source_url", source_url)
+        antra.jsonutil.put_u64(mut o, "track_count", std.buf.len(tracks))
+        let items: buf<std.json.Value> = std.buf.new<std.json.Value>()
+        for i in 0..std.buf.len(tracks) {
+            std.buf.push(mut items, track_json(std.buf.get(tracks, i)))
+        }
+        antra.jsonutil.put_value(mut o, "tracks", antra.jsonutil.list(move items))
+        out.push(std.json.encode(antra.jsonutil.finish(move o)))
+        out.push("\n")
+    }
+    out
+}
+
+fn error_from(e: antra.errors.AppError, request_id: str) -> http.Response {
+    antra.errors.to_response(e, .Some(request_id.clone()))
+}
+
+fn resolve_save_path(raw: str, root: str) -> str needs { std.sys.Env } {
+    let trimmed: str = raw.trim()
+    if std.path.is_abs(trimmed) || trimmed.starts_with("~") {
+        antra.config.normalize_user_path(trimmed)
+    } else {
+        std.path.normalize(std.path.join(root, trimmed))
+    }
+}
+
+pub fn handle_export(
+    req: http.Request,
+    settings: antra.config.Settings,
+    request_id: str,
+) -> http.Response needs { std.sys.Env, std.sys.Fs } {
+    let parsed: std.json.Value = std.json.Value.parse_bytes(req.body_bytes()) ?? std.json.Value.Null
+    if !parsed.is_object() {
+        return error_from(antra.errors.validation_error("request body must be a JSON object"), request_id)
+    }
+    let fmt: str = (antra.jsonutil.vstr(parsed, "format") ?? "").lower()
+    if !is_format(fmt) {
+        return error_from(antra.errors.validation_error("format must be one of csv, m3u8, xspf, json, txt"), request_id)
+    }
+    let tracks: buf<std.json.Value> = match antra.jsonutil.vget(parsed, "tracks") {
+        .Some(found) => match found {
+            .List { items } => items,
+            _ => return error_from(antra.errors.validation_error("tracks must be a list"), request_id),
+        },
+        .None => std.buf.new<std.json.Value>(),
+    }
+    if std.buf.len(tracks) == 0u64 {
+        return error_from(antra.errors.bad_request("no tracks to export"), request_id)
+    }
+    let title: str = antra.jsonutil.vstr(parsed, "playlist_title") ?? ""
+    let source_url: Option<str> = antra.jsonutil.vstr(parsed, "source_url")
+    let ext: str = san_ext(antra.jsonutil.vstr(parsed, "audio_extension") ?? ".flac")
+    let content: str = build_content(tracks, fmt, title, source_url, ext)
+    let save_path: Option<str> = match antra.jsonutil.vstr(parsed, "save_path") {
+        .Some(v) if v.trim().len() > 0u64 => .Some(v),
+        _ => .None,
+    }
+    match save_path {
+        .Some(raw) => {
+            if !settings.allow_writes {
+                return error_from(
+                    antra.errors.forbidden("write operations are disabled; set ANTRA_ALLOW_WRITES=1 to enable"),
+                    request_id)
+            }
+            let path: str = resolve_save_path(raw, settings.library_root)
+            if !antra.config.path_confined(path, settings.library_root) {
+                return error_from(
+                    antra.errors.unsafe_request("path must live inside the library root (${settings.library_root})"),
+                    request_id)
+            }
+            let parent: str = try {
+                std.path.parent(path)?
+            } catch {
+                std.NotFound { .. } => "/",
+            }
+            let mk: bool = try {
+                std.sys.Fs.make_dir_all(parent)?
+                true
+            } catch {
+                std.sys.IoError { .. } => false,
+            }
+            if !mk {
+                return error_from(antra.errors.internal_error("could not create playlist directory"), request_id)
+            }
+            let wrote: bool = try {
+                std.sys.write_text(path, content)?
+                true
+            } catch {
+                std.sys.IoError { .. } => false,
+            }
+            if !wrote {
+                return error_from(antra.errors.internal_error("could not write playlist file"), request_id)
+            }
+            let o: std.json.ObjectBuilder = antra.jsonutil.obj()
+            antra.jsonutil.put_str(mut o, "path", path)
+            antra.jsonutil.put_str(mut o, "format", fmt)
+            antra.jsonutil.put_u64(mut o, "track_count", std.buf.len(tracks))
+            let cols: buf<std.json.Value> = std.buf.new<std.json.Value>()
+            if fmt == "csv" {
+                std.buf.push(mut cols, antra.jsonutil.str_value("title"))
+                std.buf.push(mut cols, antra.jsonutil.str_value("artist"))
+                std.buf.push(mut cols, antra.jsonutil.str_value("album"))
+                std.buf.push(mut cols, antra.jsonutil.str_value("duration_ms"))
+                std.buf.push(mut cols, antra.jsonutil.str_value("path"))
+            }
+            antra.jsonutil.put_value(mut o, "columns", antra.jsonutil.list(move cols))
+            let omitted: buf<std.json.Value> = std.buf.new<std.json.Value>()
+            antra.jsonutil.put_value(mut o, "omitted_columns", antra.jsonutil.list(move omitted))
+            antra.jsonutil.put_u64(mut o, "bytes", content.len())
+            http.Response.json(200u16, antra.jsonutil.finish(move o))
+        },
+        .None => {
+            let media_type: str = if fmt == "csv" || fmt == "txt" { "text/plain; charset=utf-8" } else { "application/octet-stream" }
+            http.Response.text(200u16, content)
+                .with_header("Content-Type", media_type)
+                .with_added_header("Content-Disposition", "attachment; filename=\"playlist.${fmt}\"")
+        },
+    }
+}
+
+fn multipart_boundary(content_type: str) -> Option<str> {
+    let lower: str = content_type.lower()
+    if !lower.contains("multipart/form-data") { return .None }
+    let at: u64 = match find_opt(content_type, "boundary=") {
+        .Some(v) => v,
+        .None => return .None,
+    }
+    let rest: str = content_type[at + 9u64..].trim()
+    let value: str = if rest.starts_with("\"") {
+        match find_opt(rest[1u64..].clone(), "\"") {
+            .Some(end) => rest[1u64..1u64 + end].clone(),
+            .None => rest,
+        }
+    } else {
+        match find_opt(rest, ";") {
+            .Some(end) => rest[..end].clone(),
+            .None => rest,
+        }
+    }
+    if value.len() == 0u64 { .None } else { .Some(value) }
+}
+
+fn multipart_file(req: http.Request) -> Option<(str, str)> {
+    let ct: str = match req.header("Content-Type") {
+        .Some(v) => v,
+        .None => return .None,
+    }
+    let boundary: str = multipart_boundary(ct) ?? return .None
+    let raw: str = std.text.from_utf8_lossy(req.body_bytes())
+    let delim: str = "--${boundary}"
+    let first: u64 = match find_opt(raw, delim) {
+        .Some(v) => v + delim.len(),
+        .None => return .None,
+    }
+    let after: str = raw[first..].clone()
+    let header_end: u64 = match find_opt(after, "\r\n\r\n") {
+        .Some(v) => v,
+        .None => return .None,
+    }
+    let headers: str = after[..header_end].clone()
+    let body_start: u64 = first + header_end + 4u64
+    let rest: str = raw[body_start..].clone()
+    let close: str = "\r\n--${boundary}"
+    let body_end: u64 = match find_opt(rest, close) {
+        .Some(v) => body_start + v,
+        .None => match find_opt(rest, "\n--${boundary}") {
+            .Some(v) => body_start + v,
+            .None => raw.len(),
+        },
+    }
+    let filename: str = ""
+    match find_opt(headers, "filename=\"") {
+        .Some(at) => {
+            let start: u64 = at + 10u64
+            match find_opt(headers[start..].clone(), "\"") {
+                .Some(end) => filename = headers[start..start + end].clone(),
+                .None => (),
+            }
+        },
+        .None => (),
+    }
+    let content: str = raw[body_start..body_end].clone()
+    .Some((filename, content))
+}
+
+fn format_from_filename(filename: str) -> str {
+    match find_opt(filename, ".") {
+        .Some(at) => filename[at + 1u64..].lower(),
+        .None => "",
+    }
+}
+
+fn detect_format(filename: str, content: str) -> str {
+    let by_name: str = format_from_filename(filename)
+    if is_format(by_name) { return by_name }
+    let trimmed: str = content.trim()
+    if trimmed.starts_with("{") || trimmed.starts_with("[") { return "json" }
+    if trimmed.starts_with("#EXTM3U") { return "m3u8" }
+    if trimmed.contains("<playlist") { return "xspf" }
+    let first_line: str = match find_opt(trimmed, "\n") {
+        .Some(at) => trimmed[..at].clone(),
+        .None => trimmed,
+    }
+    if first_line.lower().contains("title") && first_line.contains(",") { return "csv" }
+    "txt"
+}
+
+fn normalize_track(title: str, artist: str, album: str) -> std.json.Value {
+    let o: std.json.ObjectBuilder = antra.jsonutil.obj()
+    let clean_title: str = title.trim()
+    antra.jsonutil.put_str(mut o, "title", if clean_title.len() > 0u64 { clean_title } else { "Untitled" })
+    let artists: buf<std.json.Value> = std.buf.new<std.json.Value>()
+    let clean_artist: str = artist.trim()
+    if clean_artist.len() > 0u64 {
+        for part in clean_artist.split(",") {
+            let t: str = part.trim()
+            if t.len() > 0u64 { std.buf.push(mut artists, antra.jsonutil.str_value(t)) }
+        }
+    }
+    antra.jsonutil.put_value(mut o, "artists", antra.jsonutil.list(move artists))
+    antra.jsonutil.put_str(mut o, "album", album.trim())
+    antra.jsonutil.put_str(mut o, "artist_string", clean_artist)
+    let genres: buf<std.json.Value> = std.buf.new<std.json.Value>()
+    antra.jsonutil.put_value(mut o, "genres", antra.jsonutil.list(move genres))
+    antra.jsonutil.put_value(mut o, "isrc", std.json.Value.Null)
+    antra.jsonutil.put_value(mut o, "duration_ms", std.json.Value.Null)
+    antra.jsonutil.put_value(mut o, "track_number", std.json.Value.Null)
+    antra.jsonutil.put_value(mut o, "disc_number", std.json.Value.Null)
+    antra.jsonutil.put_value(mut o, "release_date", std.json.Value.Null)
+    antra.jsonutil.put_value(mut o, "composer", std.json.Value.Null)
+    antra.jsonutil.put_value(mut o, "spotify_url", std.json.Value.Null)
+    antra.jsonutil.finish(move o)
+}
+
+fn split_artist_title(raw: str) -> (str, str) {
+    let text: str = raw.trim()
+    match find_opt(text, " - ") {
+        .Some(at) => (text[at + 3u64..].clone(), text[..at].clone()),
+        .None => (text.clone(), ""),
+    }
+}
+
+fn csv_split(line: str) -> Vec<str> {
+    let out: Vec<str> = Vec.new()
+    let mut_field: str = ""
+    let in_quotes: bool = false
+    let i: u64 = 0u64
+    while i < line.len() {
+        let b: u8 = line.byte(i)
+        if in_quotes {
+            if b == 34u8 {
+                if i + 1u64 < line.len() && line.byte(i + 1u64) == 34u8 {
+                    mut_field.push("\"")
+                    i += 1u64
+                } else {
+                    in_quotes = false
+                }
+            } else {
+                mut_field.push(line[i..i + 1u64])
+            }
+        } else if b == 34u8 {
+            in_quotes = true
+        } else if b == 44u8 {
+            out.push(mut_field.trim())
+            mut_field = ""
+        } else {
+            mut_field.push(line[i..i + 1u64])
+        }
+        i += 1u64
+    }
+    out.push(mut_field.trim())
+    out
+}
+
+fn parse_csv_tracks(content: str) -> Vec<std.json.Value> {
+    let out: Vec<std.json.Value> = Vec.new()
+    let header: bool = true
+    let idx_title: i64 = 0i64
+    let idx_artist: i64 = 1i64
+    let idx_album: i64 = 2i64
+    for line in content.split("\n") {
+        let clean: str = line.trim()
+        if clean.len() == 0u64 { continue }
+        let fields: Vec<str> = csv_split(clean)
+        if header {
+            header = false
+            let lower: str = clean.lower()
+            if lower.contains("title") {
+                for i in 0..fields.len() {
+                    let name: str = fields[i].trim().lower()
+                    if name == "title" { idx_title = i.to_i64() }
+                    else if name == "artist" || name == "artists" { idx_artist = i.to_i64() }
+                    else if name == "album" { idx_album = i.to_i64() }
+                }
+                continue
+            }
+        }
+        let title: str = if idx_title >= 0i64 && idx_title.to_u64() < fields.len() { fields[idx_title.to_u64()] } else { "" }
+        let artist: str = if idx_artist >= 0i64 && idx_artist.to_u64() < fields.len() { fields[idx_artist.to_u64()] } else { "" }
+        let album: str = if idx_album >= 0i64 && idx_album.to_u64() < fields.len() { fields[idx_album.to_u64()] } else { "" }
+        if title.len() > 0u64 || artist.len() > 0u64 {
+            out.push(normalize_track(title, artist, album))
+        }
+    }
+    out
+}
+
+fn parse_m3u8_tracks(content: str) -> Vec<std.json.Value> {
+    let out: Vec<std.json.Value> = Vec.new()
+    let pending: str = ""
+    let has_pending: bool = false
+    for line in content.split("\n") {
+        let clean: str = line.trim()
+        if clean.len() == 0u64 { continue }
+        if clean.starts_with("#EXTINF:") {
+            match find_opt(clean, ",") {
+                .Some(at) => pending = clean[at + 1u64..].trim(),
+                .None => pending = "",
+            }
+            has_pending = true
+        } else if !clean.starts_with("#") {
+            if has_pending {
+                let (title, artist) = split_artist_title(if pending.contains(" - ") {
+                    pending.clone()
+                } else if clean.contains("/") {
+                    clean.clone()
+                } else {
+                    pending.clone()
+                })
+                out.push(normalize_track(title, artist, ""))
+                pending = ""
+                has_pending = false
+            } else {
+                let (title, artist) = split_artist_title(clean)
+                out.push(normalize_track(title, artist, ""))
+            }
+        }
+    }
+    if has_pending {
+        let (title, artist) = split_artist_title(pending)
+        out.push(normalize_track(title, artist, ""))
+    }
+    out
+}
+
+fn parse_txt_tracks(content: str) -> Vec<std.json.Value> {
+    let out: Vec<std.json.Value> = Vec.new()
+    for line in content.split("\n") {
+        let clean: str = line.trim()
+        if clean.len() == 0u64 { continue }
+        let (title, artist) = split_artist_title(clean)
+        out.push(normalize_track(title, artist, ""))
+    }
+    out
+}
+
+fn xml_tag_value(block: str, tag: str) -> Option<str> {
+    let open: str = "<${tag}>"
+    let close: str = "</${tag}>"
+    let start: u64 = match find_opt(block, open) {
+        .Some(v) => v + open.len(),
+        .None => return .None,
+    }
+    let end: u64 = match find_opt(block[start..].clone(), close) {
+        .Some(v) => v,
+        .None => return .None,
+    }
+    .Some(block[start..start + end].clone())
+}
+
+fn parse_xspf_tracks(content: str) -> Vec<std.json.Value> {
+    let out: Vec<std.json.Value> = Vec.new()
+    let rest: str = content.clone()
+    loop {
+        let start: u64 = match find_opt(rest, "<track>") {
+            .Some(v) => v + 7u64,
+            .None => break,
+        }
+        let after: str = rest[start..].clone()
+        let end: u64 = match find_opt(after, "</track>") {
+            .Some(v) => v,
+            .None => break,
+        }
+        let block: str = after[..end].clone()
+        let title: str = xml_tag_value(block, "title") ?? ""
+        let artist: str = xml_tag_value(block, "creator") ?? (xml_tag_value(block, "artist") ?? "").clone()
+        let album: str = xml_tag_value(block, "album") ?? ""
+        out.push(normalize_track(title, artist, album))
+        rest = after[end + 8u64..].clone()
+    }
+    out
+}
+
+fn parse_json_tracks(content: str) -> (str, Vec<std.json.Value>) {
+    let out: Vec<std.json.Value> = Vec.new()
+    let parsed: std.json.Value = std.json.Value.parse(content) ?? std.json.Value.Null
+    let name: str = ""
+    let source: std.json.Value = parsed
+    if source.is_object() {
+        name = antra.jsonutil.vstr(source, "name") ?? (antra.jsonutil.vstr(source, "playlist_title") ?? "").clone()
+        source = antra.jsonutil.vget(source, "tracks") ?? std.json.Value.Null
+    }
+    if source is .List { items } {
+        for i in 0..std.buf.len(items) {
+            let item: std.json.Value = std.buf.get(items, i)
+            if item.is_object() {
+                let title: str = antra.jsonutil.vstr(item, "title") ?? ""
+                let album: str = antra.jsonutil.vstr(item, "album") ?? ""
+                let artist: str = antra.jsonutil.vstr(item, "artist_string") ?? (antra.jsonutil.vstr(item, "artist") ?? "").clone()
+                if artist.len() == 0u64 {
+                    if antra.jsonutil.vget(item, "artists") is .Some(arts) {
+                        if arts is .List { items } {
+                            let joined: str = ""
+                            for k in 0..std.buf.len(items) {
+                                let nv: std.json.Value = std.buf.get(items, k)
+                                if nv is .Str { value } {
+                                    if joined.len() > 0u64 { joined.push(", ") }
+                                    joined.push(value)
+                                }
+                            }
+                            artist = joined
+                        } else if arts is .Str { value } {
+                            artist = value
+                        }
+                    }
+                }
+                out.push(normalize_track(title, artist, album))
+            }
+        }
+    }
+    (name, out)
+}
+
+pub fn handle_import(
+    req: http.Request,
+    settings: antra.config.Settings,
+    request_id: str,
+) -> http.Response needs { std.sys.Env, std.sys.Fs } {
+    let parsed: Option<(str, str)> = multipart_file(req)
+    let (filename, content): (str, str) = match parsed {
+        .Some(pair) => pair,
+        .None => return error_from(antra.errors.bad_request("multipart form field 'file' is required"), request_id),
+    }
+    let fmt: str = detect_format(filename, content)
+    let name: str = ""
+    let tracks: Vec<std.json.Value> = Vec.new()
+    if fmt == "json" {
+        let (json_name, json_tracks) = parse_json_tracks(content)
+        name = json_name
+        tracks = json_tracks
+    } else if fmt == "csv" {
+        tracks = parse_csv_tracks(content)
+    } else if fmt == "m3u8" {
+        tracks = parse_m3u8_tracks(content)
+    } else if fmt == "xspf" {
+        tracks = parse_xspf_tracks(content)
+    } else {
+        tracks = parse_txt_tracks(content)
+    }
+    let final_name: str = if name.len() > 0u64 { name } else { "Imported Playlist" }
+    let o: std.json.ObjectBuilder = antra.jsonutil.obj()
+    antra.jsonutil.put_str(mut o, "name", final_name)
+    antra.jsonutil.put_u64(mut o, "track_count", tracks.len())
+    let arr: buf<std.json.Value> = std.buf.new<std.json.Value>()
+    for i in 0..tracks.len() {
+        std.buf.push(mut arr, tracks[i].clone())
+    }
+    antra.jsonutil.put_value(mut o, "tracks", antra.jsonutil.list(move arr))
+    http.Response.json(200u16, antra.jsonutil.finish(move o))
+}

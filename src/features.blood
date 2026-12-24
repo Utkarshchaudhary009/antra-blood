@@ -1,0 +1,48 @@
+namespace antra.features
+
+struct FeatureDef {
+    key: str
+    label: str
+}
+
+fn defs() -> Vec<FeatureDef> {
+    let out: Vec<FeatureDef> = Vec.new()
+    out.push(FeatureDef { key: "search", label: "catalog search" })
+    out.push(FeatureDef { key: "metadata", label: "track metadata" })
+    out.push(FeatureDef { key: "discography", label: "artist discography" })
+    out.push(FeatureDef { key: "discovery", label: "discovery" })
+    out.push(FeatureDef { key: "availability", label: "availability" })
+    out.push(FeatureDef { key: "library", label: "library scans" })
+    out.push(FeatureDef { key: "cleanup", label: "cleanup" })
+    out.push(FeatureDef { key: "files", label: "file inspection" })
+    out.push(FeatureDef { key: "lyrics", label: "lyrics" })
+    out.push(FeatureDef { key: "tagger", label: "tagger" })
+    out.push(FeatureDef { key: "playlist", label: "playlist import/export" })
+    out.push(FeatureDef { key: "loudness", label: "loudness analysis" })
+    out
+}
+
+pub fn is_native(key: str) -> bool {
+    key == "playlist"
+}
+
+pub fn feature_map() -> std.json.Value {
+    let map: std.json.ObjectBuilder = antra.jsonutil.obj()
+    for f in defs() {
+        let o: std.json.ObjectBuilder = antra.jsonutil.obj()
+        antra.jsonutil.put_bool(mut o, "available", is_native(f.key))
+        if !is_native(f.key) {
+            antra.jsonutil.put_str(mut o, "error", "feature is not yet ported to the Blood-native engine")
+        }
+        antra.jsonutil.put_value(mut map, f.key, antra.jsonutil.finish(move o))
+    }
+    antra.jsonutil.finish(move map)
+}
+
+pub fn feature_flags() -> std.json.Value {
+    let o: std.json.ObjectBuilder = antra.jsonutil.obj()
+    for f in defs() {
+        antra.jsonutil.put_bool(mut o, f.key, is_native(f.key))
+    }
+    antra.jsonutil.finish(move o)
+}

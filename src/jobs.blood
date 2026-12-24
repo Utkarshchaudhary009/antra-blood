@@ -1,0 +1,178 @@
+namespace antra.jobs
+
+struct JobEvent {
+    kind: str
+    status: str
+    at_ms: i64
+}
+
+struct Job {
+    id: str
+    name: str
+    status: str
+    created_ms: i64
+    started_ms: i64
+    finished_ms: i64
+    result_json: str
+    error: Option<str>
+    events: Vec<JobEvent>
+}
+
+pub struct JobStore {
+    jobs: Vec<Job>
+    seq: u64
+}
+
+pub fn new_store() -> std.sync.Shared<std.sync.Mutex<JobStore>> {
+    std.sync.Shared.new_mutex<JobStore>(JobStore { jobs: Vec.new<Job>(), seq: 0u64 })
+}
+
+fn clock_ms() -> i64 needs { std.sys.Clock } {
+    std.sys.Clock.wall().ns / 1000000i64
+}
+
+fn fmt_hex(value: u64) -> str {
+    if value == 0u64 { return "0" }
+    let n: u64 = value
+    let out: str = ""
+    while n > 0u64 {
+        let d: u8 = (n & 15u64).to_u8()
+        if d < 10u8 { out.push_byte(48u8 + d) } else { out.push_byte(87u8 + d) }
+        n = n >> 4u64
+    }
+    out
+}
+
+pub fn next_id(store: std.sync.Shared<std.sync.Mutex<JobStore>>) -> str needs { std.sys.Clock } {
+    let seq: u64 = std.sync.Shared.with_mutex<JobStore, u64>(store, |mut state: JobStore| -> u64 {
+        state.seq += 1u64
+        state.seq
+    })
+    let ms: i64 = clock_ms()
+    "job-${fmt_hex(seq)}-${fmt_hex(ms.to_u64())}"
+}
+
+pub fn submit(
+    store: std.sync.Shared<std.sync.Mutex<JobStore>>,
+    name: str,
+    result_json: str,
+) -> Job needs { std.sys.Clock } {
+    let created: i64 = clock_ms()
+    let started: i64 = clock_ms()
+    let finished: i64 = clock_ms()
+    let events: Vec<JobEvent> = Vec.new()
+    events.push(JobEvent { kind: "queued", status: "queued", at_ms: created })
+    events.push(JobEvent { kind: "started", status: "running", at_ms: started })
+    events.push(JobEvent { kind: "finished", status: "succeeded", at_ms: finished })
+    let job: Job = Job {
+        id: next_id(store),
+        name: name.clone(),
+        status: "succeeded",
+        created_ms: created,
+        started_ms: started,
+        finished_ms: finished,
+        result_json: result_json.clone(),
+        error: .None,
+        events: events,
+    }
+    std.sync.Shared.with_mutex<JobStore, ()>(store, |mut state: JobStore| -> () {
+        state.jobs.push(job.clone())
+    })
+    job
+}
+
+pub fn list(store: std.sync.Shared<std.sync.Mutex<JobStore>>) -> Vec<Job> {
+    std.sync.Shared.with_mutex<JobStore, Vec<Job>>(store, |mut state: JobStore| -> Vec<Job> {
+        state.jobs.clone()
+    })
+}
+
+pub fn get(store: std.sync.Shared<std.sync.Mutex<JobStore>>, id: str) -> Option<Job> {
+    std.sync.Shared.with_mutex<JobStore, Option<Job>>(store, |mut state: JobStore| -> Option<Job> {
+        for j in state.jobs {
+            if j.id == id {
+                return .Some(j.clone())
+            }
+        }
+        .None
+    })
+}
+
+fn seconds(ms: i64) -> f64 {
+    ms.to_f64() / 1000.0
+}
+
+pub fn public_value(job: Job) -> std.json.Value {
+    let o: std.json.ObjectBuilder = antra.jsonutil.obj()
+    antra.jsonutil.put_str(mut o, "id", job.id)
+    antra.jsonutil.put_str(mut o, "name", job.name)
+    antra.jsonutil.put_str(mut o, "status", job.status)
+    antra.jsonutil.put_value(mut o, "created_at", std.json.Value.from_f64(seconds(job.created_ms)))
+    if job.started_ms > 0i64 {
+        antra.jsonutil.put_value(mut o, "started_at", std.json.Value.from_f64(seconds(job.started_ms)))
+    } else {
+        antra.jsonutil.put_value(mut o, "started_at", std.json.Value.Null)
+    }
+    if job.finished_ms > 0i64 {
+        antra.jsonutil.put_value(mut o, "finished_at", std.json.Value.from_f64(seconds(job.finished_ms)))
+    } else {
+        antra.jsonutil.put_value(mut o, "finished_at", std.json.Value.Null)
+    }
+    let start_ms: i64 = if job.started_ms > 0i64 { job.started_ms } else { job.created_ms }
+    let end_ms: i64 = if job.finished_ms > 0i64 { job.finished_ms } else { job.started_ms }
+    antra.jsonutil.put_value(mut o, "duration_seconds", std.json.Value.from_f64((end_ms - start_ms).to_f64() / 1000.0))
+    let parsed: std.json.Value = std.json.Value.parse(job.result_json) ?? std.json.Value.Null
+    antra.jsonutil.put_value(mut o, "result", parsed)
+    match job.error {
+        .Some(message) => antra.jsonutil.put_str(mut o, "error", message),
+        .None => antra.jsonutil.put_value(mut o, "error", std.json.Value.Null),
+    }
+    antra.jsonutil.finish(move o)
+}
+
+pub fn events_json(job: Job) -> str {
+    let items: buf<std.json.Value> = std.buf.new<std.json.Value>()
+    for ev in job.events {
+        let e: std.json.ObjectBuilder = antra.jsonutil.obj()
+        antra.jsonutil.put_str(mut e, "job_id", job.id)
+        antra.jsonutil.put_str(mut e, "type", ev.kind)
+        if ev.kind == "finished" {
+            antra.jsonutil.put_str(mut e, "status", ev.status)
+        }
+        antra.jsonutil.put_value(mut e, "at", std.json.Value.from_f64(seconds(ev.at_ms)))
+        std.buf.push(mut items, antra.jsonutil.finish(move e))
+    }
+    std.json.encode(std.json.Value.List { items: items })
+}
+
+pub fn sse_body(job: Job) -> str {
+    let out: str = ""
+    for frame in events_json_parts(job) {
+        out.push(http.format_sse_event(.None, .None, frame, .None))
+    }
+    let done: std.json.ObjectBuilder = antra.jsonutil.obj()
+    antra.jsonutil.put_str(mut done, "job_id", job.id)
+    antra.jsonutil.put_str(mut done, "type", "done")
+    antra.jsonutil.put_value(mut done, "result", std.json.Value.parse(job.result_json) ?? std.json.Value.Null)
+    match job.error {
+        .Some(message) => antra.jsonutil.put_str(mut done, "error", message),
+        .None => antra.jsonutil.put_value(mut done, "error", std.json.Value.Null),
+    }
+    out.push(http.format_sse_event(.None, .None, std.json.encode(antra.jsonutil.finish(move done)), .None))
+    out
+}
+
+fn events_json_parts(job: Job) -> Vec<str> {
+    let out: Vec<str> = Vec.new()
+    for ev in job.events {
+        let e: std.json.ObjectBuilder = antra.jsonutil.obj()
+        antra.jsonutil.put_str(mut e, "job_id", job.id)
+        antra.jsonutil.put_str(mut e, "type", ev.kind)
+        if ev.kind == "finished" {
+            antra.jsonutil.put_str(mut e, "status", ev.status)
+        }
+        antra.jsonutil.put_value(mut e, "at", std.json.Value.from_f64(seconds(ev.at_ms)))
+        out.push(std.json.encode(antra.jsonutil.finish(move e)))
+    }
+    out
+}

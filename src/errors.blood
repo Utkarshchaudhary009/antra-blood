@@ -1,0 +1,75 @@
+namespace antra.errors
+
+
+pub struct AppError {
+    pub status: u16
+    pub code: str
+    pub message: str
+    pub details: Option<std.json.Value>
+}
+
+pub fn bad_request(message: str) -> AppError {
+    AppError { status: 400u16, code: "bad_request", message: message.clone(), details: .None }
+}
+
+pub fn forbidden(message: str) -> AppError {
+    AppError { status: 403u16, code: "forbidden", message: message.clone(), details: .None }
+}
+
+pub fn not_found(message: str) -> AppError {
+    AppError { status: 404u16, code: "not_found", message: message.clone(), details: .None }
+}
+
+pub fn unsafe_request(message: str) -> AppError {
+    AppError { status: 400u16, code: "unsafe_request", message: message.clone(), details: .None }
+}
+
+pub fn engine_unavailable(message: str) -> AppError {
+    AppError { status: 503u16, code: "engine_unavailable", message: message.clone(), details: .None }
+}
+
+pub fn feature_unavailable(message: str) -> AppError {
+    AppError { status: 503u16, code: "feature_unavailable", message: message.clone(), details: .None }
+}
+
+pub fn upstream_error(message: str) -> AppError {
+    AppError { status: 502u16, code: "upstream_error", message: message.clone(), details: .None }
+}
+
+pub fn rate_limited(message: str, retry_after_seconds: i64) -> AppError {
+    let d: std.json.ObjectBuilder = antra.jsonutil.obj()
+    antra.jsonutil.put_i64(mut d, "retry_after_seconds", retry_after_seconds)
+    AppError {
+        status: 429u16,
+        code: "rate_limited",
+        message: message.clone(),
+        details: .Some(antra.jsonutil.finish(move d)),
+    }
+}
+
+pub fn internal_error(message: str) -> AppError {
+    AppError { status: 500u16, code: "internal_error", message: message.clone(), details: .None }
+}
+
+pub fn payload(e: AppError, request_id: Option<str>) -> std.json.Value {
+    let inner: std.json.ObjectBuilder = antra.jsonutil.obj()
+    antra.jsonutil.put_str(mut inner, "code", e.code)
+    antra.jsonutil.put_str(mut inner, "message", e.message)
+    match e.details {
+        .Some(d) => antra.jsonutil.put_value(mut inner, "details", d),
+        .None => antra.jsonutil.put_value(mut inner, "details", std.json.Value.Null),
+    }
+    let root: std.json.ObjectBuilder = antra.jsonutil.obj()
+    antra.jsonutil.put_value(mut root, "error", antra.jsonutil.finish(move inner))
+    antra.jsonutil.put_opt_str(mut root, "request_id", request_id)
+    antra.jsonutil.finish(move root)
+}
+
+pub fn to_response(e: AppError, request_id: Option<str>) -> http.Response {
+    let value: std.json.Value = payload(e, request_id)
+    http.Response.json(e.status, value)
+}
+
+pub fn validation_error(message: str) -> AppError {
+    AppError { status: 422u16, code: "validation_error", message: message.clone(), details: .None }
+}

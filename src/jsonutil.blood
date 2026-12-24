@@ -1,0 +1,86 @@
+namespace antra.jsonutil
+
+pub fn obj() -> std.json.ObjectBuilder {
+    std.json.object()
+}
+
+pub fn put_str(mut o: std.json.ObjectBuilder, key: str, value: str) {
+    std.json.ObjectBuilder.push(mut o, key, std.json.Value.Str { value: value.clone() })
+}
+
+pub fn put_opt_str(mut o: std.json.ObjectBuilder, key: str, value: Option<str>) {
+    match value {
+        .Some(v) => std.json.ObjectBuilder.push(mut o, key, std.json.Value.Str { value: v.clone() }),
+        .None => std.json.ObjectBuilder.push(mut o, key, std.json.Value.Null),
+    }
+}
+
+pub fn put_u64(mut o: std.json.ObjectBuilder, key: str, value: u64) {
+    std.json.ObjectBuilder.push(mut o, key, std.json.Value.from_u64(value))
+}
+
+pub fn put_i64(mut o: std.json.ObjectBuilder, key: str, value: i64) {
+    std.json.ObjectBuilder.push(mut o, key, std.json.Value.from_i64(value))
+}
+
+pub fn put_bool(mut o: std.json.ObjectBuilder, key: str, value: bool) {
+    std.json.ObjectBuilder.push(mut o, key, std.json.Value.Bool { value: value })
+}
+
+pub fn put_value(mut o: std.json.ObjectBuilder, key: str, value: std.json.Value) {
+    std.json.ObjectBuilder.push(mut o, key, value.clone())
+}
+
+pub fn finish(move o: std.json.ObjectBuilder) -> std.json.Value {
+    std.json.ObjectBuilder.finish(move o)
+}
+
+pub fn list(move items: buf<std.json.Value>) -> std.json.Value {
+    std.json.Value.List { items: items }
+}
+
+pub fn str_value(value: str) -> std.json.Value {
+    std.json.Value.Str { value: value.clone() }
+}
+
+pub fn opt_str_value(value: Option<str>) -> std.json.Value {
+    match value {
+        .Some(v) => std.json.Value.Str { value: v.clone() },
+        .None => std.json.Value.Null,
+    }
+}
+
+pub fn vget(v: std.json.Value, key: str) -> Option<std.json.Value> {
+    match v {
+        .Object { keys, values } => {
+            for i in 0..std.buf.len(keys) {
+                if keys[i] == key {
+                    return .Some(values[i].clone())
+                }
+            }
+            .None
+        },
+        _ => .None,
+    }
+}
+
+pub fn vstr(v: std.json.Value, key: str) -> Option<str> {
+    match vget(v, key) {
+        .Some(found) => found.as_str(),
+        .None => .None,
+    }
+}
+
+pub fn vbool(v: std.json.Value, key: str) -> Option<bool> {
+    match vget(v, key) {
+        .Some(found) => found.as_bool(),
+        .None => .None,
+    }
+}
+
+pub fn vlist(v: std.json.Value) -> Option<buf<std.json.Value>> {
+    match v {
+        .List { items } => .Some(items.clone()),
+        _ => .None,
+    }
+}

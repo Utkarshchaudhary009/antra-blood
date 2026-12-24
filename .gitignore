@@ -3,3 +3,4 @@ target/
 *.o
 *.tmp
 .DS_Store
+/main

@@ -1,0 +1,268 @@
+namespace antra.app
+
+struct Limiter {
+    hits: Vec<u64>
+}
+
+fn counter_next(store: std.sync.Shared<std.sync.Mutex<u64>>) -> u64 {
+    std.sync.Shared.with_mutex<u64, u64>(store, |mut n: u64| -> u64 {
+        n += 1u64
+        n
+    })
+}
+
+fn fmt_hex(value: u64) -> str {
+    if value == 0u64 { return "0" }
+    let n: u64 = value
+    let out: str = ""
+    while n > 0u64 {
+        let d: u8 = (n & 15u64).to_u8()
+        if d < 10u8 { out.push_byte(48u8 + d) } else { out.push_byte(87u8 + d) }
+        n = n >> 4u64
+    }
+    out
+}
+
+fn make_request_id(req: http.Request, counter: std.sync.Shared<std.sync.Mutex<u64>>) -> str needs { std.sys.Clock } {
+    match req.header("X-Request-ID") {
+        .Some(raw) => {
+            let v: str = raw.trim()
+            if v.len() > 0u64 && v.len() <= 128u64 && !v.contains("\r") && !v.contains("\n") {
+                return v
+            }
+        },
+        .None => (),
+    }
+    let seq: u64 = counter_next(counter)
+    let ms: u64 = (std.sys.Clock.wall().ns / 1000000i64).to_u64()
+    "${fmt_hex(ms)}${fmt_hex(seq)}"
+}
+
+fn limiter_check(
+    store: std.sync.Shared<std.sync.Mutex<Limiter>>,
+    limit: i64,
+) -> Option<i64> needs { std.sys.Clock } {
+    let cap: u64 = if limit < 1i64 { 1u64 } else { limit.to_u64() }
+    let now: u64 = std.sys.Clock.now()
+    let window: u64 = 60000000000u64
+    std.sync.Shared.with_mutex<Limiter, Option<i64>>(store, |mut state: Limiter| -> Option<i64> {
+        let kept: Vec<u64> = Vec.new()
+        for hit in state.hits {
+            if now - hit <= window {
+                kept.push(hit)
+            }
+        }
+        state.hits = kept
+        if state.hits.len() >= cap {
+            let oldest: u64 = state.hits[0u64]
+            let elapsed: u64 = now - oldest
+            let remaining_ns: u64 = if window > elapsed { window - elapsed } else { 1u64 }
+            let secs: i64 = (remaining_ns / 1000000000u64).to_i64()
+            let retry: i64 = if secs < 1i64 { 1i64 } else { secs }
+            return .Some(retry)
+        }
+        state.hits.push(now)
+        .None
+    })
+}
+
+fn engine_status_value(settings: antra.config.Settings) -> std.json.Value needs { std.sys.Fs } {
+    let found: bool = try {
+        std.sys.Fs.exists(settings.engine_path)?
+    } catch {
+        std.sys.IoError { .. } => false,
+    }
+    let o: std.json.ObjectBuilder = antra.jsonutil.obj()
+    antra.jsonutil.put_str(mut o, "engine_path", settings.engine_path)
+    antra.jsonutil.put_bool(mut o, "engine_found", found)
+    antra.jsonutil.put_bool(mut o, "available", false)
+    antra.jsonutil.put_value(mut o, "features", antra.features.feature_map())
+    antra.jsonutil.finish(move o)
+}
+
+fn health_value(settings: antra.config.Settings) -> std.json.Value needs { std.sys.Fs } {
+    let o: std.json.ObjectBuilder = antra.jsonutil.obj()
+    antra.jsonutil.put_str(mut o, "status", "degraded")
+    antra.jsonutil.put_str(mut o, "version", antra.config.VERSION)
+    antra.jsonutil.put_value(mut o, "engine", engine_status_value(settings))
+    antra.jsonutil.put_bool(mut o, "writes_enabled", settings.allow_writes)
+    antra.jsonutil.put_str(mut o, "library_root", settings.library_root)
+    antra.jsonutil.finish(move o)
+}
+
+fn config_value(settings: antra.config.Settings) -> std.json.Value {
+    let o: std.json.ObjectBuilder = antra.jsonutil.obj()
+    antra.jsonutil.put_str(mut o, "engine_path", settings.engine_path)
+    antra.jsonutil.put_str(mut o, "library_root", settings.library_root)
+    antra.jsonutil.put_bool(mut o, "allow_writes", settings.allow_writes)
+    antra.jsonutil.put_i64(mut o, "rate_limit_per_minute", settings.rate_limit_per_minute)
+    antra.jsonutil.put_i64(mut o, "max_artwork_bytes", settings.max_artwork_bytes)
+    let origins: buf<std.json.Value> = std.buf.new<std.json.Value>()
+    for origin in settings.cors_origins {
+        std.buf.push(mut origins, antra.jsonutil.str_value(origin))
+    }
+    antra.jsonutil.put_value(mut o, "cors_origins", antra.jsonutil.list(move origins))
+    if settings.opencode_model.len() > 0u64 {
+        antra.jsonutil.put_str(mut o, "opencode_model", settings.opencode_model)
+    } else {
+        antra.jsonutil.put_value(mut o, "opencode_model", std.json.Value.Null)
+    }
+    antra.jsonutil.finish(move o)
+}
+
+fn root_value() -> std.json.Value {
+    let o: std.json.ObjectBuilder = antra.jsonutil.obj()
+    antra.jsonutil.put_str(mut o, "name", "Antra API")
+    antra.jsonutil.put_str(mut o, "version", antra.config.VERSION)
+    antra.jsonutil.put_str(mut o, "docs", "/docs")
+    antra.jsonutil.put_str(mut o, "openapi", "/openapi.json")
+    antra.jsonutil.put_str(mut o, "health", "/health")
+    antra.jsonutil.finish(move o)
+}
+
+fn with_request_id(req: http.Request, move response: http.Response, request_id: str, cors: http.CorsConfig) -> http.Response {
+    let ans: http.Response = response
+    req.apply_cors(mut ans, cors)
+    ans.with_added_header("X-Request-ID", request_id.clone())
+}
+
+fn stub_response(request_id: str, feature: str) -> http.Response {
+    let e: antra.errors.AppError = antra.errors.feature_unavailable(
+        "Feature '${feature}' is not yet ported to the Blood-native engine")
+    antra.errors.to_response(e, .Some(request_id.clone()))
+}
+
+layer AntraApp: http.App needs { std.sys.Env, std.sys.Clock, std.sys.Fs } {
+    let counter: std.sync.Shared<std.sync.Mutex<u64>> = std.sync.Shared.new_mutex<u64>(0u64)
+    let limiter: std.sync.Shared<std.sync.Mutex<Limiter>> = std.sync.Shared.new_mutex<Limiter>(Limiter { hits: Vec.new<u64>() })
+    let jobs: std.sync.Shared<std.sync.Mutex<antra.jobs.JobStore>> = antra.jobs.new_store()
+
+    fn routes(mut b: http.RouterBuilder) fails { http.RouteConflict } {
+        b.add(.Get, "/", 1u32)?
+        b.add(.Get, "/health", 2u32)?
+        b.add(.Get, "/api/v1/system/health", 3u32)?
+        b.add(.Get, "/api/v1/system/status", 4u32)?
+        b.add(.Get, "/api/v1/system/config", 5u32)?
+        b.add(.Get, "/api/v1/playlists/formats", 6u32)?
+        b.add(.Post, "/api/v1/playlists/export", 7u32)?
+        b.add(.Post, "/api/v1/playlists/import", 8u32)?
+        b.add(.Get, "/api/v1/jobs", 9u32)?
+        b.add(.Get, "/api/v1/jobs/{job_id}", 10u32)?
+        b.add(.Get, "/api/v1/jobs/{job_id}/events", 11u32)?
+        b.add(.Get, "/api/v1/search", 12u32)?
+        b.add(.Get, "/api/v1/artists/search", 13u32)?
+        b.add(.Get, "/api/v1/discography", 14u32)?
+        b.add(.Get, "/api/v1/discovery", 15u32)?
+        b.add(.Get, "/api/v1/discovery/genres", 16u32)?
+        b.add(.Get, "/api/v1/track/metadata", 17u32)?
+        b.add(.Get, "/api/v1/artwork", 18u32)?
+        b.add(.Get, "/api/v1/track/download", 19u32)?
+        b.add(.Get, "/api/v1/availability", 20u32)?
+        b.add(.Post, "/api/v1/files/inspect", 21u32)?
+        b.add(.Post, "/api/v1/files/analyze", 22u32)?
+        b.add(.Post, "/api/v1/files/lyrics", 23u32)?
+        b.add(.Post, "/api/v1/files/tag", 24u32)?
+        b.add(.Get, "/api/v1/library/duplicates/albums", 25u32)?
+        b.add(.Get, "/api/v1/library/duplicates/songs", 26u32)?
+        b.add(.Get, "/api/v1/library/cleanup/candidates", 27u32)?
+        b.add(.Post, "/api/v1/library/dedupe/albums", 28u32)?
+        b.add(.Post, "/api/v1/library/dedupe/songs", 29u32)?
+        b.add(.Post, "/api/v1/library/cleanup", 30u32)?
+        b.add(.Post, "/api/v1/suggest", 31u32)?
+        b.add(.Get, "/api/v1/suggest", 32u32)?
+    }
+
+    fn handle(mut req: http.Request) -> http.Response {
+        let settings: antra.config.Settings = antra.config.load()
+        let cors: http.CorsConfig = http.CorsConfig {
+            allow_origins: settings.cors_origins.clone(),
+            allow_methods: "*",
+            allow_headers: "*",
+            allow_credentials: false,
+        }
+        let request_id: str = make_request_id(req, counter)
+        if req.cors_preflight(cors) is .Some(pre) {
+            return with_request_id(req, move pre, request_id, cors)
+        }
+        let skip_limit: bool = req.route_id == 1u32 || req.route_id == 2u32
+        if !skip_limit {
+            match limiter_check(limiter, settings.rate_limit_per_minute) {
+                .Some(retry) => {
+                    let limited: antra.errors.AppError = antra.errors.rate_limited(
+                        "rate limit exceeded (${settings.rate_limit_per_minute}/min)", retry)
+                    let resp: http.Response = antra.errors.to_response(limited, .Some(request_id.clone()))
+                    return with_request_id(req, move resp, request_id, cors)
+                },
+                .None => (),
+            }
+        }
+        if http.unmatched_response(req) is .Some(unmatched) {
+            return with_request_id(req, move unmatched, request_id, cors)
+        }
+        let response: http.Response = match req.route_id {
+            1u32 => http.Response.json(200u16, root_value()),
+            2u32 => http.Response.json(200u16, health_value(settings)),
+            3u32 => http.Response.json(200u16, health_value(settings)),
+            4u32 => http.Response.json(200u16, engine_status_value(settings)),
+            5u32 => http.Response.json(200u16, config_value(settings)),
+            6u32 => http.Response.json(200u16, antra.playlist.formats_value()),
+            7u32 => antra.playlist.handle_export(req, settings, request_id),
+            8u32 => antra.playlist.handle_import(req, settings, request_id),
+            9u32 => {
+                let items: Vec<antra.jobs.Job> = antra.jobs.list(jobs)
+                let arr: buf<std.json.Value> = std.buf.new<std.json.Value>()
+                for j in items {
+                    std.buf.push(mut arr, antra.jobs.public_value(j))
+                }
+                let o: std.json.ObjectBuilder = antra.jsonutil.obj()
+                antra.jsonutil.put_u64(mut o, "count", std.buf.len(arr))
+                antra.jsonutil.put_value(mut o, "jobs", antra.jsonutil.list(move arr))
+                http.Response.json(200u16, antra.jsonutil.finish(move o))
+            },
+            10u32 => {
+                let id: str = req.param(0u64) ?? ""
+                match antra.jobs.get(jobs, id) {
+                    .Some(job) => http.Response.json(200u16, antra.jobs.public_value(job)),
+                    .None => antra.errors.to_response(antra.errors.not_found("job not found: ${id}"), .Some(request_id.clone())),
+                }
+            },
+            11u32 => {
+                let id: str = req.param(0u64) ?? ""
+                match antra.jobs.get(jobs, id) {
+                    .Some(job) => http.Response.text(200u16, antra.jobs.sse_body(job))
+                        .with_header("Content-Type", "text/event-stream")
+                        .with_added_header("Cache-Control", "no-cache")
+                        .with_added_header("X-Accel-Buffering", "no"),
+                    .None => antra.errors.to_response(antra.errors.not_found("job not found: ${id}"), .Some(request_id.clone())),
+                }
+            },
+            12u32 => stub_response(request_id, "search"),
+            13u32 => stub_response(request_id, "search"),
+            14u32 => stub_response(request_id, "discography"),
+            15u32 => stub_response(request_id, "discovery"),
+            16u32 => stub_response(request_id, "discovery"),
+            17u32 => stub_response(request_id, "metadata"),
+            18u32 => stub_response(request_id, "metadata"),
+            19u32 => stub_response(request_id, "metadata"),
+            20u32 => stub_response(request_id, "availability"),
+            21u32 => stub_response(request_id, "files"),
+            22u32 => stub_response(request_id, "files"),
+            23u32 => stub_response(request_id, "lyrics"),
+            24u32 => stub_response(request_id, "tagger"),
+            25u32 => stub_response(request_id, "library"),
+            26u32 => stub_response(request_id, "library"),
+            27u32 => stub_response(request_id, "cleanup"),
+            28u32 => stub_response(request_id, "library"),
+            29u32 => stub_response(request_id, "library"),
+            30u32 => stub_response(request_id, "cleanup"),
+            31u32 => stub_response(request_id, "suggest"),
+            32u32 => stub_response(request_id, "suggest"),
+            _ => http.Response.text(404u16, "not found"),
+        }
+        with_request_id(req, move response, request_id, cors)
+    }
+}
+
+pub fn serve(port: u16) -> () needs { std.sys.Host, http.App } fails { std.sys.IoError, http.RouteConflict } {
+    http.serve_with(port, http.ServeOptions { addr: http.ANY_ADDR }, { _ => .Continue })?
+}
