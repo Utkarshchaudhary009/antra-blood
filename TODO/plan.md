@@ -48,7 +48,7 @@ Mandatory gate for every phase PR:
 
 ### M1 — Package scaffold, config, CLI
 
-- [ ] P01: Blood package scaffold.
+- [x] P01: Blood package scaffold.
   - Scope: `package.blood` with `antra.main.main` entry and locked `http` dependency in
     `package.lock`; `.gitignore` entries for `.blood/` and `target/`; stub entrypoint that prints
     usage and exits 0. Files: `package.blood`, `package.lock`, `src/main.blood`, `.gitignore`.
