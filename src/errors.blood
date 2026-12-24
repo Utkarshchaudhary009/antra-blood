@@ -95,26 +95,49 @@ pub fn to_response(e: AppError, request_id: Option<str>) -> http.Response {
     http.Response.json(status, payload(e, request_id))
 }
 
-priv fn assert_default(e: AppError, status: u16, code: str, message: str) {
-    assert e.status == status
-    assert e.code == code
-    assert e.message == message
-    let expected: str = "{\"error\":{\"code\":\"${code}\",\"message\":\"${message}\",\"details\":null},\"request_id\":null}"
-    assert body(e, .None) == expected
-    assert to_response(e, .None).status == status
+priv struct ErrorCase {
+    status: u16
+    code: str
+}
+
+priv fn variant_for(code: str) -> AppError {
+    match code {
+        "bad_request" => bad_request("boom"),
+        "unsafe_request" => unsafe_request("boom"),
+        "forbidden" => forbidden("boom"),
+        "not_found" => not_found("boom"),
+        "method_not_allowed" => method_not_allowed("boom"),
+        "rate_limited" => rate_limited("boom"),
+        "upstream_error" => upstream_error("boom"),
+        "engine_unavailable" => engine_unavailable("boom"),
+        "feature_unavailable" => feature_unavailable("boom"),
+        "internal_error" => internal_error("boom"),
+        _ => custom("boom", code, 400u16),
+    }
 }
 
 test "every error variant has exact status code and null-detail envelope bytes" {
-    assert_default(bad_request("boom"), 400u16, "bad_request", "boom")
-    assert_default(unsafe_request("boom"), 400u16, "unsafe_request", "boom")
-    assert_default(forbidden("boom"), 403u16, "forbidden", "boom")
-    assert_default(not_found("boom"), 404u16, "not_found", "boom")
-    assert_default(method_not_allowed("boom"), 405u16, "method_not_allowed", "boom")
-    assert_default(rate_limited("boom"), 429u16, "rate_limited", "boom")
-    assert_default(upstream_error("boom"), 502u16, "upstream_error", "boom")
-    assert_default(engine_unavailable("boom"), 503u16, "engine_unavailable", "boom")
-    assert_default(feature_unavailable("boom"), 503u16, "feature_unavailable", "boom")
-    assert_default(internal_error("boom"), 500u16, "internal_error", "boom")
+    let cases: [ErrorCase; 10] = [
+        ErrorCase { status: 400u16, code: "bad_request" },
+        ErrorCase { status: 400u16, code: "unsafe_request" },
+        ErrorCase { status: 403u16, code: "forbidden" },
+        ErrorCase { status: 404u16, code: "not_found" },
+        ErrorCase { status: 405u16, code: "method_not_allowed" },
+        ErrorCase { status: 429u16, code: "rate_limited" },
+        ErrorCase { status: 502u16, code: "upstream_error" },
+        ErrorCase { status: 503u16, code: "engine_unavailable" },
+        ErrorCase { status: 503u16, code: "feature_unavailable" },
+        ErrorCase { status: 500u16, code: "internal_error" },
+    ]
+    for c in cases {
+        let e: AppError = variant_for(c.code)
+        assert e.status == c.status
+        assert e.code == c.code
+        assert e.message == "boom"
+        let expected: str = "{\"error\":{\"code\":\"${c.code}\",\"message\":\"boom\",\"details\":null},\"request_id\":null}"
+        assert body(e, .None) == expected
+        assert to_response(e, .None).status == c.status
+    }
 }
 
 test "envelope renders supplied details and request id" {
