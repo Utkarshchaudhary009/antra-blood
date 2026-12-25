@@ -1,0 +1,198 @@
+namespace antra.smoke
+
+priv struct SmokeReply {
+    status_line: str,
+    head: str,
+    body: str,
+}
+
+priv fn smoke_reply(raw: str) -> SmokeReply {
+    let parts: Vec<str> = std.text.split(raw, "\r\n\r\n")
+    let head: str = parts[0u64]
+    let body: str = if parts.len() > 1u64 { parts[1u64] } else { "" }
+    let lines: Vec<str> = std.text.split(head, "\r\n")
+    SmokeReply { status_line: lines[0u64].clone(), head: head.clone(), body: body.clone() }
+}
+
+priv fn smoke_header(r: SmokeReply, name: str) -> Option<str> {
+    let prefix: str = "${name}: "
+    let lines: Vec<str> = std.text.split(r.head, "\r\n")
+    let i: u64 = 1u64
+    while i < lines.len() {
+        let line: str = lines[i]
+        if std.text.starts_with(line, prefix) {
+            return .Some(std.text.trim(line[prefix.len..]).clone())
+        }
+        i += 1u64
+    }
+    .None
+}
+
+priv fn smoke_request(port: u16, method: str, target: str, request_id: str) -> str needs { std.sys.Net } fails { std.sys.IoError } {
+    let fd = std.sys.Net.connect(std.sys.SocketAddr.localhost(port), .None)?
+    defer std.sys.Net.close_quiet(move fd)
+    let raw: str = "${method} ${target} HTTP/1.1\r\nHost: 127.0.0.1:${port}\r\nOrigin: https://one.example\r\nX-Request-ID: ${request_id}\r\nConnection: close\r\n\r\n"
+    std.sys.Net.send(fd, raw)?
+    let out: std.bytes.Bytes = std.bytes.Bytes.new()
+    while true {
+        let got: u64 = std.sys.Net.recv_upto(fd, mut out, 4096u64)?
+        if got == 0u64 { break }
+    }
+    std.bytes.to_str(out.view_of()) ?? ""
+}
+
+priv fn free_port() -> u16 needs { std.sys.Net } fails { std.sys.IoError } {
+    let listener = http.listen(0u16)?
+    defer std.sys.Net.close_quiet(move listener)
+    std.sys.Net.local_port(listener)?
+}
+
+priv fn pause_for_server() needs { std.sys.Clock } {
+    std.time.sleep(std.time.millis(250i64))
+}
+
+priv fn assert_json_headers(r: SmokeReply, request_id: str) {
+    assert r.status_line == "HTTP/1.1 200 OK"
+    assert smoke_header(r, "Content-Type") == .Some("application/json")
+    assert smoke_header(r, "X-Request-ID") == .Some(request_id.clone())
+    assert smoke_header(r, "Vary") == .Some("Origin")
+    assert smoke_header(r, "Access-Control-Allow-Origin") == .Some("https://one.example")
+    assert smoke_header(r, "Access-Control-Expose-Headers") == .Some("X-Request-ID")
+}
+
+priv fn assert_ok(r: SmokeReply, request_id: str, expected: str) {
+    assert_json_headers(r, request_id)
+    assert r.body == expected
+}
+
+test "live binary smoke covers system routes, 404, and 429 with exact assertions" {
+    provide { std.sys.Host } {
+        let td = std.r#test.TempDir.with_prefix("antra-smoke-")?
+        defer td.close_quiet()
+        let bin: str = "${td.path()}/antra"
+        let build = std.sys.command("blood")
+        std.sys.arg(mut build, "build")
+        std.sys.arg(mut build, "-o")
+        std.sys.arg(mut build, bin)
+        build.timeout_ns = 120_000_000_000u64
+        let build_out: std.sys.Output = std.sys.Process.run_status(build)?
+        assert build_out.status is .Code { code: 0u8 }
+
+        let port: u16 = free_port()?
+        let env: Vec<str> = Vec.new()
+        env.push("HOME=/home/smoke")
+        env.push("PATH=/usr/local/bin:/usr/bin:/bin")
+        env.push("ANTRA_ENGINE_PATH=/missing/smoke-engine")
+        env.push("ANTRA_LIBRARY_ROOT=/srv/smoke-music")
+        env.push("ANTRA_ALLOW_WRITES=0")
+        env.push("ANTRA_API_RATE_LIMIT=4")
+        env.push("ANTRA_API_MAX_ARTWORK_BYTES=4096")
+        env.push("ANTRA_API_CORS_ORIGINS=https://one.example, https://two.example")
+        env.push("OPENCODE_SERVER_PASSWORD=SENTINEL-PASSWORD-17")
+        env.push("OLLAMA_API_KEY=SENTINEL-OLLAMA-17")
+        let server_cmd = std.sys.command(bin)
+        std.sys.arg(mut server_cmd, "serve")
+        std.sys.arg(mut server_cmd, "--port")
+        std.sys.arg(mut server_cmd, "${port}")
+        server_cmd.env = std.Option.Some { value: env }
+        let child = std.sys.spawn_io(server_cmd, std.sys.SpawnOptions.piped())?
+        pause_for_server()
+
+        let raw_result: Result<Vec<str>, std.sys.IoError> = try {
+            let raws: Vec<str> = Vec.new()
+            raws.push(smoke_request(port, "GET", "/", "smoke-root")?)
+            raws.push(smoke_request(port, "GET", "/health", "smoke-health")?)
+            raws.push(smoke_request(port, "GET", "/api/v1/system/health", "smoke-system-health")?)
+            raws.push(smoke_request(port, "GET", "/api/v1/system/status", "smoke-status-1")?)
+            raws.push(smoke_request(port, "GET", "/api/v1/system/config", "smoke-config-1")?)
+            raws.push(smoke_request(port, "GET", "/missing", "smoke-404")?)
+            raws.push(smoke_request(port, "GET", "/api/v1/system/status", "smoke-status-2")?)
+            raws.push(smoke_request(port, "GET", "/api/v1/system/config", "smoke-config-2")?)
+            raws.push(smoke_request(port, "GET", "/api/v1/system/status", "smoke-429")?)
+            .Ok(raws)
+        } catch {
+            err => .Err(err),
+        }
+
+        let kill_result: Result<(), std.os.Errno> = try {
+            std.sys.Process.kill(child.pid().to_u64(), std.sys.Signal.number(.Term))?
+            .Ok(())
+        } catch {
+            err => .Err(err),
+        }
+        let waited: Result<Option<std.sys.Exit>, std.sys.IoError> = try {
+            .Ok(child.wait_within(5_000_000_000u64)?)
+        } catch {
+            err => .Err(err),
+        }
+        let output: Option<std.sys.Output> = match waited {
+            .Ok(.Some(_)) => .Some(child.close()?),
+            .Ok(.None) => {
+                child.abort()
+                .None
+            },
+            .Err(_) => {
+                child.abort()
+                .None
+            },
+        }
+
+        assert kill_result is .Ok
+        assert output is .Some
+        if output is .Some {
+            let finished: std.sys.Output = output ?? std.sys.Output {
+                status: std.sys.Exit.Unknown,
+                stdout: "",
+                stderr: "",
+            }
+            assert finished.status is .Code { code: 0u8 }
+            assert finished.stdout == ""
+            assert finished.stderr == ""
+            assert !finished.stderr.contains("SENTINEL")
+            assert !finished.stdout.contains("SENTINEL")
+        }
+
+        let raws: Vec<str> = match raw_result {
+            .Ok(values) => values,
+            .Err(err) => fail err,
+        }
+        assert raws.len() == 9u64
+        let root_reply: SmokeReply = smoke_reply(raws[0u64])
+        let health_reply: SmokeReply = smoke_reply(raws[1u64])
+        let api_health_reply: SmokeReply = smoke_reply(raws[2u64])
+        let status_reply: SmokeReply = smoke_reply(raws[3u64])
+        let config_reply: SmokeReply = smoke_reply(raws[4u64])
+        let missing_reply: SmokeReply = smoke_reply(raws[5u64])
+        let status2_reply: SmokeReply = smoke_reply(raws[6u64])
+        let config2_reply: SmokeReply = smoke_reply(raws[7u64])
+        let limited_reply: SmokeReply = smoke_reply(raws[8u64])
+
+        assert_ok(root_reply, "smoke-root", "{\"name\":\"Antra API\",\"version\":\"1.0.0\",\"docs\":\"/docs\",\"openapi\":\"/openapi.json\",\"health\":\"/health\"}")
+        assert_ok(health_reply, "smoke-health", "{\"status\":\"degraded\",\"version\":\"1.0.0\",\"engine\":{\"engine_path\":\"/missing/smoke-engine\",\"engine_found\":false,\"available\":false,\"features\":{\"search\":{\"available\":false,\"error\":\"engine not found: /missing/smoke-engine\"},\"metadata\":{\"available\":false,\"error\":\"engine not found: /missing/smoke-engine\"},\"discography\":{\"available\":false,\"error\":\"engine not found: /missing/smoke-engine\"},\"discovery\":{\"available\":false,\"error\":\"engine not found: /missing/smoke-engine\"},\"availability\":{\"available\":false,\"error\":\"engine not found: /missing/smoke-engine\"},\"library\":{\"available\":false,\"error\":\"engine not found: /missing/smoke-engine\"},\"cleanup\":{\"available\":false,\"error\":\"engine not found: /missing/smoke-engine\"},\"files\":{\"available\":false,\"error\":\"engine not found: /missing/smoke-engine\"},\"lyrics\":{\"available\":false,\"error\":\"engine not found: /missing/smoke-engine\"},\"tagger\":{\"available\":false,\"error\":\"engine not found: /missing/smoke-engine\"},\"playlist\":{\"available\":false,\"error\":\"engine not found: /missing/smoke-engine\"},\"loudness\":{\"available\":false,\"error\":\"engine not found: /missing/smoke-engine\"}}},\"writes_enabled\":false,\"library_root\":\"/srv/smoke-music\"}")
+        assert_ok(api_health_reply, "smoke-system-health", "{\"status\":\"degraded\",\"version\":\"1.0.0\",\"engine\":{\"engine_path\":\"/missing/smoke-engine\",\"engine_found\":false,\"available\":false,\"features\":{\"search\":{\"available\":false,\"error\":\"engine not found: /missing/smoke-engine\"},\"metadata\":{\"available\":false,\"error\":\"engine not found: /missing/smoke-engine\"},\"discography\":{\"available\":false,\"error\":\"engine not found: /missing/smoke-engine\"},\"discovery\":{\"available\":false,\"error\":\"engine not found: /missing/smoke-engine\"},\"availability\":{\"available\":false,\"error\":\"engine not found: /missing/smoke-engine\"},\"library\":{\"available\":false,\"error\":\"engine not found: /missing/smoke-engine\"},\"cleanup\":{\"available\":false,\"error\":\"engine not found: /missing/smoke-engine\"},\"files\":{\"available\":false,\"error\":\"engine not found: /missing/smoke-engine\"},\"lyrics\":{\"available\":false,\"error\":\"engine not found: /missing/smoke-engine\"},\"tagger\":{\"available\":false,\"error\":\"engine not found: /missing/smoke-engine\"},\"playlist\":{\"available\":false,\"error\":\"engine not found: /missing/smoke-engine\"},\"loudness\":{\"available\":false,\"error\":\"engine not found: /missing/smoke-engine\"}}},\"writes_enabled\":false,\"library_root\":\"/srv/smoke-music\"}")
+        assert_ok(status_reply, "smoke-status-1", "{\"engine_path\":\"/missing/smoke-engine\",\"engine_found\":false,\"available\":false,\"features\":{\"search\":{\"available\":false,\"error\":\"engine not found: /missing/smoke-engine\"},\"metadata\":{\"available\":false,\"error\":\"engine not found: /missing/smoke-engine\"},\"discography\":{\"available\":false,\"error\":\"engine not found: /missing/smoke-engine\"},\"discovery\":{\"available\":false,\"error\":\"engine not found: /missing/smoke-engine\"},\"availability\":{\"available\":false,\"error\":\"engine not found: /missing/smoke-engine\"},\"library\":{\"available\":false,\"error\":\"engine not found: /missing/smoke-engine\"},\"cleanup\":{\"available\":false,\"error\":\"engine not found: /missing/smoke-engine\"},\"files\":{\"available\":false,\"error\":\"engine not found: /missing/smoke-engine\"},\"lyrics\":{\"available\":false,\"error\":\"engine not found: /missing/smoke-engine\"},\"tagger\":{\"available\":false,\"error\":\"engine not found: /missing/smoke-engine\"},\"playlist\":{\"available\":false,\"error\":\"engine not found: /missing/smoke-engine\"},\"loudness\":{\"available\":false,\"error\":\"engine not found: /missing/smoke-engine\"}}}")
+        assert_ok(config_reply, "smoke-config-1", "{\"engine_path\":\"/missing/smoke-engine\",\"library_root\":\"/srv/smoke-music\",\"allow_writes\":false,\"rate_limit_per_minute\":4,\"max_artwork_bytes\":4096,\"cors_origins\":[\"https://one.example\",\"https://two.example\"],\"opencode_model\":null}")
+        assert_ok(status2_reply, "smoke-status-2", "{\"engine_path\":\"/missing/smoke-engine\",\"engine_found\":false,\"available\":false,\"features\":{\"search\":{\"available\":false,\"error\":\"engine not found: /missing/smoke-engine\"},\"metadata\":{\"available\":false,\"error\":\"engine not found: /missing/smoke-engine\"},\"discography\":{\"available\":false,\"error\":\"engine not found: /missing/smoke-engine\"},\"discovery\":{\"available\":false,\"error\":\"engine not found: /missing/smoke-engine\"},\"availability\":{\"available\":false,\"error\":\"engine not found: /missing/smoke-engine\"},\"library\":{\"available\":false,\"error\":\"engine not found: /missing/smoke-engine\"},\"cleanup\":{\"available\":false,\"error\":\"engine not found: /missing/smoke-engine\"},\"files\":{\"available\":false,\"error\":\"engine not found: /missing/smoke-engine\"},\"lyrics\":{\"available\":false,\"error\":\"engine not found: /missing/smoke-engine\"},\"tagger\":{\"available\":false,\"error\":\"engine not found: /missing/smoke-engine\"},\"playlist\":{\"available\":false,\"error\":\"engine not found: /missing/smoke-engine\"},\"loudness\":{\"available\":false,\"error\":\"engine not found: /missing/smoke-engine\"}}}")
+        assert_ok(config2_reply, "smoke-config-2", "{\"engine_path\":\"/missing/smoke-engine\",\"library_root\":\"/srv/smoke-music\",\"allow_writes\":false,\"rate_limit_per_minute\":4,\"max_artwork_bytes\":4096,\"cors_origins\":[\"https://one.example\",\"https://two.example\"],\"opencode_model\":null}")
+
+        assert missing_reply.status_line == "HTTP/1.1 404 Not Found"
+        assert smoke_header(missing_reply, "Content-Type") == .Some("application/json")
+        assert smoke_header(missing_reply, "X-Request-ID") == .Some("smoke-404")
+        assert smoke_header(missing_reply, "Vary") == .Some("Origin")
+        assert smoke_header(missing_reply, "Access-Control-Allow-Origin") == .Some("https://one.example")
+        assert smoke_header(missing_reply, "Access-Control-Expose-Headers") == .Some("X-Request-ID")
+        assert missing_reply.body == "{\"error\":{\"code\":\"not_found\",\"message\":\"route not found\",\"details\":null},\"request_id\":\"smoke-404\"}"
+
+        assert limited_reply.status_line == "HTTP/1.1 429 Too Many Requests"
+        assert smoke_header(limited_reply, "Content-Type") == .Some("application/json")
+        assert smoke_header(limited_reply, "X-Request-ID") == .Some("smoke-429")
+        assert smoke_header(limited_reply, "Vary") == .Some("Origin")
+        assert smoke_header(limited_reply, "Access-Control-Allow-Origin") == .Some("https://one.example")
+        assert smoke_header(limited_reply, "Access-Control-Expose-Headers") == .Some("X-Request-ID")
+        assert limited_reply.body == "{\"error\":{\"code\":\"rate_limited\",\"message\":\"rate limit exceeded (4/min)\",\"details\":{\"retry_after_seconds\":60}},\"request_id\":\"smoke-429\"}"
+
+        assert !root_reply.body.contains("SENTINEL")
+        assert !config_reply.body.contains("SENTINEL")
+        assert !health_reply.body.contains("SENTINEL")
+    }
+}

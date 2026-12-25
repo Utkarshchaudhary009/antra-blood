@@ -160,7 +160,7 @@ Mandatory gate for every phase PR:
   - Verify: test binds occupied port and asserts exit 1/no secret output; integration test starts
     server on ephemeral port, checks `GET /health`, and stops it without orphan process.
 
-- [ ] P17: Live HTTP smoke harness in Blood.
+- [x] P17: Live HTTP smoke harness in Blood.
   - Scope: Blood integration test that builds/runs the binary and exercises `/`, `/health`,
     `/api/v1/system/health`, `/api/v1/system/status`, `/api/v1/system/config`, a 404, and a 429
     with exact status/JSON/header assertions. Files: test file under `src/` or `tests/` per Blood
