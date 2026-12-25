@@ -744,6 +744,16 @@ priv fn limiter_check_shared(
     )
 }
 
+priv fn root_value() -> std.json.Value {
+    let o: std.json.ObjectBuilder = antra.jsonutil.obj()
+    antra.jsonutil.put_str(mut o, "name", "Antra API")
+    antra.jsonutil.put_str(mut o, "version", antra.config.VERSION)
+    antra.jsonutil.put_str(mut o, "docs", "/docs")
+    antra.jsonutil.put_str(mut o, "openapi", "/openapi.json")
+    antra.jsonutil.put_str(mut o, "health", "/health")
+    antra.jsonutil.finish(move o)
+}
+
 layer AntraApp: http.App needs { std.sys.Env, std.sys.Clock, std.sys.Fs } {
     let limiter: std.sync.Shared<std.sync.Mutex<RateLimiter>> =
         std.sync.Shared.new_mutex<RateLimiter>(rate_limiter_new(120i64))
@@ -785,7 +795,7 @@ layer AntraApp: http.App needs { std.sys.Env, std.sys.Clock, std.sys.Fs } {
             return response_with_context(req, move response, request_id, cors)
         }
         let response: http.Response = match req.route_id {
-            1u32 => http.Response.status(200u16),
+            1u32 => http.Response.json(200u16, root_value()),
             _ => error_response_with_id(antra.errors.not_found("route not found"), request_id),
         }
         response_with_context(req, move response, request_id, cors)
@@ -871,5 +881,27 @@ test "router error paths always carry request ids and null details" {
     assert wrong.status == 405u16
     assert wrong.header(REQUEST_ID_HEADER) != .None
     assert response_text(wrong).contains("\"details\":null")
+    }
+}
+
+test "root route returns exact service discovery JSON and stays unrated" {
+    provide { std.sys.Env.Test, std.sys.Clock.Fixed, std.sys.MemFs, AntraApp } {
+        std.sys.Env.Test.set("ANTRA_API_RATE_LIMIT", "1")
+        let first: http.Response = app_call(.Get, "/", "X-Request-ID: root-1\r\n")
+        assert first.status == 200u16
+        assert first.header("Content-Type") == .Some("application/json")
+        assert first.header(REQUEST_ID_HEADER) == .Some("root-1")
+        let expected: str = "{\"name\":\"Antra API\",\"version\":\"1.0.0\",\"docs\":\"/docs\",\"openapi\":\"/openapi.json\",\"health\":\"/health\"}"
+        assert response_text(first.clone()) == expected
+
+        let second: http.Response = app_call(.Get, "/", "X-Request-ID: root-2\r\n")
+        assert second.status == 200u16
+        assert response_text(second) == expected
+
+        let api_first: http.Response = app_call(.Get, "/api/v1/missing", "X-Request-ID: api-1\r\n")
+        assert api_first.status == 404u16
+        let api_second: http.Response = app_call(.Get, "/api/v1/missing", "X-Request-ID: api-2\r\n")
+        assert api_second.status == 429u16
+        assert api_second.header(REQUEST_ID_HEADER) == .Some("api-2")
     }
 }
