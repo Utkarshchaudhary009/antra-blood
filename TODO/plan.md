@@ -170,7 +170,7 @@ Mandatory gate for every phase PR:
 
 ### M3 — Playlists
 
-- [ ] P18: Playlist formats route.
+- [x] P18: Playlist formats route.
   - Scope: `GET /api/v1/playlists/formats` returning `{"formats":["csv","m3u8","xspf","json","txt"]}`
     in that exact order. Files: `src/playlist.blood`, `src/app.blood`.
   - Verify: exact body bytes test, rate-limit application, and request-id header.

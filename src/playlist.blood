@@ -1,0 +1,15 @@
+namespace antra.playlist
+
+pub fn formats_value() -> std.json.Value {
+    let items: buf<std.json.Value> = antra.jsonutil.arr()
+    for format in ["csv", "m3u8", "xspf", "json", "txt"] {
+        antra.jsonutil.push_str(mut items, format)
+    }
+    let root: std.json.ObjectBuilder = antra.jsonutil.obj()
+    antra.jsonutil.put_value(mut root, "formats", antra.jsonutil.list(move items))
+    antra.jsonutil.finish(move root)
+}
+
+test "playlist formats encode in the exact supported order" {
+    assert antra.jsonutil.encode(formats_value()) == "{\"formats\":[\"csv\",\"m3u8\",\"xspf\",\"json\",\"txt\"]}"
+}
