@@ -109,7 +109,7 @@ Mandatory gate for every phase PR:
   - Verify: tests for default wildcard, explicit origin allowlist match/mismatch, preflight status
     and headers, and `X-Request-ID` exposure on error responses.
 
-- [ ] P09: Sliding-window rate limiter core.
+- [x] P09: Sliding-window rate limiter core.
   - Scope: per-key 60-second sliding window with configurable limit, pruning expired hits, and
     retry-after seconds rounded up to at least 1. Files: `src/app.blood`.
   - Verify: unit tests with injected clock for under-limit pass, exact-limit rejection, expiry
