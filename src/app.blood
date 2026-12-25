@@ -216,13 +216,32 @@ pub fn cors_config_from_settings(settings: antra.config.Settings) -> http.CorsCo
     cors_config(settings.cors_origins)
 }
 
+priv fn expose_list_has_request_id(value: str) -> bool {
+    for part in std.text.split(value.trim(), ",") {
+        if std.text.eq_ignore_ascii_case(part.trim(), "X-Request-ID") {
+            return true
+        }
+    }
+    false
+}
+
 pub fn expose_x_request_id(move response: http.Response) -> http.Response {
-    if response.header("Access-Control-Allow-Origin") != .None
-        && response.header("Access-Control-Expose-Headers") == .None
-    {
-        response.with_header("Access-Control-Expose-Headers", "X-Request-ID")
-    } else {
-        response
+    if response.header("Access-Control-Allow-Origin") == .None {
+        return response
+    }
+    match response.header("Access-Control-Expose-Headers") {
+        .None => response.with_header("Access-Control-Expose-Headers", "X-Request-ID"),
+        .Some(existing) => {
+            if expose_list_has_request_id(existing) {
+                response
+            } else if existing.trim().len() == 0u64 {
+                response.with_header("Access-Control-Expose-Headers", "X-Request-ID")
+            } else {
+                let merged: str = existing.trim()
+                std.text.push(mut merged, ", X-Request-ID")
+                response.with_header("Access-Control-Expose-Headers", merged)
+            }
+        },
     }
 }
 
@@ -332,6 +351,23 @@ test "cors explicit allowlist reflects matching origins and denies others" {
         },
         .None => assert false,
     }
+}
+
+test "cors merges X-Request-ID into existing expose headers without duplicates" {
+    let origins: Vec<str> = Vec.new()
+    origins.push("*")
+    let cfg: http.CorsConfig = cors_config(origins)
+    let req: http.Request = test_request(
+        "GET /api/v1/ping HTTP/1.1\r\nHost: localhost\r\nOrigin: https://client.example\r\nContent-Length: 0\r\n\r\n"
+    )
+    let with_other: http.Response = http.Response.ok("ok").with_header("Access-Control-Expose-Headers", "ETag, Retry-After")
+    let merged: http.Response = apply_cors_response(with_other, req, cfg)
+    assert merged.header("Access-Control-Expose-Headers") == .Some("ETag, Retry-After, X-Request-ID")
+    assert merged.header("Access-Control-Allow-Origin") == .Some("*")
+
+    let already_there: http.Response = http.Response.ok("ok").with_header("Access-Control-Expose-Headers", "etag, x-request-id")
+    let kept: http.Response = apply_cors_response(already_there, req, cfg)
+    assert kept.header("Access-Control-Expose-Headers") == .Some("etag, x-request-id")
 }
 
 test "cors exposes X-Request-ID on error responses" {
