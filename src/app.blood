@@ -201,3 +201,186 @@ test "error responses share one resolved request id in body and header" {
     let second_body: str = response_text(second)
     assert second_body == "{\"error\":{\"code\":\"bad_request\",\"message\":\"nope\",\"details\":null},\"request_id\":\"custom-9\"}"
 }
+
+pub fn cors_config(origins: Vec<str>) -> http.CorsConfig {
+    http.CorsConfig {
+        allow_origins: origins.clone(),
+        allow_methods: "*",
+        allow_headers: "*",
+        allow_credentials: false,
+        max_age_secs: .None,
+    }
+}
+
+pub fn cors_config_from_settings(settings: antra.config.Settings) -> http.CorsConfig {
+    cors_config(settings.cors_origins)
+}
+
+priv fn expose_list_has_request_id(value: str) -> bool {
+    for part in std.text.split(value.trim(), ",") {
+        if std.text.eq_ignore_ascii_case(part.trim(), "X-Request-ID") {
+            return true
+        }
+    }
+    false
+}
+
+pub fn expose_x_request_id(move response: http.Response) -> http.Response {
+    if response.header("Access-Control-Allow-Origin") == .None {
+        return response
+    }
+    match response.header("Access-Control-Expose-Headers") {
+        .None => response.with_header("Access-Control-Expose-Headers", "X-Request-ID"),
+        .Some(existing) => {
+            if expose_list_has_request_id(existing) {
+                response
+            } else if existing.trim().len() == 0u64 {
+                response.with_header("Access-Control-Expose-Headers", "X-Request-ID")
+            } else {
+                let merged: str = existing.trim()
+                std.text.push(mut merged, ", X-Request-ID")
+                response.with_header("Access-Control-Expose-Headers", merged)
+            }
+        },
+    }
+}
+
+pub fn apply_cors_response(move response: http.Response, req: http.Request, config: http.CorsConfig) -> http.Response {
+    let ans: http.Response = response
+    req.apply_cors(mut ans, config)
+    expose_x_request_id(move ans)
+}
+
+pub fn cors_preflight_response(req: http.Request, config: http.CorsConfig) -> Option<http.Response> {
+    match req.cors_preflight(config) {
+        .Some(response) => .Some(expose_x_request_id(response)),
+        .None => .None,
+    }
+}
+
+test "cors default wildcard allows any origin and answers preflight with empty body" {
+    provide { std.sys.Env.Test } {
+        let settings: antra.config.Settings = antra.config.load()
+        let cfg: http.CorsConfig = cors_config_from_settings(settings)
+        assert cfg.allow_origins.len() == 1u64
+        assert cfg.allow_origins[0u64] == "*"
+        assert cfg.allow_methods == "*"
+        assert cfg.allow_headers == "*"
+        assert !cfg.allow_credentials
+
+        let req: http.Request = test_request(
+            "GET /api/v1/ping HTTP/1.1\r\nHost: localhost\r\nOrigin: https://any.example\r\nContent-Length: 0\r\n\r\n"
+        )
+        let ans: http.Response = apply_cors_response(http.Response.ok("ok"), req, cfg)
+        assert ans.status == 200u16
+        assert ans.header("Access-Control-Allow-Origin") == .Some("*")
+        assert ans.header("Access-Control-Expose-Headers") == .Some("X-Request-ID")
+        assert !ans.headers.contains("Access-Control-Allow-Credentials")
+
+        let pre_req: http.Request = test_request(
+            "OPTIONS /api/v1/ping HTTP/1.1\r\nHost: localhost\r\nOrigin: https://any.example\r\nContent-Length: 0\r\n\r\n"
+        )
+        let pre: Option<http.Response> = cors_preflight_response(pre_req, cfg)
+        match pre {
+            .Some(pre_resp) => {
+                assert pre_resp.status == 204u16
+                assert pre_resp.body == http.Body.Empty
+                assert http.Body.len(pre_resp.body) == 0u64
+                assert pre_resp.header("Access-Control-Allow-Origin") == .Some("*")
+                assert pre_resp.header("Access-Control-Allow-Methods") == .Some("*")
+                assert pre_resp.header("Access-Control-Allow-Headers") == .Some("*")
+                assert pre_resp.header("Access-Control-Expose-Headers") == .Some("X-Request-ID")
+                assert !pre_resp.headers.contains("Access-Control-Allow-Credentials")
+            },
+            .None => assert false,
+        }
+
+        let options_no_origin: http.Request = test_request(
+            "OPTIONS /api/v1/ping HTTP/1.1\r\nHost: localhost\r\nContent-Length: 0\r\n\r\n"
+        )
+        assert cors_preflight_response(options_no_origin, cfg) is .None
+    }
+}
+
+test "cors explicit allowlist reflects matching origins and denies others" {
+    let origins: Vec<str> = Vec.new()
+    origins.push("https://app.example")
+    let cfg: http.CorsConfig = cors_config(origins)
+    let match_req: http.Request = test_request(
+        "GET /api/v1/ping HTTP/1.1\r\nHost: localhost\r\nOrigin: https://app.example\r\nContent-Length: 0\r\n\r\n"
+    )
+    let allowed: http.Response = apply_cors_response(http.Response.ok("ok"), match_req, cfg)
+    assert allowed.header("Access-Control-Allow-Origin") == .Some("https://app.example")
+    assert allowed.header("Vary") == .Some("Origin")
+    assert allowed.header("Access-Control-Expose-Headers") == .Some("X-Request-ID")
+
+    let miss_req: http.Request = test_request(
+        "GET /api/v1/ping HTTP/1.1\r\nHost: localhost\r\nOrigin: https://evil.example\r\nContent-Length: 0\r\n\r\n"
+    )
+    let denied: http.Response = apply_cors_response(http.Response.ok("no"), miss_req, cfg)
+    assert denied.header("Access-Control-Allow-Origin") == .None
+    assert denied.header("Access-Control-Expose-Headers") == .None
+    assert denied.headers.contains("Vary: Origin\r\n")
+
+    let pre_match: http.Request = test_request(
+        "OPTIONS /api/v1/ping HTTP/1.1\r\nHost: localhost\r\nOrigin: https://app.example\r\nContent-Length: 0\r\n\r\n"
+    )
+    match cors_preflight_response(pre_match, cfg) {
+        .Some(pre_resp) => {
+            assert pre_resp.status == 204u16
+            assert pre_resp.body == http.Body.Empty
+            assert pre_resp.header("Access-Control-Allow-Origin") == .Some("https://app.example")
+            assert pre_resp.header("Access-Control-Allow-Methods") == .Some("*")
+            assert pre_resp.header("Access-Control-Allow-Headers") == .Some("*")
+            assert pre_resp.header("Access-Control-Expose-Headers") == .Some("X-Request-ID")
+        },
+        .None => assert false,
+    }
+
+    let pre_miss: http.Request = test_request(
+        "OPTIONS /api/v1/ping HTTP/1.1\r\nHost: localhost\r\nOrigin: https://evil.example\r\nContent-Length: 0\r\n\r\n"
+    )
+    match cors_preflight_response(pre_miss, cfg) {
+        .Some(pre_resp) => {
+            assert pre_resp.status == 204u16
+            assert pre_resp.body == http.Body.Empty
+            assert pre_resp.header("Access-Control-Allow-Origin") == .None
+            assert pre_resp.header("Access-Control-Allow-Methods") == .None
+            assert pre_resp.header("Access-Control-Allow-Headers") == .None
+            assert pre_resp.header("Access-Control-Expose-Headers") == .None
+        },
+        .None => assert false,
+    }
+}
+
+test "cors merges X-Request-ID into existing expose headers without duplicates" {
+    let origins: Vec<str> = Vec.new()
+    origins.push("*")
+    let cfg: http.CorsConfig = cors_config(origins)
+    let req: http.Request = test_request(
+        "GET /api/v1/ping HTTP/1.1\r\nHost: localhost\r\nOrigin: https://client.example\r\nContent-Length: 0\r\n\r\n"
+    )
+    let with_other: http.Response = http.Response.ok("ok").with_header("Access-Control-Expose-Headers", "ETag, Retry-After")
+    let merged: http.Response = apply_cors_response(with_other, req, cfg)
+    assert merged.header("Access-Control-Expose-Headers") == .Some("ETag, Retry-After, X-Request-ID")
+    assert merged.header("Access-Control-Allow-Origin") == .Some("*")
+
+    let already_there: http.Response = http.Response.ok("ok").with_header("Access-Control-Expose-Headers", "etag, x-request-id")
+    let kept: http.Response = apply_cors_response(already_there, req, cfg)
+    assert kept.header("Access-Control-Expose-Headers") == .Some("etag, x-request-id")
+}
+
+test "cors exposes X-Request-ID on error responses" {
+    let origins: Vec<str> = Vec.new()
+    origins.push("*")
+    let cfg: http.CorsConfig = cors_config(origins)
+    let req: http.Request = test_request(
+        "GET /api/v1/ping HTTP/1.1\r\nHost: localhost\r\nOrigin: https://client.example\r\nX-Request-ID: custom-err\r\nContent-Length: 0\r\n\r\n"
+    )
+    let resp: http.Response = apply_cors_response(error_response(antra.errors.rate_limited("slow down"), req), req, cfg)
+    assert resp.status == 429u16
+    assert resp.header("Access-Control-Allow-Origin") == .Some("*")
+    assert resp.header("Access-Control-Expose-Headers") == .Some("X-Request-ID")
+    assert resp.header(REQUEST_ID_HEADER) == .Some("custom-err")
+    assert !resp.headers.contains("Access-Control-Allow-Credentials")
+}
