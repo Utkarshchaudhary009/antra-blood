@@ -102,7 +102,7 @@ Mandatory gate for every phase PR:
   - Verify: tests for accepted custom id, rejected blank/overlong/CRLF ids generating a fresh one,
     uniqueness across concurrent requests, and header present on 200/400/404/405/429/500.
 
-- [ ] P08: CORS layer.
+- [x] P08: CORS layer.
   - Scope: apply configured origins (default `*`), expose `X-Request-ID`, allow all methods and
     headers, no credentials, and answer `OPTIONS` preflight with an empty body. Files:
     `src/app.blood`.
