@@ -784,6 +784,7 @@ layer AntraApp: http.App needs { std.sys.Env, std.sys.Clock, std.sys.Fs } {
         b.add(.Get, "/api/v1/system/health", 3u32)?
         b.add(.Get, "/api/v1/system/status", 4u32)?
         b.add(.Get, "/api/v1/system/config", 5u32)?
+        b.add(.Get, "/api/v1/playlists/formats", 6u32)?
     }
 
     fn handle(mut req: http.Request) -> http.Response {
@@ -824,6 +825,7 @@ layer AntraApp: http.App needs { std.sys.Env, std.sys.Clock, std.sys.Fs } {
             4u32 => http.Response.json(200u16, antra.features.engine_status_value(settings.engine_path, engine_found(settings))),
             5u32 => http.Response.text(200u16, antra.config.snapshot_json(settings))
                 .with_header("Content-Type", "application/json"),
+            6u32 => http.Response.json(200u16, antra.playlist.formats_value()),
             _ => error_response_with_id(antra.errors.not_found("route not found"), request_id),
         }
         response_with_context(req, move response, request_id, cors)
@@ -1080,5 +1082,22 @@ test "system config includes configured opencode model and omits secrets" {
         let body: str = response_text(resp)
         assert body == "{\"engine_path\":\"/tmp/engine\",\"library_root\":\"/srv/music\",\"allow_writes\":true,\"rate_limit_per_minute\":25,\"max_artwork_bytes\":4096,\"cors_origins\":[\"https://app.example\",\"https://web.example\"],\"opencode_model\":\"provider/model\"}"
         assert !body.contains("SENTINEL")
+    }
+}
+
+test "playlist formats route returns exact body with request id and limiter" {
+    provide { std.sys.Env.Test, std.sys.Clock.Fixed, std.sys.MemFs, AntraApp } {
+        std.sys.Env.Test.set("ANTRA_API_RATE_LIMIT", "1")
+        let resp: http.Response = app_call(.Get, "/api/v1/playlists/formats", "X-Request-ID: fmt-1\r\n")
+        assert resp.status == 200u16
+        assert resp.header("Content-Type") == .Some("application/json")
+        assert resp.header(REQUEST_ID_HEADER) == .Some("fmt-1")
+        assert response_text(resp) == "{\"formats\":[\"csv\",\"m3u8\",\"xspf\",\"json\",\"txt\"]}"
+
+        let limited: http.Response = app_call(.Get, "/api/v1/playlists/formats", "X-Request-ID: fmt-2\r\n")
+        assert limited.status == 429u16
+        assert limited.header("Content-Type") == .Some("application/json")
+        assert limited.header(REQUEST_ID_HEADER) == .Some("fmt-2")
+        assert response_text(limited) == "{\"error\":{\"code\":\"rate_limited\",\"message\":\"rate limit exceeded (1/min)\",\"details\":{\"retry_after_seconds\":60}},\"request_id\":\"fmt-2\"}"
     }
 }
