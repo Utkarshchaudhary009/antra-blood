@@ -709,3 +709,167 @@ test "rate limit middleware isolates limiter state per client key" {
         assert rate_limiter_key_count(limiter) == 3u64
     }
 }
+
+pub fn response_with_context(
+    req: http.Request,
+    move response: http.Response,
+    request_id: str,
+    config: http.CorsConfig,
+) -> http.Response {
+    let ans: http.Response = apply_cors_response(move response, req, config)
+    attach_request_id(move ans, request_id.clone())
+}
+
+pub fn error_response_with_id(e: antra.errors.AppError, request_id: str) -> http.Response {
+    antra.errors.to_response(e, .Some(request_id.clone()))
+}
+
+priv fn limiter_check_shared(
+    store: std.sync.Shared<std.sync.Mutex<RateLimiter>>,
+    req: http.Request,
+    settings: antra.config.Settings,
+) -> Option<u64> needs { std.sys.Clock } {
+    let now_ns: u64 = std.sys.Clock.now()
+    let cap: u64 = if settings.rate_limit_per_minute <= 0i64 {
+        1u64
+    } else {
+        settings.rate_limit_per_minute.to_u64()
+    }
+    std.sync.Shared.with_mutex<RateLimiter, Option<u64>>(
+        store,
+        |mut limiter: RateLimiter| -> Option<u64> {
+            limiter.limit = cap
+            rate_limit_retry_after(req, mut limiter, "local", now_ns)
+        },
+    )
+}
+
+layer AntraApp: http.App needs { std.sys.Env, std.sys.Clock, std.sys.Fs } {
+    let limiter: std.sync.Shared<std.sync.Mutex<RateLimiter>> =
+        std.sync.Shared.new_mutex<RateLimiter>(rate_limiter_new(120i64))
+
+    fn routes(mut b: http.RouterBuilder) fails { http.RouteConflict } {
+        b.add(.Get, "/", 1u32)?
+    }
+
+    fn handle(mut req: http.Request) -> http.Response {
+        let settings: antra.config.Settings = antra.config.load()
+        let cors: http.CorsConfig = cors_config_from_settings(settings)
+        let request_id: str = request_id_for(req)
+        if cors_preflight_response(req, cors) is .Some(pre) {
+            return attach_request_id(move pre, request_id)
+        }
+        let cap_text: str = std.text.show(
+            if settings.rate_limit_per_minute <= 0i64 { 1i64 } else { settings.rate_limit_per_minute })
+        if limiter_check_shared(limiter, req, settings) is .Some(retry) {
+            let details: std.json.ObjectBuilder = antra.jsonutil.obj()
+            antra.jsonutil.put_i64(mut details, "retry_after_seconds", retry.to_i64())
+            let limited: antra.errors.AppError = antra.errors.with_details(
+                antra.errors.rate_limited("rate limit exceeded (${cap_text}/min)"),
+                move antra.jsonutil.finish(move details),
+            )
+            let response: http.Response = error_response_with_id(limited, request_id)
+            return response_with_context(req, move response, request_id, cors)
+        }
+        if req.match_status == 405u16 {
+            let response: http.Response = error_response_with_id(
+                antra.errors.method_not_allowed("method not allowed"), request_id)
+            if req.allow.len() > 0u64 {
+                response = response.with_header("Allow", req.allow)
+            }
+            return response_with_context(req, move response, request_id, cors)
+        }
+        if req.match_status == 404u16 || req.route_id == http.NO_ROUTE {
+            let response: http.Response = error_response_with_id(
+                antra.errors.not_found("route not found"), request_id)
+            return response_with_context(req, move response, request_id, cors)
+        }
+        let response: http.Response = match req.route_id {
+            1u32 => http.Response.status(200u16),
+            _ => error_response_with_id(antra.errors.not_found("route not found"), request_id),
+        }
+        response_with_context(req, move response, request_id, cors)
+    }
+}
+
+priv fn app_call(
+    method: http.Method,
+    target: str,
+    headers: str = "",
+) -> http.Response needs { http.App } {
+    http.call(method, target, headers)
+}
+
+test "router dispatch centralizes 404 and 405 envelopes with metadata" {
+    provide { std.sys.Env.Test, std.sys.Clock.Fixed, std.sys.MemFs, AntraApp } {
+    std.sys.Env.Test.set("ANTRA_ENGINE_PATH", "/missing-engine")
+    let ok: http.Response = app_call(.Get, "/", "X-Request-ID: r-ok\r\n")
+    assert ok.status == 200u16
+    assert ok.header(REQUEST_ID_HEADER) == .Some("r-ok")
+
+    let wrong: http.Response = app_call(.Delete, "/", "X-Request-ID: r-405\r\nOrigin: https://client.example\r\n")
+    assert wrong.status == 405u16
+    assert wrong.header(REQUEST_ID_HEADER) == .Some("r-405")
+    assert wrong.header("Allow") == .Some("GET, HEAD")
+    assert wrong.header("Content-Type") == .Some("application/json")
+    assert wrong.header("Access-Control-Allow-Origin") == .Some("*")
+    assert wrong.header("Access-Control-Expose-Headers") == .Some("X-Request-ID")
+    assert response_text(wrong) == "{\"error\":{\"code\":\"method_not_allowed\",\"message\":\"method not allowed\",\"details\":null},\"request_id\":\"r-405\"}"
+
+    let missing: http.Response = app_call(.Get, "/missing", "X-Request-ID: r-404\r\nOrigin: https://client.example\r\n")
+    assert missing.status == 404u16
+    assert missing.header(REQUEST_ID_HEADER) == .Some("r-404")
+    assert missing.header("Content-Type") == .Some("application/json")
+    assert missing.header("Access-Control-Allow-Origin") == .Some("*")
+    assert response_text(missing) == "{\"error\":{\"code\":\"not_found\",\"message\":\"route not found\",\"details\":null},\"request_id\":\"r-404\"}"
+    }
+}
+
+test "router keeps trailing slashes strict and handles HEAD and OPTIONS" {
+    provide { std.sys.Env.Test, std.sys.Clock.Fixed, std.sys.MemFs, AntraApp } {
+    std.sys.Env.Test.set("ANTRA_ENGINE_PATH", "/missing-engine")
+    let slash: http.Response = app_call(.Get, "//", "X-Request-ID: r-slash\r\n")
+    assert slash.status == 404u16
+    assert slash.header(REQUEST_ID_HEADER) == .Some("r-slash")
+    let nested_slash: http.Response = app_call(.Get, "/api/v1/system/health/", "X-Request-ID: r-nested\r\n")
+    assert nested_slash.status == 404u16
+    assert response_text(nested_slash).contains("\"code\":\"not_found\"")
+
+    let head: http.Response = app_call(.Head, "/", "X-Request-ID: r-head\r\n")
+    assert head.status == 200u16
+    assert head.header(REQUEST_ID_HEADER) == .Some("r-head")
+
+    let preflight: http.Response = app_call(
+        .Options, "/", "Origin: https://client.example\r\nAccess-Control-Request-Method: GET\r\nX-Request-ID: r-pre\r\n")
+    assert preflight.status == 204u16
+    assert preflight.header(REQUEST_ID_HEADER) == .Some("r-pre")
+    assert http.Body.len(preflight.body) == 0u64
+    assert preflight.header("Access-Control-Allow-Origin") == .Some("*")
+
+    let options: http.Response = app_call(.Options, "/", "X-Request-ID: r-options\r\n")
+    assert options.status == 405u16
+    assert options.header(REQUEST_ID_HEADER) == .Some("r-options")
+    assert options.header("Allow") == .Some("GET, HEAD")
+    assert response_text(options).contains("\"code\":\"method_not_allowed\"")
+    }
+}
+
+test "router error paths always carry request ids and null details" {
+    provide { std.sys.Env.Test, std.sys.Clock.Fixed, std.sys.MemFs, AntraApp } {
+    std.sys.Env.Test.set("ANTRA_ENGINE_PATH", "/missing-engine")
+    let bad: str = std.text.repeat("a", 129u64)
+    let too_long: http.Response = app_call(.Get, "/missing", "X-Request-ID: ${bad}\r\n")
+    assert too_long.status == 404u16
+    let id: Option<str> = too_long.header(REQUEST_ID_HEADER)
+    assert id != .None
+    let value: str = id ?? ""
+    assert value.starts_with("req-")
+    assert value != bad
+    assert response_text(too_long) == "{\"error\":{\"code\":\"not_found\",\"message\":\"route not found\",\"details\":null},\"request_id\":\"${value}\"}"
+
+    let wrong: http.Response = app_call(.Post, "/", "")
+    assert wrong.status == 405u16
+    assert wrong.header(REQUEST_ID_HEADER) != .None
+    assert response_text(wrong).contains("\"details\":null")
+    }
+}
