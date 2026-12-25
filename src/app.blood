@@ -448,10 +448,12 @@ pub fn rate_limiter_check(mut limiter: RateLimiter, key: str, now_ns: u64) -> Op
         }
     }
     if kept.len() >= cap {
-        let _: Option<Vec<u64>> = std.Map.replace(mut limiter.hits, key.clone(), kept.clone())
         let oldest: u64 = kept[0u64]
         for hit in kept {
             if hit < oldest { oldest = hit }
+        }
+        if kept.len() != current.len() {
+            let _: Option<Vec<u64>> = std.Map.replace(mut limiter.hits, key.clone(), kept)
         }
         let elapsed: u64 = if now_ns > oldest { now_ns - oldest } else { 0u64 }
         let remaining: u64 = if window > elapsed { window - elapsed } else { 0u64 }
@@ -513,6 +515,21 @@ test "rate limiter reclaims expired client entries during periodic sweep" {
     assert rate_limiter_key_count(limiter) == 1u64
     assert rate_limiter_check(mut limiter, "old-client", 60_000_000_001u64) is .None
     assert rate_limiter_key_count(limiter) == 2u64
+}
+
+test "rate limiter handles clock reset and prunes at-limit keys before deciding" {
+    let limiter: RateLimiter = rate_limiter_new(1i64)
+    assert rate_limiter_check(mut limiter, "client", 5_000_000_000u64) is .None
+    assert rate_limiter_check(mut limiter, "client", 4_000_000_000u64) == .Some(60u64)
+    assert rate_limiter_key_count(limiter) == 1u64
+    assert rate_limiter_check(mut limiter, "client", 65_000_000_001u64) is .None
+    assert rate_limiter_key_count(limiter) == 1u64
+
+    let full: RateLimiter = rate_limiter_new(2i64)
+    assert rate_limiter_check(mut full, "client", 0u64) is .None
+    assert rate_limiter_check(mut full, "client", 50_000_000_000u64) is .None
+    assert rate_limiter_check(mut full, "client", 60_000_000_001u64) is .None
+    assert rate_limiter_key_count(full) == 1u64
 }
 
 test "rate limiter floors configured caps at one for zero or negative limits" {
