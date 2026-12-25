@@ -128,7 +128,7 @@ Mandatory gate for every phase PR:
     unknown path (404 `not_found`), trailing-slash behavior, HEAD/OPTIONS handling, and
     `X-Request-ID` on every error.
 
-- [ ] P12: Root route.
+- [x] P12: Root route.
   - Scope: `GET /` returning `name`, `version`, `docs`, `openapi`, and `health` with exact values
     from config. Files: `src/app.blood`.
   - Verify: exact JSON body assertion plus content-type and request-id header; rate-limit behavior
