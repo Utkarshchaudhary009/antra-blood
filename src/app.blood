@@ -595,13 +595,14 @@ pub fn enforce_rate_limit(
     client_key: str,
     now_ns: u64,
 ) -> Option<http.Response> {
+    let effective_cap: u64 = rate_limiter_limit(limiter)
     match rate_limit_retry_after(req, mut limiter, client_key, now_ns) {
         .None => .None,
         .Some(retry) => {
             let details: std.json.ObjectBuilder = antra.jsonutil.obj()
             antra.jsonutil.put_i64(mut details, "retry_after_seconds", retry.to_i64())
             let limited: antra.errors.AppError = antra.errors.with_details(
-                antra.errors.rate_limited("rate limit exceeded (${settings.rate_limit_per_minute}/min)"),
+                antra.errors.rate_limited("rate limit exceeded (${effective_cap}/min)"),
                 move antra.jsonutil.finish(move details),
             )
             let response: http.Response = error_response(limited, req)
@@ -670,6 +671,24 @@ test "rate limit middleware never limits health routes and keeps them out of lim
         assert rate_limiter_key_count(limiter) == 1u64
         assert enforce_rate_limit(request_at("/health", "st-3"), settings, mut limiter, "10.0.0.1", now_ns) is .None
         assert rate_limiter_key_count(limiter) == 1u64
+    }
+}
+
+test "rate limit middleware message reports the floored effective cap" {
+    provide { std.sys.Env.Test } {
+        std.sys.Env.Test.set("ANTRA_API_RATE_LIMIT", "0")
+        let settings: antra.config.Settings = antra.config.load()
+        let limiter: RateLimiter = rate_limiter_new(settings.rate_limit_per_minute)
+        let now_ns: u64 = 9_000_000_000u64
+        assert enforce_rate_limit(request_at("/api/v1/search", "z-1"), settings, mut limiter, "10.0.0.9", now_ns) is .None
+        match enforce_rate_limit(request_at("/api/v1/search", "z-2"), settings, mut limiter, "10.0.0.9", now_ns) {
+            .Some(resp) => {
+                assert resp.status == 429u16
+                let expected: str = "{\"error\":{\"code\":\"rate_limited\",\"message\":\"rate limit exceeded (1/min)\",\"details\":{\"retry_after_seconds\":60}},\"request_id\":\"z-2\"}"
+                assert response_text(resp) == expected
+            },
+            .None => assert false,
+        }
     }
 }
 
