@@ -782,6 +782,7 @@ layer AntraApp: http.App needs { std.sys.Env, std.sys.Clock, std.sys.Fs } {
         b.add(.Get, "/", 1u32)?
         b.add(.Get, "/health", 2u32)?
         b.add(.Get, "/api/v1/system/health", 3u32)?
+        b.add(.Get, "/api/v1/system/status", 4u32)?
     }
 
     fn handle(mut req: http.Request) -> http.Response {
@@ -819,6 +820,7 @@ layer AntraApp: http.App needs { std.sys.Env, std.sys.Clock, std.sys.Fs } {
         let response: http.Response = match req.route_id {
             1u32 => http.Response.json(200u16, root_value()),
             2u32 | 3u32 => http.Response.json(200u16, health_value(settings)),
+            4u32 => http.Response.json(200u16, antra.features.engine_status_value(settings.engine_path, engine_found(settings))),
             _ => error_response_with_id(antra.errors.not_found("route not found"), request_id),
         }
         response_with_context(req, move response, request_id, cors)
@@ -983,5 +985,44 @@ test "health routes report ok and partial native features when engine directory 
         assert body.contains("\"files\":{\"available\":false,\"error\":\"only POST /api/v1/files/inspect is ported; analyze, lyrics and tagging are not\"}")
         assert body.ends_with("},\"writes_enabled\":true,\"library_root\":\"/library\"}")
         assert !body.contains("\"available\":true,\"error\"")
+    }
+}
+
+test "system status returns exact shape for missing engine without rewriting path" {
+    provide { std.sys.Env.Test, std.sys.Clock.Fixed, std.sys.MemFs, AntraApp } {
+        std.sys.Env.Test.set("ANTRA_ENGINE_PATH", "/missing/../engine")
+        let resp: http.Response = app_call(.Get, "/api/v1/system/status", "X-Request-ID: status-missing\r\n")
+        assert resp.status == 200u16
+        assert resp.header("Content-Type") == .Some("application/json")
+        assert resp.header(REQUEST_ID_HEADER) == .Some("status-missing")
+        let err: str = "{\"available\":false,\"error\":\"engine not found: /missing/../engine\"}"
+        let expected: str = "{\"engine_path\":\"/missing/../engine\",\"engine_found\":false,\"available\":false,\"features\":{\"search\":${err},\"metadata\":${err},\"discography\":${err},\"discovery\":${err},\"availability\":${err},\"library\":${err},\"cleanup\":${err},\"files\":${err},\"lyrics\":${err},\"tagger\":${err},\"playlist\":${err},\"loudness\":${err}}}"
+        assert response_text(resp) == expected
+    }
+}
+
+test "system status reports partial feature availability with real booleans" {
+    provide { std.sys.Env.Test, std.sys.Clock.Fixed, std.sys.MemFs, AntraApp } {
+        std.sys.Env.Test.set("ANTRA_ENGINE_PATH", "/engine")
+        std.sys.Fs.make_dir_all("/engine")?
+        let resp: http.Response = app_call(.Get, "/api/v1/system/status", "X-Request-ID: status-partial\r\n")
+        assert resp.status == 200u16
+        let unported: str = "{\"available\":false,\"error\":\"feature is not yet ported to the Blood-native engine\"}"
+        let native_on: str = "{\"available\":true}"
+        let files: str = "{\"available\":false,\"error\":\"only POST /api/v1/files/inspect is ported; analyze, lyrics and tagging are not\"}"
+        let expected: str = "{\"engine_path\":\"/engine\",\"engine_found\":true,\"available\":true,\"features\":{\"search\":${unported},\"metadata\":${unported},\"discography\":${unported},\"discovery\":${unported},\"availability\":${unported},\"library\":${native_on},\"cleanup\":${native_on},\"files\":${files},\"lyrics\":${unported},\"tagger\":${unported},\"playlist\":${native_on},\"loudness\":${unported}}}"
+        assert response_text(resp) == expected
+    }
+}
+
+test "system status treats a non-directory engine path as all unavailable" {
+    provide { std.sys.Env.Test, std.sys.Clock.Fixed, std.sys.MemFs, AntraApp } {
+        std.sys.Env.Test.set("ANTRA_ENGINE_PATH", "/engine-file")
+        std.sys.Fs.write("/engine-file", b"not a directory")?
+        let resp: http.Response = app_call(.Get, "/api/v1/system/status", "X-Request-ID: status-file\r\n")
+        assert resp.status == 200u16
+        let body: str = response_text(resp)
+        assert body.starts_with("{\"engine_path\":\"/engine-file\",\"engine_found\":false,\"available\":false,\"features\":{")
+        assert !body.contains("\"available\":true")
     }
 }

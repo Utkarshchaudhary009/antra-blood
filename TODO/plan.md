@@ -141,7 +141,7 @@ Mandatory gate for every phase PR:
   - Verify: tests with engine path missing (404-free degraded response) and present feature state;
     exact key set and types; no rate limit applied.
 
-- [ ] P14: System status route.
+- [x] P14: System status route.
   - Scope: `GET /api/v1/system/status` returning `engine_path`, `engine_found`, overall
     `available`, and per-feature map. Files: `src/app.blood`, `src/features.blood`.
   - Verify: exact JSON shape tests for missing engine path, partial feature availability, and all
