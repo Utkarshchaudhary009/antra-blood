@@ -153,7 +153,7 @@ Mandatory gate for every phase PR:
   - Verify: live request test asserts exact keys, `opencode_model: null` when unset, configured
     model when set, and absence of sentinel secrets in raw response bytes and logs.
 
-- [ ] P16: Server entry lifecycle.
+- [x] P16: Server entry lifecycle.
   - Scope: `antra serve [--port]` binds host service, reports bind error as stderr message and exit
     1, and shuts down cleanly on termination without stack traces. Files: `src/main.blood`,
     `src/app.blood`.

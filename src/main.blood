@@ -46,7 +46,7 @@ pub fn resolve_port(args: Vec<str>) -> u16 needs { std.sys.Env } {
     8080u16
 }
 
-pub fn run(args: Vec<str>) -> u8 needs { std.sys.Env, std.sys.Stdio } {
+pub fn run(args: Vec<str>) -> u8 needs { std.sys.Stdio } {
     if args.len() == 0u64 {
         return write_stdout(usage(), 0u8, 1u8)
     }
@@ -56,16 +56,6 @@ pub fn run(args: Vec<str>) -> u8 needs { std.sys.Env, std.sys.Stdio } {
     }
     if command == "help" || command == "--help" || command == "-h" {
         return write_stdout(usage(), 0u8, 1u8)
-    }
-    if command == "serve" {
-        if missing_port_value(args) {
-            std.sys.Stdio.eprintln("antra: --port requires a value")
-            std.sys.Stdio.eprintln(usage())
-            return 2u8
-        }
-        let port: u16 = resolve_port(args)
-        std.sys.Stdio.eprintln("antra: serve is not implemented yet (port ${port})")
-        return 1u8
     }
     if command == "tunnel" {
         std.sys.Stdio.eprintln("antra: tunnel is not implemented yet")
@@ -85,8 +75,68 @@ priv fn write_stdout(text: str, success: u8, failure: u8) -> u8 needs { std.sys.
     }
 }
 
-pub fn main() -> u8 needs { std.sys.Env, std.sys.Stdio } {
-    run(std.os.args())
+pub fn serve_port(port: u16) -> u8 needs { std.sys.Env, std.sys.Stdio, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Signals, std.sys.Fs } {
+    let listener = try {
+        http.listen(port)?
+    } catch {
+        std.sys.IoError { .. } => {
+            std.sys.Stdio.eprintln("antra: failed to bind 127.0.0.1:${port}: address unavailable")
+            return 1u8
+        }
+    }
+    defer { std.sys.Net.close(move listener) ?? () }
+    let signals = try {
+        std.sys.Signals.open([.Int, .Term])?
+    } catch {
+        std.sys.IoError { .. } => {
+            std.sys.Stdio.eprintln("antra: failed to listen for termination signals")
+            return 1u8
+        }
+    }
+    defer { std.sys.Signals.close(move signals) ?? () }
+    provide { antra.app.AntraApp } {
+        try {
+            http.serve_on_signals(
+                listener,
+                signals,
+                http.ServeOptions {},
+                |_ms: u64| -> http.TickAction { http.TickAction.Continue },
+            )?
+        } catch {
+            err => {
+                std.sys.Stdio.eprintln("antra: server stopped with an error")
+                return 1u8
+            }
+        }
+    }
+    0u8
+}
+
+pub fn serve_command(args: Vec<str>) -> u8 needs { std.sys.Env, std.sys.Stdio, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Signals, std.sys.Fs } {
+    if missing_port_value(args) {
+        std.sys.Stdio.eprintln("antra: --port requires a value")
+        std.sys.Stdio.eprintln(usage())
+        return 2u8
+    }
+    serve_port(resolve_port(args))
+}
+
+pub fn main() -> u8 needs { std.sys.Host } {
+    let args: Vec<str> = std.os.args()
+    if args.len() > 0u64 && args[0u64] == "serve" { return serve_command(args) }
+    run(args)
+}
+
+priv fn fetch_health(port: u16) -> str needs { std.sys.Net } fails { std.sys.IoError } {
+    let fd = std.sys.Net.connect(std.sys.SocketAddr.localhost(port), .None)?
+    defer std.sys.Net.close_quiet(move fd)
+    std.sys.Net.send(fd, "GET /health HTTP/1.1\r\nHost: 127.0.0.1\r\nConnection: close\r\n\r\n")?
+    let out: std.bytes.Bytes = std.bytes.Bytes.new()
+    while true {
+        let got: u64 = std.sys.Net.recv_upto(fd, mut out, 4096u64)?
+        if got == 0u64 { break }
+    }
+    std.bytes.to_str(out.view_of()) ?? ""
 }
 
 priv fn missing_port_value(args: Vec<str>) -> bool {
@@ -154,13 +204,18 @@ test "unknown command prints error and usage to stderr and exits two" {
 }
 
 test "trailing --port without a value is a usage error" {
-    provide { std.sys.Env.Test, std.sys.Stdio.Capture } {
+    provide {
+        std.sys.Env.Test, std.sys.Stdio.Capture, std.sys.Net.Live, std.sys.Poll.Live,
+        std.sys.Clock.Live, std.sys.Signals.Test, std.sys.MemFs, std.sys.Tty.Live,
+    } {
         let args: Vec<str> = Vec.new()
         args.push("serve")
         args.push("--port")
         std.sys.Stdio.CaptureControl.clear_stdout()
         std.sys.Stdio.CaptureControl.clear_stderr()
-        assert run(args) == 2u8
+        std.sys.Stdio.CaptureControl.clear_stdout()
+        std.sys.Stdio.CaptureControl.clear_stderr()
+        assert serve_command(args) == 2u8
         assert std.sys.Stdio.CaptureControl.stdout_text()? == ""
         let err: str = std.sys.Stdio.CaptureControl.stderr_text()?
         assert err.starts_with("antra: --port requires a value\n")
@@ -172,19 +227,13 @@ test "trailing --port without a value is a usage error" {
         later.push("9000")
         later.push("--port")
         std.sys.Stdio.CaptureControl.clear_stderr()
-        assert run(later) == 2u8
+        assert serve_command(later) == 2u8
         assert std.sys.Stdio.CaptureControl.stderr_text()?.starts_with("antra: --port requires a value\n")
     }
 }
 
-test "serve and tunnel report unavailable and exit one" {
+test "tunnel reports unavailable and exits one" {
     provide { std.sys.Env.Test, std.sys.Stdio.Capture } {
-        std.sys.Env.Test.unset("PORT")
-        std.sys.Env.Test.unset("ANTRA_API_PORT")
-        std.sys.Stdio.CaptureControl.clear_stderr()
-        assert run(one_arg("serve")) == 1u8
-        assert std.sys.Stdio.CaptureControl.stderr_text()? == "antra: serve is not implemented yet (port 8080)\n"
-
         std.sys.Stdio.CaptureControl.clear_stderr()
         assert run(one_arg("tunnel")) == 1u8
         assert std.sys.Stdio.CaptureControl.stderr_text()? == "antra: tunnel is not implemented yet\n"
@@ -252,5 +301,79 @@ test "write failures return failure codes" {
         assert run(Vec.new()) == 1u8
         assert run(one_arg("version")) == 1u8
         assert run(one_arg("bogus")) == 2u8
+    }
+}
+
+test "serve reports occupied port without secret output and exits one" {
+    provide {
+        std.sys.Env.Test, std.sys.Stdio.Capture, std.sys.Net.Live, std.sys.Poll.Live,
+        std.sys.Clock.Live, std.sys.Signals.Test, std.sys.MemFs, std.sys.Tty.Live,
+    } {
+        std.sys.Env.Test.set("OPENCODE_SERVER_PASSWORD", "SENTINEL-PASSWORD-16")
+        std.sys.Env.Test.set("OLLAMA_API_KEY", "SENTINEL-OLLAMA-16")
+        let listener = http.listen(0u16)?
+        defer std.sys.Net.close_quiet(move listener)
+        let port: u16 = std.sys.Net.local_port(listener)?
+        std.sys.Stdio.CaptureControl.clear_stderr()
+        assert serve_command(serve_args("${port}")) == 1u8
+        let err: str = std.sys.Stdio.CaptureControl.stderr_text()?
+        assert err == "antra: failed to bind 127.0.0.1:${port}: address unavailable\n"
+        assert !err.contains("SENTINEL")
+        assert !err.contains("stack")
+        assert !err.contains("fatal")
+    }
+}
+
+test "serve answers health on an ephemeral port and stops cleanly" {
+    provide {
+        std.sys.Env.Test, std.sys.Stdio.Capture, std.sys.Net.Live, std.sys.Poll.Live,
+        std.sys.Clock.Live, std.sys.Signals.Test, std.sys.MemFs, std.sys.Tty.Live,
+        std.tasks.PoolTasks,
+    } {
+        std.sys.Env.Test.set("HOME", "/home/tester")
+        std.sys.Env.Test.set("ANTRA_ENGINE_PATH", "/missing-engine")
+        std.sys.Env.Test.set("ANTRA_LIBRARY_ROOT", "/srv/music")
+        let listener = http.listen(0u16)?
+        defer std.sys.Net.close_quiet(move listener)
+        let port: u16 = std.sys.Net.local_port(listener)?
+        let done: std.sync.Atomic<bool> = std.sync.Atomic.new<bool>(false)
+        let reply: str = scope {
+            let client: std.tasks.Task<str, std.sys.IoError> = fork {
+                defer std.sync.Atomic.store(done, true, std.sync.Ordering.Release)
+                fetch_health(port)?
+            }
+            let serve_ok: bool = try {
+                provide { antra.app.AntraApp } {
+                    http.serve_on(
+                        listener,
+                        http.ServeOptions { tick_ms: .Some(2), drain_ms: 100 },
+                        |_ms: u64| -> http.TickAction {
+                            if std.sync.Atomic.load(done, std.sync.Ordering.Acquire) {
+                                http.TickAction.Stop
+                            } else {
+                                http.TickAction.Continue
+                            }
+                        },
+                    )?
+                }
+                true
+            } catch {
+                err => {
+                    std.sys.Stdio.eprintln("antra: test server stopped with an error")
+                    false
+                }
+            }
+            let joined: Result<str, std.sys.IoError> = std.tasks.Task.join<str, std.sys.IoError>(move client)
+            assert serve_ok
+            match joined {
+                .Ok(text) => text,
+                .Err(err) => fail err,
+            }
+        }
+        let _ = std.sync.Atomic.into_inner<bool>(move done)
+        assert reply.starts_with("HTTP/1.1 200 OK\r\n")
+        assert reply.contains("\"status\":\"degraded\"")
+        assert reply.contains("\"engine\":{\"engine_path\":\"/missing-engine\",\"engine_found\":false,\"available\":false")
+        assert reply.contains("\"library_root\":\"/srv/music\"")
     }
 }
