@@ -1,0 +1,203 @@
+namespace antra.app
+
+pub const REQUEST_ID_HEADER: str = "X-Request-ID"
+pub const MAX_REQUEST_ID_BYTES: u64 = 128u64
+
+pub fn normalize_request_id(raw: str) -> Option<str> {
+    if std.text.contains(raw, "\r") || std.text.contains(raw, "\n") {
+        return .None
+    }
+    let value: str = raw.trim()
+    if value.len() == 0u64 || value.len() > MAX_REQUEST_ID_BYTES {
+        return .None
+    }
+    for i in 0..value.len() {
+        let b: u8 = value.byte(i)
+        if b == 127u8 || b < 32u8 {
+            return .None
+        }
+    }
+    .Some(value)
+}
+
+pub fn fresh_request_id() -> str {
+    let id: str = "req-"
+    id.push_u64(std.sync.next_unique_id())
+    id
+}
+
+pub fn resolve_request_id(raw: Option<str>) -> str {
+    match raw {
+        .Some(value) => match normalize_request_id(value) {
+            .Some(id) => id,
+            .None => fresh_request_id(),
+        },
+        .None => fresh_request_id(),
+    }
+}
+
+pub fn request_id_for(req: http.Request) -> str {
+    resolve_request_id(req.header(REQUEST_ID_HEADER))
+}
+
+pub fn attach_request_id(move response: http.Response, move raw: str) -> http.Response {
+    let id: str = resolve_request_id(.Some(move raw))
+    response.with_header(REQUEST_ID_HEADER, id)
+}
+
+pub fn with_request_id(move response: http.Response, req: http.Request) -> http.Response {
+    let id: str = request_id_for(req)
+    attach_request_id(move response, id)
+}
+
+pub fn error_response(e: antra.errors.AppError, req: http.Request) -> http.Response {
+    let id: str = request_id_for(req)
+    let response: http.Response = antra.errors.to_response(e, .Some(id.clone()))
+    attach_request_id(move response, id)
+}
+
+test "accepted custom request ids are trimmed and echoed" {
+    assert normalize_request_id("client-req-42") == .Some("client-req-42")
+    assert normalize_request_id("  client-req-42  ") == .Some("client-req-42")
+    assert normalize_request_id("\tclient id-42\t") == .Some("client id-42")
+    assert normalize_request_id("bad\tid") is .None
+    assert normalize_request_id(std.text.repeat("a", 128u64)) == .Some(std.text.repeat("a", 128u64))
+    let id: str = resolve_request_id(.Some("  custom-id  "))
+    assert id == "custom-id"
+    let resp: http.Response = attach_request_id(http.Response.status(200u16), id)
+    assert resp.header(REQUEST_ID_HEADER) == .Some("custom-id")
+    let sanitized: http.Response = attach_request_id(http.Response.status(200u16), "bad\r\nid")
+    assert sanitized.header(REQUEST_ID_HEADER) != .Some("bad\r\nid")
+    assert sanitized.header(REQUEST_ID_HEADER) != .None
+}
+
+test "blank overlong and CRLF ids are rejected for a fresh id" {
+    assert normalize_request_id("") is .None
+    assert normalize_request_id("   ") is .None
+    assert normalize_request_id("\t\t") is .None
+    assert normalize_request_id(std.text.repeat("a", 129u64)) is .None
+    assert normalize_request_id("bad\r\nid") is .None
+    assert normalize_request_id("bad\nid") is .None
+    assert normalize_request_id("bad\rid") is .None
+    assert normalize_request_id("id\r\n") is .None
+    assert normalize_request_id("bad\x01id") is .None
+
+    for bad in ["", "   ", std.text.repeat("a", 129u64), "bad\r\nid", "bad\nid", std.text.repeat("a", 130u64)] {
+        let first: str = resolve_request_id(.Some(bad.clone()))
+        let second: str = resolve_request_id(.Some(bad.clone()))
+        assert first.starts_with("req-")
+        assert second.starts_with("req-")
+        assert first != second
+    }
+    let missing: str = resolve_request_id(.None)
+    assert missing.starts_with("req-")
+}
+
+test "fresh request ids are unique across concurrent requests" {
+    provide { std.tasks.Tasks = std.tasks.PoolTasks } {
+        let ids: Vec<str> = scope {
+            let t1 = fork { fresh_request_id() }
+            let t2 = fork { fresh_request_id() }
+            let t3 = fork { fresh_request_id() }
+            let t4 = fork { fresh_request_id() }
+            let t5 = fork { fresh_request_id() }
+            let t6 = fork { fresh_request_id() }
+            let t7 = fork { fresh_request_id() }
+            let t8 = fork { fresh_request_id() }
+            let out: Vec<str> = Vec.new()
+            out.push(std.tasks.Task.join(move t1).ok() ?? "")
+            out.push(std.tasks.Task.join(move t2).ok() ?? "")
+            out.push(std.tasks.Task.join(move t3).ok() ?? "")
+            out.push(std.tasks.Task.join(move t4).ok() ?? "")
+            out.push(std.tasks.Task.join(move t5).ok() ?? "")
+            out.push(std.tasks.Task.join(move t6).ok() ?? "")
+            out.push(std.tasks.Task.join(move t7).ok() ?? "")
+            out.push(std.tasks.Task.join(move t8).ok() ?? "")
+            out
+        }
+        assert ids.len() == 8u64
+        for i in 0..ids.len() {
+            assert ids[i].starts_with("req-")
+            for j in (i + 1u64)..ids.len() {
+                assert ids[i] != ids[j]
+            }
+        }
+    }
+}
+
+test "request id header is echoed on success and error statuses" {
+    let statuses: [u16; 6] = [200u16, 400u16, 404u16, 405u16, 429u16, 500u16]
+    for status in statuses {
+        let resp: http.Response = attach_request_id(http.Response.status(status), "req-fixed-1")
+        assert resp.status == status
+        assert resp.header(REQUEST_ID_HEADER) == .Some("req-fixed-1")
+        assert resp.headers.contains("X-Request-ID: req-fixed-1\r\n")
+    }
+    let errors: [u16; 5] = [400u16, 404u16, 405u16, 429u16, 500u16]
+    for status in errors {
+        let body: str = antra.jsonutil.encode(antra.errors.payload(antra.errors.custom("failed", "failed", status), .Some("req-fixed-2")))
+        let resp: http.Response = attach_request_id(http.Response.json(status, body), "req-fixed-2")
+        assert resp.status == status
+        assert resp.header(REQUEST_ID_HEADER) == .Some("req-fixed-2")
+        assert resp.header("Content-Type") == .Some("application/json")
+    }
+}
+
+priv fn test_request(raw: str) -> http.Request {
+    let rx: std.bytes.Bytes = std.bytes.Bytes.with_capacity(256u64)
+    rx.push_str(raw)
+    let scan: u64 = 0u64
+    match http.next_request(rx.view_of(), mut scan, rx.len()) {
+        .Whole { req } => http.Request.from_wire(req, move rx),
+        _ => {
+            assert false
+            let empty: std.bytes.Bytes = std.bytes.Bytes.new()
+            let sp: std.bytes.Span = std.bytes.Span { off: 0u32, len: 0u32 }
+            let h: http.RequestHead = http.RequestHead {
+                method: http.Method.Get,
+                target: sp,
+                path_len: 0u32,
+                minor: 1u8,
+                headers: sp,
+                header_count: 0u32,
+                content_length: 0u64,
+                chunked: false,
+                keep_alive: false,
+            }
+            http.Request.from_wire(http.WireRequest { head: h, body: sp, trailers: sp }, move empty)
+        },
+    }
+}
+
+priv fn response_text(resp: http.Response) -> str {
+    match resp.body {
+        .Text(s) => s.clone(),
+        .Bytes(b) => {
+            let out: str = ""
+            for i in 0..b.len() { out.push_u64(b[i].to_u64()) }
+            out
+        },
+        .Empty | .SizedEmpty(_) => "",
+    }
+}
+
+test "error responses share one resolved request id in body and header" {
+    let overlong: str = std.text.repeat("a", 129u64)
+    let bad_wire: str = "GET /api/v1/health HTTP/1.1\r\nHost: localhost\r\nX-Request-ID: ${overlong}\r\nContent-Length: 0\r\n\r\n"
+    let bad_req: http.Request = test_request(bad_wire)
+    let first: http.Response = error_response(antra.errors.rate_limited("slow"), bad_req)
+    let first_id: Option<str> = first.header(REQUEST_ID_HEADER)
+    assert first_id != .None
+    let first_value: str = first_id ?? ""
+    assert first_value.starts_with("req-")
+    assert first_value != overlong
+    let first_body: str = response_text(first)
+    assert first_body == "{\"error\":{\"code\":\"rate_limited\",\"message\":\"slow\",\"details\":null},\"request_id\":\"${first_value}\"}"
+
+    let good_wire: str = "GET /api/v1/health HTTP/1.1\r\nHost: localhost\r\nX-Request-ID: custom-9\r\nContent-Length: 0\r\n\r\n"
+    let good_req: http.Request = test_request(good_wire)
+    let second: http.Response = error_response(antra.errors.bad_request("nope"), good_req)
+    assert second.header(REQUEST_ID_HEADER) == .Some("custom-9")
+    let second_body: str = response_text(second)
+    assert second_body == "{\"error\":{\"code\":\"bad_request\",\"message\":\"nope\",\"details\":null},\"request_id\":\"custom-9\"}"
+}
