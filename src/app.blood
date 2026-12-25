@@ -387,11 +387,13 @@ test "cors exposes X-Request-ID on error responses" {
 
 pub const RATE_LIMIT_WINDOW_SECS: u64 = 60u64
 pub const RATE_LIMIT_WINDOW_NS: u64 = 60_000_000_000u64
+pub const RATE_LIMIT_SWEEP_INTERVAL_NS: u64 = 1_000_000_000u64
 const NANOS_PER_SECOND: u64 = 1_000_000_000u64
 
 pub struct RateLimiter {
-    pub limit: u64
-    pub window_ns: u64
+    limit: u64
+    window_ns: u64,
+    last_sweep_ns: u64,
     hits: std.Map<str, Vec<u64>>,
 }
 
@@ -400,33 +402,59 @@ pub fn rate_limiter_new(limit_per_minute: i64) -> RateLimiter {
     RateLimiter {
         limit: cap,
         window_ns: RATE_LIMIT_WINDOW_NS,
+        last_sweep_ns: 0u64,
         hits: std.Map.new<str, Vec<u64>>(),
     }
+}
+
+pub fn rate_limiter_limit(limiter: RateLimiter) -> u64 {
+    limiter.limit
 }
 
 pub fn rate_limiter_key_count(limiter: RateLimiter) -> u64 {
     limiter.hits.len()
 }
 
+priv fn rate_limiter_sweep_expired(mut hits: std.Map<str, Vec<u64>>, now_ns: u64, window_ns: u64) {
+    let entries: Vec<(str, Vec<u64>)> = std.Map.entries(hits)
+    for entry in entries {
+        let active: bool = false
+        for hit in entry.1 {
+            if hit >= now_ns || now_ns - hit <= window_ns {
+                active = true
+            }
+        }
+        if !active {
+            let _: Option<Vec<u64>> = std.Map.remove(mut hits, entry.0)
+        }
+    }
+}
+
 pub fn rate_limiter_check(mut limiter: RateLimiter, key: str, now_ns: u64) -> Option<u64> {
+    let window: u64 = limiter.window_ns
+    if now_ns < limiter.last_sweep_ns || now_ns - limiter.last_sweep_ns >= RATE_LIMIT_SWEEP_INTERVAL_NS {
+        rate_limiter_sweep_expired(mut limiter.hits, now_ns, window)
+        limiter.last_sweep_ns = now_ns
+    }
+    let cap: u64 = if limiter.limit == 0u64 { 1u64 } else { limiter.limit }
     let current: Vec<u64> = match std.Map.lookup_str(limiter.hits, key) {
         .Some(existing) => existing,
         .None => Vec.new(),
     }
     let kept: Vec<u64> = Vec.new()
     for hit in current {
-        if hit >= now_ns || now_ns - hit <= limiter.window_ns {
+        if hit >= now_ns || now_ns - hit <= window {
             kept.push(hit)
         }
     }
-    if kept.len() >= limiter.limit {
+    if kept.len() >= cap {
         let _: Option<Vec<u64>> = std.Map.replace(mut limiter.hits, key.clone(), kept.clone())
         let oldest: u64 = kept[0u64]
         for hit in kept {
             if hit < oldest { oldest = hit }
         }
         let elapsed: u64 = if now_ns > oldest { now_ns - oldest } else { 0u64 }
-        let remaining: u64 = if limiter.window_ns > elapsed { limiter.window_ns - elapsed } else { 0u64 }
+        let remaining: u64 = if window > elapsed { window - elapsed } else { 0u64 }
         let rounded_up: u64 = (remaining + (NANOS_PER_SECOND - 1u64)) / NANOS_PER_SECOND
         let retry: u64 = if rounded_up < 1u64 { 1u64 } else { rounded_up }
         return .Some(retry)
@@ -476,14 +504,25 @@ test "rate limiter retry-after rounds remaining nanoseconds up to whole seconds"
     assert rate_limiter_check(mut limiter, "client", 60_000_000_001u64) is .None
 }
 
+test "rate limiter reclaims expired client entries during periodic sweep" {
+    let limiter: RateLimiter = rate_limiter_new(1i64)
+    assert rate_limiter_check(mut limiter, "old-client", 0u64) is .None
+    assert rate_limiter_key_count(limiter) == 1u64
+    assert rate_limiter_check(mut limiter, "old-client", 500_000_000u64) == .Some(60u64)
+    assert rate_limiter_check(mut limiter, "new-client", 60_000_000_001u64) is .None
+    assert rate_limiter_key_count(limiter) == 1u64
+    assert rate_limiter_check(mut limiter, "old-client", 60_000_000_001u64) is .None
+    assert rate_limiter_key_count(limiter) == 2u64
+}
+
 test "rate limiter floors configured caps at one for zero or negative limits" {
     let zero: RateLimiter = rate_limiter_new(0i64)
-    assert zero.limit == 1u64
+    assert rate_limiter_limit(zero) == 1u64
     assert rate_limiter_check(mut zero, "client", 100u64) is .None
     assert rate_limiter_check(mut zero, "client", 100u64) == .Some(60u64)
 
     let negative: RateLimiter = rate_limiter_new(-7i64)
-    assert negative.limit == 1u64
+    assert rate_limiter_limit(negative) == 1u64
     assert rate_limiter_check(mut negative, "client", 100u64) is .None
     assert rate_limiter_check(mut negative, "client", 100u64) == .Some(60u64)
 }
