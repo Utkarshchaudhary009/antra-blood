@@ -121,7 +121,7 @@ Mandatory gate for every phase PR:
   - Verify: integration test sending limit+1 requests returns 429 envelope and `X-Request-ID`;
     health endpoint remains 200 past the limit; limiter state isolated per client key.
 
-- [ ] P11: Router skeleton and method dispatch.
+- [x] P11: Router skeleton and method dispatch.
   - Scope: method/path registration and dispatch with centralized 404 `not_found` and 405
     `method_not_allowed` envelopes, both `details: null`. Files: `src/app.blood`.
   - Verify: tests for known path wrong method (405 with `method_not_allowed`, `details: null`),
