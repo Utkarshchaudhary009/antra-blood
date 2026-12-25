@@ -1,5 +1,26 @@
 namespace antra.playlist
 
+pub const MAX_REQUEST_BYTES: u64 = 1048576u64
+
+pub struct PlaylistExportRequest {
+    pub tracks: buf<std.json.Value>
+    pub format: str
+    pub playlist_title: Option<str>
+    pub source_url: Option<str>
+    pub audio_extension: str
+    pub save_path: Option<str>
+}
+
+pub struct CommonTrackFields {
+    pub title: str
+    pub artist: str
+    pub album: str
+    pub duration_ms: Option<i64>
+    pub path: Option<str>
+    pub url: Option<str>
+    pub location: str
+}
+
 pub fn formats_value() -> std.json.Value {
     let items: buf<std.json.Value> = antra.jsonutil.arr()
     for format in ["csv", "m3u8", "xspf", "json", "txt"] {
@@ -10,6 +31,288 @@ pub fn formats_value() -> std.json.Value {
     antra.jsonutil.finish(move root)
 }
 
+fn is_format(format: str) -> bool {
+    for supported in ["csv", "m3u8", "xspf", "json", "txt"] {
+        if format == supported { return true }
+    }
+    false
+}
+
+priv fn field_opt(value: std.json.Value, key: str) -> Option<std.json.Value> {
+    try {
+        .Some(value.get(key)?)
+    } catch {
+        std.NotFound { .. } => .None,
+    }
+}
+
+priv fn string_opt(root: std.json.Value, key: str) -> Option<str> {
+    match field_opt(root, key) {
+        .Some(value) => match value.as_str() {
+            .Some(text) => .Some(text.clone()),
+            .None => .None,
+        },
+        .None => .None,
+    }
+}
+
+priv fn optional_string(
+    root: std.json.Value,
+    key: str,
+    label: str,
+) -> Option<str> fails { antra.errors.AppError } {
+    match field_opt(root, key) {
+        .None => .None,
+        .Some(value) => {
+            if value.is_null() { return .None }
+            match value.as_str() {
+                .Some(text) => .Some(text.clone()),
+                .None => fail antra.errors.bad_request("${label} must be a string"),
+            }
+        },
+    }
+}
+
+fn normalized_extension(raw: str) -> str {
+    let trimmed: str = raw.trim()
+    if trimmed.len() == 0u64 { return ".flac" }
+    if trimmed.starts_with(".") { return trimmed.clone() }
+    ".${trimmed}"
+}
+
+priv fn validate_track(track: std.json.Value) fails { antra.errors.AppError } {
+    if !track.is_object() {
+        fail antra.errors.bad_request("tracks must contain only objects")
+    }
+    match field_opt(track, "title") {
+        .Some(value) => match value.as_str() {
+            .Some(title) if title.trim().len() > 0u64 => (),
+            _ => fail antra.errors.bad_request("each track requires a non-empty title"),
+        },
+        .None => fail antra.errors.bad_request("each track requires a non-empty title"),
+    }
+    match field_opt(track, "artists") {
+        .Some(value) if !value.is_null() => match value {
+            .Str { .. } => (),
+            .List { items } => {
+                for i in 0..std.buf.len(items) {
+                    let item: std.json.Value = std.buf.get(items, i)
+                    if !item.is_str() {
+                        fail antra.errors.bad_request("track artists must be strings")
+                    }
+                }
+            },
+            _ => fail antra.errors.bad_request("track artists must be a string or list of strings"),
+        },
+        _ => (),
+    }
+    match field_opt(track, "duration_ms") {
+        .Some(value) if !value.is_null() => match value.as_i64() {
+            .Some(_) => (),
+            .None => fail antra.errors.bad_request("track duration_ms must be an integer"),
+        },
+        _ => (),
+    }
+    for key in ["album", "artist_string", "path", "url"] {
+        let _: Option<str> = optional_string(track, key, "track ${key}")?
+    }
+}
+
+pub fn parse_export_request(body: [u8]) -> PlaylistExportRequest fails { antra.errors.AppError } {
+    if body.len() > MAX_REQUEST_BYTES {
+        fail antra.errors.bad_request("request body is too large")
+    }
+    let parsed: std.json.Value = try {
+        std.json.Value.parse_bytes(body)?
+    } catch {
+        std.json.Bad { .. } => fail antra.errors.bad_request("request body must be valid JSON"),
+    }
+    if !parsed.is_object() {
+        fail antra.errors.bad_request("request body must be a JSON object")
+    }
+    let format: str = match field_opt(parsed, "format") {
+        .Some(value) => match value.as_str() {
+            .Some(text) => text.clone(),
+            .None => fail antra.errors.bad_request("format is required"),
+        },
+        .None => fail antra.errors.bad_request("format is required"),
+    }
+    if !is_format(format) {
+        fail antra.errors.bad_request("format must be one of csv, m3u8, xspf, json, txt")
+    }
+    let tracks: buf<std.json.Value> = match field_opt(parsed, "tracks") {
+        .None => fail antra.errors.bad_request("tracks is required"),
+        .Some(value) => match value {
+            .List { items } => items,
+            _ => fail antra.errors.bad_request("tracks must be a list"),
+        },
+    }
+    if std.buf.len(tracks) == 0u64 {
+        fail antra.errors.bad_request("tracks must not be empty")
+    }
+    for i in 0..std.buf.len(tracks) {
+        validate_track(std.buf.get(tracks, i))?
+    }
+    let playlist_title: Option<str> = optional_string(parsed, "playlist_title", "playlist_title")?
+    let source_url: Option<str> = optional_string(parsed, "source_url", "source_url")?
+    let raw_extension: Option<str> = optional_string(parsed, "audio_extension", "audio_extension")?
+    let audio_extension: str = match raw_extension {
+        .Some(value) => normalized_extension(value),
+        .None => ".flac",
+    }
+    let save_path: Option<str> = match optional_string(parsed, "save_path", "save_path")? {
+        .Some(value) if value.trim().len() > 0u64 => .Some(value.trim().clone()),
+        _ => .None,
+    }
+    PlaylistExportRequest {
+        tracks: tracks,
+        format: format,
+        playlist_title: playlist_title,
+        source_url: source_url,
+        audio_extension: audio_extension,
+        save_path: save_path,
+    }
+}
+
+fn non_empty(value: Option<str>) -> Option<str> {
+    match value {
+        .Some(text) if text.trim().len() > 0u64 => .Some(text.clone()),
+        _ => .None,
+    }
+}
+
+pub fn track_common_fields(track: std.json.Value, audio_extension: str) -> CommonTrackFields {
+    let title: str = match string_opt(track, "title") {
+        .Some(value) if value.trim().len() > 0u64 => value,
+        _ => "Untitled",
+    }
+    let artist: Option<str> = non_empty(string_opt(track, "artist_string"))
+    if artist is .None {
+        match field_opt(track, "artists") {
+            .Some(value) => match value {
+                .Str { value: name } if name.trim().len() > 0u64 => artist = .Some(name.clone()),
+                .List { items } => {
+                    let joined: str = ""
+                    for i in 0..std.buf.len(items) {
+                        let item: std.json.Value = std.buf.get(items, i)
+                        match item.as_str() {
+                            .Some(name) if name.len() > 0u64 => {
+                                if joined.len() > 0u64 { joined.push(", ") }
+                                joined.push(name)
+                            },
+                            _ => (),
+                        }
+                    }
+                    if joined.len() > 0u64 { artist = .Some(joined) }
+                },
+                _ => (),
+            },
+            .None => (),
+        }
+    }
+    if artist is .None {
+        artist = non_empty(string_opt(track, "artist"))
+    }
+    let artist_name: str = match artist {
+        .Some(value) => value,
+        .None => "Unknown Artist",
+    }
+    let album: str = string_opt(track, "album") ?? ""
+    let duration_ms: Option<i64> = match field_opt(track, "duration_ms") {
+        .Some(value) if !value.is_null() => value.as_i64(),
+        _ => .None,
+    }
+    let path: Option<str> = non_empty(string_opt(track, "path"))
+    let url: Option<str> = non_empty(string_opt(track, "url"))
+    let generated: str = if album.len() > 0u64 {
+        "${artist_name}/${album}/${title}${audio_extension}"
+    } else {
+        "${artist_name}/${title}${audio_extension}"
+    }
+    let location: str = match path {
+        .Some(value) => value.clone(),
+        .None => match url {
+            .Some(value) => value.clone(),
+            .None => generated,
+        },
+    }
+    CommonTrackFields {
+        title: title,
+        artist: artist_name,
+        album: album,
+        duration_ms: duration_ms,
+        path: path,
+        url: url,
+        location: location,
+    }
+}
+
+priv fn parse_outcome(body: [u8]) -> Result<PlaylistExportRequest, antra.errors.AppError> {
+    try {
+        Result.Ok { value: parse_export_request(body)? }
+    } catch {
+        error => Result.Err { error: error },
+    }
+}
+
+priv fn rejection_code(body: [u8]) -> str {
+    match parse_outcome(body) {
+        .Ok { .. } => "",
+        .Err { error } => error.code.clone(),
+    }
+}
+
 test "playlist formats encode in the exact supported order" {
     assert antra.jsonutil.encode(formats_value()) == "{\"formats\":[\"csv\",\"m3u8\",\"xspf\",\"json\",\"txt\"]}"
+}
+
+test "accepted minimal playlist export payload defaults optional fields" {
+    let request: PlaylistExportRequest = parse_export_request(b"{\"tracks\":[{\"title\":\"Song\"}],\"format\":\"csv\"}")?
+    assert request.format == "csv"
+    assert std.buf.len(request.tracks) == 1u64
+    assert request.playlist_title is .None
+    assert request.source_url is .None
+    assert request.save_path is .None
+    assert request.audio_extension == ".flac"
+}
+
+test "playlist export request rejects empty tracks and missing required fields" {
+    assert rejection_code(b"{\"tracks\":[],\"format\":\"csv\"}") == "bad_request"
+    assert rejection_code(b"{\"format\":\"csv\"}") == "bad_request"
+    assert rejection_code(b"{\"tracks\":[{\"title\":\"Song\"}]}") == "bad_request"
+    assert rejection_code(b"{\"tracks\":[{}],\"format\":\"csv\"}") == "bad_request"
+    assert rejection_code(b"{\"tracks\":[{\"title\":\" \"}],\"format\":\"csv\"}") == "bad_request"
+}
+
+test "playlist export request rejects unknown format non-object body and malformed fields" {
+    assert rejection_code(b"{\"tracks\":[{\"title\":\"Song\"}],\"format\":\"xml\"}") == "bad_request"
+    assert rejection_code(b"[]") == "bad_request"
+    assert rejection_code(b"\"playlist\"") == "bad_request"
+    assert rejection_code(b"{not json") == "bad_request"
+    assert rejection_code(b"{\"tracks\":\"Song\",\"format\":\"csv\"}") == "bad_request"
+    assert rejection_code(b"{\"tracks\":[{\"title\":\"Song\"}],\"format\":\"csv\",\"save_path\":7}") == "bad_request"
+    assert rejection_code(b"{\"tracks\":[{\"title\":\"Song\",\"duration_ms\":\"fast\"}],\"format\":\"csv\"}") == "bad_request"
+}
+
+test "playlist export request rejects oversized input before parsing" {
+    let oversized: str = std.text.repeat("x", MAX_REQUEST_BYTES + 1u64)
+    let oversized_bytes: Vec<u8> = std.bytes.of_str(oversized)
+    assert rejection_code(oversized_bytes.view_of()) == "bad_request"
+}
+
+test "common track fields resolve artist override album path and fallback location" {
+    let track: std.json.Value = std.json.Value.parse("{\"title\":\"Song\",\"artists\":[\"A\",\"B\"],\"album\":\"Record\",\"duration_ms\":1234,\"url\":\"https://example.test/song\"}")?
+    let fields: CommonTrackFields = track_common_fields(track, ".flac")
+    assert fields.title == "Song"
+    assert fields.artist == "A, B"
+    assert fields.album == "Record"
+    assert fields.duration_ms is .Some { value: 1234i64 }
+    assert fields.location == "https://example.test/song"
+    let local: std.json.Value = std.json.Value.parse("{\"title\":\"Track\",\"artist_string\":\"Override\",\"artists\":[\"Ignored\"],\"path\":\"/music/song.mp3\"}")?
+    let local_fields: CommonTrackFields = track_common_fields(local, ".mp3")
+    assert local_fields.artist == "Override"
+    assert local_fields.location == "/music/song.mp3"
+    let generated: std.json.Value = std.json.Value.parse("{\"title\":\"Track\",\"artists\":[\"Artist\"],\"album\":\"Record\"}")?
+    let generated_fields: CommonTrackFields = track_common_fields(generated, ".ogg")
+    assert generated_fields.location == "Artist/Record/Track.ogg"
 }

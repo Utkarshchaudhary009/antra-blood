@@ -175,7 +175,7 @@ Mandatory gate for every phase PR:
     in that exact order. Files: `src/playlist.blood`, `src/app.blood`.
   - Verify: exact body bytes test, rate-limit application, and request-id header.
 
-- [ ] P19: Playlist request model and validation.
+- [x] P19: Playlist request model and validation.
   - Scope: validated export request (tracks payload, format, optional `save_path`) and helper for
     common track fields; malformed body or unknown format returns 400 `bad_request`. Files:
     `src/playlist.blood`.
