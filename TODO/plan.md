@@ -147,7 +147,7 @@ Mandatory gate for every phase PR:
   - Verify: exact JSON shape tests for missing engine path, partial feature availability, and all
     unavailable; booleans are real JSON booleans and paths are not rewritten.
 
-- [ ] P15: System config route and secret regression test.
+- [x] P15: System config route and secret regression test.
   - Scope: `GET /api/v1/system/config` wired to P04 snapshot with rate limiting. Files:
     `src/app.blood`.
   - Verify: live request test asserts exact keys, `opencode_model: null` when unset, configured

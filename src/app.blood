@@ -783,6 +783,7 @@ layer AntraApp: http.App needs { std.sys.Env, std.sys.Clock, std.sys.Fs } {
         b.add(.Get, "/health", 2u32)?
         b.add(.Get, "/api/v1/system/health", 3u32)?
         b.add(.Get, "/api/v1/system/status", 4u32)?
+        b.add(.Get, "/api/v1/system/config", 5u32)?
     }
 
     fn handle(mut req: http.Request) -> http.Response {
@@ -821,6 +822,8 @@ layer AntraApp: http.App needs { std.sys.Env, std.sys.Clock, std.sys.Fs } {
             1u32 => http.Response.json(200u16, root_value()),
             2u32 | 3u32 => http.Response.json(200u16, health_value(settings)),
             4u32 => http.Response.json(200u16, antra.features.engine_status_value(settings.engine_path, engine_found(settings))),
+            5u32 => http.Response.text(200u16, antra.config.snapshot_json(settings))
+                .with_header("Content-Type", "application/json"),
             _ => error_response_with_id(antra.errors.not_found("route not found"), request_id),
         }
         response_with_context(req, move response, request_id, cors)
@@ -1024,5 +1027,58 @@ test "system status treats a non-directory engine path as all unavailable" {
         let body: str = response_text(resp)
         assert body.starts_with("{\"engine_path\":\"/engine-file\",\"engine_found\":false,\"available\":false,\"features\":{")
         assert !body.contains("\"available\":true")
+    }
+}
+
+test "system config returns exact non-secret snapshot and applies rate limits" {
+    provide { std.sys.Env.Test, std.sys.Clock.Fixed, std.sys.MemFs, AntraApp } {
+        std.sys.Env.Test.set("HOME", "/home/tester")
+        std.sys.Env.Test.set("ANTRA_ENGINE_PATH", "/tmp/engine")
+        std.sys.Env.Test.set("ANTRA_LIBRARY_ROOT", "~/Music")
+        std.sys.Env.Test.set("ANTRA_ALLOW_WRITES", "0")
+        std.sys.Env.Test.set("ANTRA_API_RATE_LIMIT", "1")
+        std.sys.Env.Test.set("OPENCODE_SERVER_PASSWORD", "SENTINEL-OPENCODE-PASSWORD-15")
+        std.sys.Env.Test.set("OLLAMA_API_KEY", "SENTINEL-OLLAMA-KEY-15")
+        std.sys.Env.Test.set("OPENCODE_TOKEN", "SENTINEL-OPENCODE-TOKEN-15")
+        std.sys.Env.Test.set("ANTRA_API_TOKEN", "SENTINEL-ANTRA-TOKEN-15")
+
+        let first: http.Response = app_call(.Get, "/api/v1/system/config", "X-Request-ID: config-1\r\n")
+        assert first.status == 200u16
+        assert first.header("Content-Type") == .Some("application/json")
+        assert first.header(REQUEST_ID_HEADER) == .Some("config-1")
+        let body: str = response_text(first)
+        assert body == "{\"engine_path\":\"/tmp/engine\",\"library_root\":\"/home/tester/Music\",\"allow_writes\":false,\"rate_limit_per_minute\":1,\"max_artwork_bytes\":8388608,\"cors_origins\":[\"*\"],\"opencode_model\":null}"
+        assert !body.contains("SENTINEL")
+        assert !body.contains("OPENCODE_SERVER_PASSWORD")
+        assert !body.contains("OLLAMA_API_KEY")
+        assert !body.contains("OPENCODE_TOKEN")
+        assert !body.contains("ANTRA_API_TOKEN")
+
+        let second: http.Response = app_call(.Get, "/api/v1/system/config", "X-Request-ID: config-2\r\n")
+        assert second.status == 429u16
+        assert second.header(REQUEST_ID_HEADER) == .Some("config-2")
+        assert response_text(second).contains("\"code\":\"rate_limited\"")
+        assert !response_text(second).contains("SENTINEL")
+    }
+}
+
+test "system config includes configured opencode model and omits secrets" {
+    provide { std.sys.Env.Test, std.sys.Clock.Fixed, std.sys.MemFs, AntraApp } {
+        std.sys.Env.Test.set("HOME", "/home/tester")
+        std.sys.Env.Test.set("ANTRA_ENGINE_PATH", "/tmp/engine")
+        std.sys.Env.Test.set("ANTRA_LIBRARY_ROOT", "/srv/music")
+        std.sys.Env.Test.set("ANTRA_ALLOW_WRITES", "yes")
+        std.sys.Env.Test.set("ANTRA_API_RATE_LIMIT", "25")
+        std.sys.Env.Test.set("ANTRA_API_MAX_ARTWORK_BYTES", "4096")
+        std.sys.Env.Test.set("ANTRA_API_CORS_ORIGINS", "https://app.example, https://web.example")
+        std.sys.Env.Test.set("OPENCODE_MODEL", "  provider/model  ")
+        std.sys.Env.Test.set("OPENCODE_SERVER_USERNAME", "SENTINEL-USER-15")
+        std.sys.Env.Test.set("OPENCODE_SERVER_PASSWORD", "SENTINEL-PASS-15")
+
+        let resp: http.Response = app_call(.Get, "/api/v1/system/config", "X-Request-ID: config-model\r\n")
+        assert resp.status == 200u16
+        let body: str = response_text(resp)
+        assert body == "{\"engine_path\":\"/tmp/engine\",\"library_root\":\"/srv/music\",\"allow_writes\":true,\"rate_limit_per_minute\":25,\"max_artwork_bytes\":4096,\"cors_origins\":[\"https://app.example\",\"https://web.example\"],\"opencode_model\":\"provider/model\"}"
+        assert !body.contains("SENTINEL")
     }
 }
