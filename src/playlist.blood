@@ -316,3 +316,73 @@ test "common track fields resolve artist override album path and fallback locati
     let generated_fields: CommonTrackFields = track_common_fields(generated, ".ogg")
     assert generated_fields.location == "Artist/Record/Track.ogg"
 }
+
+fn csv_field(value: str) -> str {
+    let needs_quotes: bool = value.contains(",") || value.contains("\"") || value.contains("\n") || value.contains("\r")
+    if !needs_quotes { return value.clone() }
+    let out: str = "\""
+    let start: u64 = 0u64
+    for i in 0..value.len() {
+        if value.byte(i) == 34u8 {
+            out.push(value[start..i])
+            out.push("\"\"")
+            start = i + 1u64
+        }
+    }
+    out.push(value[start..])
+    out.push("\"")
+    out
+}
+
+pub fn csv_from_tracks(tracks: buf<std.json.Value>, audio_extension: str) -> str {
+    let out: str = "title,artist,album,duration_ms,path\n"
+    for i in 0..std.buf.len(tracks) {
+        let track: std.json.Value = std.buf.get(tracks, i)
+        let fields: CommonTrackFields = track_common_fields(track, audio_extension)
+        out.push(csv_field(fields.title))
+        out.push(",")
+        out.push(csv_field(fields.artist))
+        out.push(",")
+        out.push(csv_field(fields.album))
+        out.push(",")
+        match fields.duration_ms {
+            .Some(value) => out.push("${value}"),
+            .None => (),
+        }
+        out.push(",")
+        out.push(csv_field(fields.location))
+        out.push("\n")
+    }
+    out
+}
+
+pub fn csv_content(request: PlaylistExportRequest) -> str {
+    csv_from_tracks(request.tracks, request.audio_extension)
+}
+
+test "csv exporter emits only the deterministic header for an empty track list" {
+    let empty: buf<std.json.Value> = std.buf.new<std.json.Value>()
+    assert csv_from_tracks(empty, ".flac") == "title,artist,album,duration_ms,path\n"
+}
+
+test "csv exporter emits golden bytes with rfc quoting and unicode" {
+    let tracks: buf<std.json.Value> = antra.jsonutil.arr()
+    antra.jsonutil.push_value(mut tracks, std.json.Value.parse("{\"title\":\"Hello, \\\"World\\\"\",\"artists\":[\"Artist\"],\"album\":\"Line1\\nLine2\",\"duration_ms\":1234,\"path\":\"/music/a,b.flac\"}")?)
+    antra.jsonutil.push_value(mut tracks, std.json.Value.parse("{\"title\":\"Caf\\u00e9 \\ud83d\\ude00\",\"artist_string\":\"Bj\\u00f6rk\",\"album\":\"\\u4e13\\u8f91\",\"path\":\"/m\\u00fasica/caf\\u00e9.flac\"}")?)
+    let expected: str = "title,artist,album,duration_ms,path\n\"Hello, \"\"World\"\"\",Artist,\"Line1\nLine2\",1234,\"/music/a,b.flac\"\nCafé 😀,Björk,专辑,,/música/café.flac\n"
+    assert csv_from_tracks(tracks, ".flac") == expected
+}
+
+test "csv exporter preserves windows newlines and deterministic missing fields" {
+    let tracks: buf<std.json.Value> = antra.jsonutil.arr()
+    antra.jsonutil.push_value(mut tracks, std.json.Value.parse("{\"title\":\"Win\\r\\nRow\",\"artists\":[\"Art\"],\"album\":\"Al\",\"path\":\"/music/win.flac\"}")?)
+    antra.jsonutil.push_value(mut tracks, std.json.Value.parse("{\"title\":\"Plain\",\"artists\":[]}")?)
+    let expected: str = "title,artist,album,duration_ms,path\n\"Win\r\nRow\",Art,Al,,/music/win.flac\nPlain,Unknown Artist,,,Unknown Artist/Plain.flac\n"
+    assert csv_from_tracks(tracks, ".flac") == expected
+}
+
+test "csv_content uses request audio extension and preserves track order" {
+    let request: PlaylistExportRequest = parse_export_request(b"{\"tracks\":[{\"title\":\"First\",\"artists\":[\"A\"]},{\"title\":\"Second\",\"artists\":[\"B\"],\"album\":\"Record\"}],\"format\":\"csv\",\"audio_extension\":\"mp3\"}")?
+    let expected: str = "title,artist,album,duration_ms,path\nFirst,A,,,A/First.mp3\nSecond,B,Record,,B/Record/Second.mp3\n"
+    assert csv_content(request) == expected
+}

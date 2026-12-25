@@ -182,7 +182,7 @@ Mandatory gate for every phase PR:
   - Verify: tests for empty track list, missing fields, unknown format, non-object body, oversized
     input rejection, and accepted minimal payload.
 
-- [ ] P20: CSV exporter.
+- [x] P20: CSV exporter.
   - Scope: deterministic header and row order, RFC-style quoting for commas/quotes/newlines/unicode.
     Files: `src/playlist.blood`.
   - Verify: golden-byte tests with empty list, special characters, windows newlines, and unicode;
