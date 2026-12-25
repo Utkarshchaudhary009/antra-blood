@@ -754,12 +754,34 @@ priv fn root_value() -> std.json.Value {
     antra.jsonutil.finish(move o)
 }
 
+priv fn engine_found(settings: antra.config.Settings) -> bool needs { std.sys.Fs } {
+    let st: std.sys.Stat = try {
+        std.sys.Fs.stat_os(std.path.OsPath.from_str(settings.engine_path))?
+    } catch {
+        std.sys.IoError { .. } => return false,
+    }
+    st.kind is .Dir
+}
+
+priv fn health_value(settings: antra.config.Settings) -> std.json.Value needs { std.sys.Fs } {
+    let found: bool = engine_found(settings)
+    let o: std.json.ObjectBuilder = antra.jsonutil.obj()
+    antra.jsonutil.put_str(mut o, "status", if found { "ok" } else { "degraded" })
+    antra.jsonutil.put_str(mut o, "version", antra.config.VERSION)
+    antra.jsonutil.put_value(mut o, "engine", antra.features.engine_status_value(settings.engine_path, found))
+    antra.jsonutil.put_bool(mut o, "writes_enabled", settings.allow_writes)
+    antra.jsonutil.put_str(mut o, "library_root", settings.library_root)
+    antra.jsonutil.finish(move o)
+}
+
 layer AntraApp: http.App needs { std.sys.Env, std.sys.Clock, std.sys.Fs } {
     let limiter: std.sync.Shared<std.sync.Mutex<RateLimiter>> =
         std.sync.Shared.new_mutex<RateLimiter>(rate_limiter_new(120i64))
 
     fn routes(mut b: http.RouterBuilder) fails { http.RouteConflict } {
         b.add(.Get, "/", 1u32)?
+        b.add(.Get, "/health", 2u32)?
+        b.add(.Get, "/api/v1/system/health", 3u32)?
     }
 
     fn handle(mut req: http.Request) -> http.Response {
@@ -796,6 +818,7 @@ layer AntraApp: http.App needs { std.sys.Env, std.sys.Clock, std.sys.Fs } {
         }
         let response: http.Response = match req.route_id {
             1u32 => http.Response.json(200u16, root_value()),
+            2u32 | 3u32 => http.Response.json(200u16, health_value(settings)),
             _ => error_response_with_id(antra.errors.not_found("route not found"), request_id),
         }
         response_with_context(req, move response, request_id, cors)
@@ -903,5 +926,62 @@ test "root route returns exact service discovery JSON and stays unrated" {
         let api_second: http.Response = app_call(.Get, "/api/v1/missing", "X-Request-ID: api-2\r\n")
         assert api_second.status == 429u16
         assert api_second.header(REQUEST_ID_HEADER) == .Some("api-2")
+    }
+}
+
+test "health routes report degraded engine when path is missing and skip rate limits" {
+    provide { std.sys.Env.Test, std.sys.Clock.Fixed, std.sys.MemFs, AntraApp } {
+        std.sys.Env.Test.set("HOME", "/home/tester")
+        std.sys.Env.Test.set("ANTRA_ENGINE_PATH", "/missing-engine")
+        std.sys.Env.Test.set("ANTRA_API_RATE_LIMIT", "1")
+        std.sys.Env.Test.set("ANTRA_LIBRARY_ROOT", "~/Music")
+        std.sys.Env.Test.set("ANTRA_ALLOW_WRITES", "0")
+
+        let direct: http.Response = app_call(.Get, "/health", "X-Request-ID: health-1\r\n")
+        let api: http.Response = app_call(.Get, "/api/v1/system/health", "X-Request-ID: health-2\r\n")
+        let again: http.Response = app_call(.Get, "/api/v1/system/health", "X-Request-ID: health-3\r\n")
+        assert direct.status == 200u16
+        assert api.status == 200u16
+        assert again.status == 200u16
+        assert direct.header("Content-Type") == .Some("application/json")
+        assert direct.header(REQUEST_ID_HEADER) == .Some("health-1")
+        assert api.header(REQUEST_ID_HEADER) == .Some("health-2")
+        assert again.header(REQUEST_ID_HEADER) == .Some("health-3")
+
+        let body: str = response_text(direct)
+        assert body == response_text(api)
+        assert body.starts_with("{\"status\":\"degraded\",\"version\":\"1.0.0\",\"engine\":{\"engine_path\":\"/missing-engine\",\"engine_found\":false,\"available\":false,\"features\":{")
+        assert body.ends_with("},\"writes_enabled\":false,\"library_root\":\"/home/tester/Music\"}")
+        assert body.contains("\"search\":{\"available\":false,\"error\":\"engine not found: /missing-engine\"}")
+        assert body.contains("\"playlist\":{\"available\":false,\"error\":\"engine not found: /missing-engine\"}")
+        assert !body.contains("\"error\":\"feature is not")
+
+        let api_after: http.Response = app_call(.Get, "/api/v1/missing", "X-Request-ID: missing-after-health\r\n")
+        assert api_after.status == 404u16
+    }
+}
+
+test "health routes report ok and partial native features when engine directory exists" {
+    provide { std.sys.Env.Test, std.sys.Clock.Fixed, std.sys.MemFs, AntraApp } {
+        std.sys.Env.Test.set("HOME", "/home/tester")
+        std.sys.Env.Test.set("ANTRA_ENGINE_PATH", "/engine")
+        std.sys.Env.Test.set("ANTRA_LIBRARY_ROOT", "/library")
+        std.sys.Env.Test.set("ANTRA_ALLOW_WRITES", "1")
+        std.sys.Fs.make_dir_all("/engine")?
+
+        let direct: http.Response = app_call(.Get, "/health", "X-Request-ID: health-ok\r\n")
+        let api: http.Response = app_call(.Get, "/api/v1/system/health", "X-Request-ID: health-api\r\n")
+        assert direct.status == 200u16
+        assert api.status == 200u16
+        let body: str = response_text(direct)
+        assert body == response_text(api)
+        assert body.starts_with("{\"status\":\"ok\",\"version\":\"1.0.0\",\"engine\":{\"engine_path\":\"/engine\",\"engine_found\":true,\"available\":true,\"features\":{")
+        assert body.contains("\"search\":{\"available\":false,\"error\":\"feature is not yet ported to the Blood-native engine\"}")
+        assert body.contains("\"playlist\":{\"available\":true}")
+        assert body.contains("\"library\":{\"available\":true}")
+        assert body.contains("\"cleanup\":{\"available\":true}")
+        assert body.contains("\"files\":{\"available\":false,\"error\":\"only POST /api/v1/files/inspect is ported; analyze, lyrics and tagging are not\"}")
+        assert body.ends_with("},\"writes_enabled\":true,\"library_root\":\"/library\"}")
+        assert !body.contains("\"available\":true,\"error\"")
     }
 }
