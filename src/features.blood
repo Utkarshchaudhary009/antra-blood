@@ -1,0 +1,62 @@
+namespace antra.features
+
+pub fn keys() -> Vec<str> {
+    let out: Vec<str> = Vec.new()
+    out.push("search")
+    out.push("metadata")
+    out.push("discography")
+    out.push("discovery")
+    out.push("availability")
+    out.push("library")
+    out.push("cleanup")
+    out.push("files")
+    out.push("lyrics")
+    out.push("tagger")
+    out.push("playlist")
+    out.push("loudness")
+    out
+}
+
+pub fn is_native(key: str) -> bool {
+    key == "playlist" || key == "library" || key == "cleanup"
+}
+
+pub fn unavailable_reason(key: str) -> str {
+    if key == "search" || key == "metadata" || key == "discography"
+        || key == "discovery" || key == "availability" || key == "lyrics"
+        || key == "tagger" || key == "loudness"
+    {
+        return "feature is not yet ported to the Blood-native engine"
+    }
+    if key == "files" {
+        return "only POST /api/v1/files/inspect is ported; analyze, lyrics and tagging are not"
+    }
+    "feature is not fully ported to the Blood-native engine"
+}
+
+pub fn feature_map_for(engine_path: str, engine_found: bool) -> std.json.Value {
+    let map: std.json.ObjectBuilder = antra.jsonutil.obj()
+    for key in keys() {
+        let available: bool = engine_found && is_native(key)
+        let state: std.json.ObjectBuilder = antra.jsonutil.obj()
+        antra.jsonutil.put_bool(mut state, "available", available)
+        if !available {
+            if engine_found {
+                antra.jsonutil.put_str(mut state, "error", unavailable_reason(key))
+            } else {
+                antra.jsonutil.put_str(mut state, "error", "engine not found: ${engine_path}")
+            }
+        }
+        antra.jsonutil.put_value(mut map, key, antra.jsonutil.finish(move state))
+    }
+    antra.jsonutil.finish(move map)
+}
+
+pub fn engine_status_value(engine_path: str, engine_found: bool) -> std.json.Value {
+    let o: std.json.ObjectBuilder = antra.jsonutil.obj()
+    antra.jsonutil.put_str(mut o, "engine_path", engine_path)
+    antra.jsonutil.put_bool(mut o, "engine_found", engine_found)
+    antra.jsonutil.put_bool(mut o, "available", engine_found)
+    antra.jsonutil.put_value(mut o, "features", feature_map_for(engine_path, engine_found))
+    antra.jsonutil.finish(move o)
+}

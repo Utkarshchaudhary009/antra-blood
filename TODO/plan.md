@@ -134,7 +134,7 @@ Mandatory gate for every phase PR:
   - Verify: exact JSON body assertion plus content-type and request-id header; rate-limit behavior
     recorded and tested.
 
-- [ ] P13: Health routes.
+- [x] P13: Health routes.
   - Scope: shared health payload for `GET /health` and `GET /api/v1/system/health`: status `ok`
     when engine available else `degraded`, version, engine status object, writes enabled, resolved
     library root. Files: `src/app.blood`, `src/features.blood`.
