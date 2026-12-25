@@ -385,10 +385,10 @@ test "cors exposes X-Request-ID on error responses" {
     assert !resp.headers.contains("Access-Control-Allow-Credentials")
 }
 
-pub const RATE_LIMIT_WINDOW_SECS: u64 = 60u64
-pub const RATE_LIMIT_WINDOW_NS: u64 = 60_000_000_000u64
-pub const RATE_LIMIT_SWEEP_INTERVAL_NS: u64 = 1_000_000_000u64
 const NANOS_PER_SECOND: u64 = 1_000_000_000u64
+pub const RATE_LIMIT_WINDOW_SECS: u64 = 60u64
+pub const RATE_LIMIT_WINDOW_NS: u64 = RATE_LIMIT_WINDOW_SECS * NANOS_PER_SECOND
+pub const RATE_LIMIT_SWEEP_INTERVAL_NS: u64 = 1_000_000_000u64
 
 pub struct RateLimiter {
     limit: u64
