@@ -115,7 +115,7 @@ Mandatory gate for every phase PR:
   - Verify: unit tests with injected clock for under-limit pass, exact-limit rejection, expiry
     recovery, retry-after rounding, and cap floor when configured limit <= 0.
 
-- [ ] P10: Rate-limit middleware integration.
+- [x] P10: Rate-limit middleware integration.
   - Scope: enforce limiter on `/api/v1/*` except health routes; never limit `/health`; emit 429
     through the error envelope with `retry_after_seconds` details. Files: `src/app.blood`.
   - Verify: integration test sending limit+1 requests returns 429 envelope and `X-Request-ID`;
