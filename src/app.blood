@@ -182,12 +182,15 @@ priv fn response_text(resp: http.Response) -> str {
 }
 
 test "error responses share one resolved request id in body and header" {
-    let bad_wire: str = "GET /api/v1/health HTTP/1.1\r\nHost: localhost\r\nX-Request-ID: bad\r\nContent-Length: 0\r\n\r\n"
+    let overlong: str = std.text.repeat("a", 129u64)
+    let bad_wire: str = "GET /api/v1/health HTTP/1.1\r\nHost: localhost\r\nX-Request-ID: ${overlong}\r\nContent-Length: 0\r\n\r\n"
     let bad_req: http.Request = test_request(bad_wire)
     let first: http.Response = error_response(antra.errors.rate_limited("slow"), bad_req)
     let first_id: Option<str> = first.header(REQUEST_ID_HEADER)
     assert first_id != .None
     let first_value: str = first_id ?? ""
+    assert first_value.starts_with("req-")
+    assert first_value != overlong
     let first_body: str = response_text(first)
     assert first_body == "{\"error\":{\"code\":\"rate_limited\",\"message\":\"slow\",\"details\":null},\"request_id\":\"${first_value}\"}"
 
