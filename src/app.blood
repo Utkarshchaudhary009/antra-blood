@@ -885,6 +885,9 @@ priv fn app_call(
 priv fn export_call(request_id: str, body: str) -> http.Response needs { http.App } {
     app_call(.Post, "/api/v1/playlists/export", "X-Request-ID: ${request_id}\r\nContent-Type: application/json\r\n", body)
 }
+priv fn assert_error_headers(resp: http.Response, request_id: str) {
+    assert resp.header("Content-Type") == .Some("application/json") && resp.header(REQUEST_ID_HEADER) == .Some(request_id.clone())
+}
 
 test "router dispatch centralizes 404 and 405 envelopes with metadata" {
     provide { std.sys.Env.Test, std.sys.Clock.Fixed, std.sys.MemFs, AntraApp } {
@@ -1179,9 +1182,11 @@ test "playlist export route rejects invalid payloads with exact error envelopes"
     provide { std.sys.Env.Test, std.sys.Clock.Fixed, std.sys.MemFs, AntraApp } {
         let resp: http.Response = export_call("exp-bad", "{not json")
         assert resp.status == 400u16
+        assert_error_headers(resp, "exp-bad")
         assert response_text(resp) == "{\"error\":{\"code\":\"bad_request\",\"message\":\"request body must be valid JSON\",\"details\":null},\"request_id\":\"exp-bad\"}"
         let invalid: http.Response = export_call("exp-fmt", "{\"tracks\":[{\"title\":\"Song\"}],\"format\":\"xml\"}")
         assert invalid.status == 400u16
+        assert_error_headers(invalid, "exp-fmt")
         assert response_text(invalid) == "{\"error\":{\"code\":\"bad_request\",\"message\":\"format must be one of csv, m3u8, xspf, json, txt\",\"details\":null},\"request_id\":\"exp-fmt\"}"
     }
 }
@@ -1193,6 +1198,7 @@ test "playlist export save_path requires writes enabled before touching files" {
         std.sys.Fs.make_dir_all("/library")?
         let resp: http.Response = export_call("exp-403", "{\"tracks\":[{\"title\":\"Song\"}],\"format\":\"csv\",\"save_path\":\"/library/out.csv\"}")
         assert resp.status == 403u16
+        assert_error_headers(resp, "exp-403")
         assert response_text(resp) == "{\"error\":{\"code\":\"forbidden\",\"message\":\"write operations are disabled; set ANTRA_ALLOW_WRITES=1 to enable\",\"details\":null},\"request_id\":\"exp-403\"}"
         let exists: bool = std.sys.Fs.exists("/library/out.csv")?
         assert !exists
@@ -1215,9 +1221,11 @@ test "playlist export save_path writes only inside library root" {
         assert response_text(ok) == expected_summary
         let traversal: http.Response = export_call("exp-traverse", "{\"tracks\":[{\"title\":\"Song\"}],\"format\":\"txt\",\"save_path\":\"../outside.csv\"}")
         assert traversal.status == 400u16
+        assert_error_headers(traversal, "exp-traverse")
         assert response_text(traversal) == "{\"error\":{\"code\":\"unsafe_request\",\"message\":\"save_path must not contain . or .. segments\",\"details\":null},\"request_id\":\"exp-traverse\"}"
         let symlink_escape: http.Response = export_call("exp-link", "{\"tracks\":[{\"title\":\"Song\"}],\"format\":\"txt\",\"save_path\":\"escape/out.csv\"}")
         assert symlink_escape.status == 400u16
+        assert_error_headers(symlink_escape, "exp-link")
         assert response_text(symlink_escape) == "{\"error\":{\"code\":\"unsafe_request\",\"message\":\"save_path must stay inside the library root\",\"details\":null},\"request_id\":\"exp-link\"}"
         assert !std.sys.Fs.exists("/outside.csv")?
         assert !std.sys.Fs.exists("/outside/out.csv")?
@@ -1231,6 +1239,7 @@ test "playlist export failed write leaves no temporary file behind" {
         std.sys.Fs.make_dir_all("/library/blocked.csv")?
         let resp: http.Response = export_call("exp-fail", "{\"tracks\":[{\"title\":\"Song\"}],\"format\":\"txt\",\"save_path\":\"blocked.csv\"}")
         assert resp.status == 500u16
+        assert_error_headers(resp, "exp-fail")
         assert response_text(resp) == "{\"error\":{\"code\":\"internal_error\",\"message\":\"failed to write playlist export\",\"details\":null},\"request_id\":\"exp-fail\"}"
         let entries: Vec<std.sys.DirEntry> = std.sys.Fs.list("/library")?
         assert entries.len() == 1u64
