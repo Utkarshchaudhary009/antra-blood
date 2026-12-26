@@ -34,6 +34,7 @@ pub struct ManagerState {
     keep: u64,
     seq: u64,
     seed: u64,
+    dir: Option<str>,
 }
 
 pub struct JobManager {
@@ -60,7 +61,7 @@ priv fn fixed_hex(value: u64) -> str {
 }
 
 priv fn make_id(state: ManagerState) -> str {
-    "job${fixed_hex(state.seed)}${fixed_hex(state.seq)}"
+    "job${fixed_hex(std.sync.next_unique_id())}${fixed_hex(state.seed)}${fixed_hex(state.seq)}"
 }
 
 priv fn find_index(state: ManagerState, id: str) -> Option<u64> {
@@ -108,6 +109,7 @@ pub fn new_manager(max_workers: u64, keep: u64) -> JobManager {
             keep: cap,
             seq: 0u64,
             seed: std.sync.next_unique_id(),
+            dir: .None,
         }),
         workers: std.sync.Semaphore.new(workers),
     }
@@ -115,6 +117,37 @@ pub fn new_manager(max_workers: u64, keep: u64) -> JobManager {
 
 pub fn default_manager() -> JobManager {
     new_manager(DEFAULT_WORKERS, DEFAULT_KEEP)
+}
+
+pub fn new_persistent_manager(
+    max_workers: u64,
+    keep: u64,
+    dir: str,
+) -> JobManager needs { std.sys.Fs } {
+    let trimmed: str = dir.trim()
+    if trimmed.len() == 0u64 {
+        return new_manager(max_workers, keep)
+    }
+    let normalized: str = if trimmed == "/" { "/" } else {
+        let out: str = trimmed.clone()
+        while out.len() > 1u64 && out.ends_with("/") {
+            out = out[..out.len() - 1u64].clone()
+        }
+        out
+    }
+    let workers: u64 = if max_workers == 0u64 { 1u64 } else { max_workers }
+    let cap: u64 = if keep == 0u64 { 1u64 } else { keep }
+    let loaded: Vec<Job> = load_snapshots(normalized)
+    JobManager {
+        state: std.sync.Shared.new_mutex<ManagerState>(ManagerState {
+            jobs: loaded,
+            keep: cap,
+            seq: 0u64,
+            seed: std.sync.next_unique_id(),
+            dir: .Some(normalized),
+        }),
+        workers: std.sync.Semaphore.new(workers),
+    }
 }
 
 pub fn release_manager(move manager: JobManager) {
@@ -125,10 +158,10 @@ priv fn create_queued(
     manager: JobManager,
     name: str,
     created_ns: i64,
-) -> Option<str> {
-    std.sync.Shared.with_mutex<ManagerState, Option<str>>(
+) -> Option<Job> {
+    std.sync.Shared.with_mutex<ManagerState, Option<Job>>(
         manager.state,
-        |mut state: ManagerState| -> Option<str> {
+        |mut state: ManagerState| -> Option<Job> {
             if state.jobs.len() >= state.keep {
                 if !remove_oldest_terminal_locked(mut state) {
                     return .None
@@ -149,16 +182,27 @@ priv fn create_queued(
                 error: .None,
                 events: events,
             }
+            let returned: Job = Job {
+                id: job.id.clone(),
+                name: job.name.clone(),
+                status: job.status,
+                created_at_ns: job.created_at_ns,
+                started_at_ns: job.started_at_ns,
+                finished_at_ns: job.finished_at_ns,
+                result: job.result.clone(),
+                error: job.error.clone(),
+                events: job.events.clone(),
+            }
             state.jobs.push(job)
-            .Some(job_id)
+            .Some(returned)
         },
     )
 }
 
-priv fn mark_running(manager: JobManager, id: str, started_ns: i64) -> bool {
-    std.sync.Shared.with_mutex<ManagerState, bool>(
+priv fn mark_running(manager: JobManager, id: str, started_ns: i64) -> Option<Job> {
+    std.sync.Shared.with_mutex<ManagerState, Option<Job>>(
         manager.state,
-        |mut state: ManagerState| -> bool {
+        |mut state: ManagerState| -> Option<Job> {
             match find_index(state, id) {
                 .Some(index) => {
                     match state.jobs.get_cloned(index) {
@@ -171,17 +215,47 @@ priv fn mark_running(manager: JobManager, id: str, started_ns: i64) -> bool {
                                 status: .Running,
                                 at_ns: started_ns,
                             })
+                            let returned: Job = Job {
+                                id: job.id.clone(),
+                                name: job.name.clone(),
+                                status: job.status,
+                                created_at_ns: job.created_at_ns,
+                                started_at_ns: job.started_at_ns,
+                                finished_at_ns: job.finished_at_ns,
+                                result: job.result.clone(),
+                                error: job.error.clone(),
+                                events: job.events.clone(),
+                            }
                             try {
                                 let _: () = state.jobs.set(index, move job)?
-                                true
+                                .Some(returned)
                             } catch {
-                                std.NotFound { .. } => false,
+                                std.NotFound { .. } => .None,
                             }
                         },
-                        .None => false,
+                        .None => .None,
                     }
                 },
-                .None => false,
+                .None => .None,
+            }
+        },
+    )
+}
+
+priv fn remove_local_job(manager: JobManager, id: str) {
+    let _: () = std.sync.Shared.with_mutex<ManagerState, ()>(
+        manager.state,
+        |mut state: ManagerState| -> () {
+            match find_index(state, id) {
+                .Some(index) => {
+                    let _: bool = try {
+                        let _: Job = state.jobs.remove(index)?
+                        true
+                    } catch {
+                        std.NotFound { .. } => false,
+                    }
+                },
+                .None => {},
             }
         },
     )
@@ -191,17 +265,31 @@ pub fn submit(
     manager: JobManager,
     name: str,
     work: () -> std.Result<std.json.Value, str>,
-) -> std.Result<Job, str> needs { std.sys.Clock } {
+) -> std.Result<Job, str> needs { std.sys.Clock, std.sys.Fs } {
     let created_ns: i64 = now_ns()
-    let id: str = match create_queued(manager, name, created_ns) {
-        .Some(job_id) => job_id,
+    let queued: Job = match create_queued(manager, name, created_ns) {
+        .Some(job) => job,
         .None => return Result.Err { error: "job manager saturated" },
+    }
+    let id: str = queued.id.clone()
+    if !persist_and_sync(manager, queued) {
+        remove_local_job(manager, id)
+        return Result.Err { error: "failed to persist job snapshot" }
     }
     std.sync.Semaphore.acquire(manager.workers, 1u64)
     let started_ns: i64 = now_ns()
-    if !mark_running(manager, id, started_ns) {
-        std.sync.Semaphore.release(manager.workers, 1u64)
-        return Result.Err { error: "job disappeared before start" }
+    let running: Option<Job> = mark_running(manager, id, started_ns)
+    match running {
+        .Some(job) => {
+            if !persist_and_sync(manager, job) {
+                std.sync.Semaphore.release(manager.workers, 1u64)
+                return Result.Err { error: "failed to persist job snapshot" }
+            }
+        },
+        .None => {
+            std.sync.Semaphore.release(manager.workers, 1u64)
+            return Result.Err { error: "job disappeared before start" }
+        },
     }
     let outcome: std.Result<std.json.Value, str> = work()
     let finished_ns: i64 = now_ns()
@@ -251,28 +339,55 @@ pub fn submit(
     )
     std.sync.Semaphore.release(manager.workers, 1u64)
     match updated {
-        .Some(job) => Result.Ok { value: job },
+        .Some(job) => {
+            if !persist_and_sync(manager, job.clone()) {
+                return Result.Err { error: "failed to persist job snapshot" }
+            }
+            Result.Ok { value: job }
+        },
         .None => Result.Err { error: "job state disappeared before completion" },
     }
 }
 
-pub fn list_jobs(manager: JobManager) -> Vec<Job> {
-    std.sync.Shared.with_mutex<ManagerState, Vec<Job>>(
-        manager.state,
-        |mut state: ManagerState| -> Vec<Job> { state.jobs.clone() },
-    )
+pub fn list_jobs(manager: JobManager) -> Vec<Job> needs { std.sys.Fs } {
+    match manager_dir(manager) {
+        .Some(dir) => load_snapshots(dir),
+        .None => std.sync.Shared.with_mutex<ManagerState, Vec<Job>>(
+            manager.state,
+            |mut state: ManagerState| -> Vec<Job> { state.jobs.clone() },
+        ),
+    }
 }
 
-pub fn get_job(manager: JobManager, id: str) -> Option<Job> {
-    std.sync.Shared.with_mutex<ManagerState, Option<Job>>(
-        manager.state,
-        |mut state: ManagerState| -> Option<Job> {
-            match find_index(state, id) {
-                .Some(index) => state.jobs.get_cloned(index),
+pub fn get_job(manager: JobManager, id: str) -> Option<Job> needs { std.sys.Fs } {
+    match manager_dir(manager) {
+        .Some(dir) => {
+            if !safe_job_id(id) {
+                return .None
+            }
+            let path: str = match snapshot_path(dir, id) {
+                .Ok(value) => value,
+                .Err(_) => return .None,
+            }
+            let text: str = match read_text_option(path) {
+                .Some(value) => value,
+                .None => return .None,
+            }
+            match decode_snapshot(text) {
+                .Some(job) => if job.id == id { .Some(job) } else { .None },
                 .None => .None,
             }
         },
-    )
+        .None => std.sync.Shared.with_mutex<ManagerState, Option<Job>>(
+            manager.state,
+            |mut state: ManagerState| -> Option<Job> {
+                match find_index(state, id) {
+                    .Some(index) => state.jobs.get_cloned(index),
+                    .None => .None,
+                }
+            },
+        ),
+    }
 }
 
 pub fn status_str(status: JobStatus) -> str {
@@ -376,6 +491,389 @@ pub fn snapshot_value(job: Job) -> std.json.Value {
 
 pub fn snapshot_json(job: Job) -> str {
     antra.jsonutil.encode(snapshot_value(job))
+}
+
+pub const MAX_JOB_ID_BYTES: u64 = 128u64
+
+pub fn safe_job_id(id: str) -> bool {
+    if id.len() == 0u64 || id.len() > MAX_JOB_ID_BYTES {
+        return false
+    }
+    for i in 0..id.len() {
+        if !std.text.is_ascii_alnum(id.byte(i)) {
+            return false
+        }
+    }
+    true
+}
+
+priv fn snapshot_path(dir: str, id: str) -> std.Result<str, str> {
+    if !safe_job_id(id) {
+        return Result.Err { error: "unsafe job id" }
+    }
+    let base: str = dir.trim()
+    if base.len() == 0u64 {
+        return Result.Err { error: "jobs directory is empty" }
+    }
+    if base == "/" {
+        return Result.Ok { value: "/${id}.json" }
+    }
+    let out: str = base.clone()
+    while out.len() > 1u64 && out.ends_with("/") {
+        out = out[..out.len() - 1u64].clone()
+    }
+    Result.Ok { value: "${out}/${id}.json" }
+}
+
+priv fn ensure_store_dir(dir: str) -> bool needs { std.sys.Fs } {
+    try {
+        std.sys.Fs.make_dir_all(dir)?
+        true
+    } catch {
+        std.sys.IoError { .. } => false,
+    }
+}
+
+priv fn try_remove(path: str) -> bool needs { std.sys.Fs } {
+    try {
+        std.sys.Fs.remove(path)?
+        true
+    } catch {
+        std.sys.IoError { .. } => false,
+    }
+}
+
+priv fn file_exists(path: str) -> bool needs { std.sys.Fs } {
+    try {
+        std.sys.Fs.exists(path)?
+    } catch {
+        std.sys.IoError { .. } => false,
+    }
+}
+
+priv fn read_text_option(path: str) -> Option<str> needs { std.sys.Fs } {
+    try {
+        .Some(std.sys.Fs.read_text(path)?)
+    } catch {
+        std.sys.IoError { .. } => .None,
+        std.Malformed { .. } => .None,
+    }
+}
+
+priv fn list_entries(dir: str) -> Vec<std.sys.DirEntry> needs { std.sys.Fs } {
+    try {
+        std.sys.Fs.list(dir)?
+    } catch {
+        std.sys.IoError { .. } => Vec.new<std.sys.DirEntry>(),
+    }
+}
+
+priv fn write_text_file(path: str, content: str) -> bool needs { std.sys.Fs } {
+    let bytes: Vec<u8> = std.bytes.of_str(content)
+    try {
+        std.sys.Fs.write(path, bytes)?
+        true
+    } catch {
+        std.sys.IoError { .. } => false,
+    }
+}
+
+priv fn snapshot_file_path(dir: str, id: str) -> str {
+    match snapshot_path(dir, id) {
+        .Ok(value) => value,
+        .Err(_) => "",
+    }
+}
+
+priv fn write_snapshot(dir: str, job: Job) -> bool needs { std.sys.Fs } {
+    let path: str = match snapshot_path(dir, job.id) {
+        .Ok(value) => value,
+        .Err(_) => return false,
+    }
+    if !ensure_store_dir(dir) {
+        return false
+    }
+    let encoded: str = snapshot_json(job)
+    let tmp: str = "${path}.${std.sync.next_unique_id()}.tmp"
+    let bytes: Vec<u8> = std.bytes.of_str(encoded)
+    let wrote: bool = try {
+        std.sys.Fs.write(tmp, bytes)?
+        true
+    } catch {
+        std.sys.IoError { .. } => false,
+    }
+    if !wrote {
+        let _removed: bool = try_remove(tmp)
+        return false
+    }
+    let renamed: bool = try {
+        std.sys.Fs.rename(tmp, path)?
+        true
+    } catch {
+        std.sys.IoError { .. } => false,
+    }
+    if !renamed {
+        let _removed: bool = try_remove(tmp)
+        return false
+    }
+    true
+}
+
+priv fn decode_status(raw: str) -> Option<JobStatus> {
+    if raw == "queued" { return .Some(.Queued) }
+    if raw == "running" { return .Some(.Running) }
+    if raw == "succeeded" { return .Some(.Succeeded) }
+    if raw == "failed" { return .Some(.Failed) }
+    .None
+}
+
+priv fn field_opt(value: std.json.Value, key: str) -> Option<std.json.Value> {
+    try {
+        .Some(value.get(key)?)
+    } catch {
+        std.NotFound { .. } => .None,
+    }
+}
+
+priv fn required_str_field(root: std.json.Value, key: str) -> Option<str> {
+    match field_opt(root, key) {
+        .Some(value) => match value.as_str() {
+            .Some(text) => .Some(text.clone()),
+            .None => .None,
+        },
+        .None => .None,
+    }
+}
+
+priv fn required_i64_field(root: std.json.Value, key: str) -> Option<i64> {
+    match field_opt(root, key) {
+        .Some(value) => value.as_i64(),
+        .None => .None,
+    }
+}
+
+priv fn optional_i64_field(root: std.json.Value, key: str) -> Option<Option<i64>> {
+    match field_opt(root, key) {
+        .None => .None,
+        .Some(value) => {
+            if value.is_null() {
+                .Some(.None)
+            } else {
+                match value.as_i64() {
+                    .Some(number) => .Some(.Some(number)),
+                    .None => .None,
+                }
+            }
+        },
+    }
+}
+
+priv fn optional_str_field(root: std.json.Value, key: str) -> Option<Option<str>> {
+    match field_opt(root, key) {
+        .None => .None,
+        .Some(value) => {
+            if value.is_null() {
+                .Some(.None)
+            } else {
+                match value.as_str() {
+                    .Some(text) => .Some(.Some(text.clone())),
+                    .None => .None,
+                }
+            }
+        },
+    }
+}
+
+priv fn decode_event(value: std.json.Value) -> Option<JobEvent> {
+    if !value.is_object() {
+        return .None
+    }
+    let kind: str = required_str_field(value, "type")?
+    let raw_status: str = required_str_field(value, "status")?
+    let status: JobStatus = decode_status(raw_status)?
+    let at_ns: i64 = required_i64_field(value, "at_ns")?
+    .Some(JobEvent { kind: kind.clone(), status: status, at_ns: at_ns })
+}
+
+priv fn decode_snapshot(text: str) -> Option<Job> {
+    let root: std.json.Value = try {
+        std.json.Value.parse(text)?
+    } catch {
+        std.json.Bad { .. } => return .None,
+    }
+    if !root.is_object() {
+        return .None
+    }
+    let id: str = required_str_field(root, "id")?
+    if !safe_job_id(id) {
+        return .None
+    }
+    let name: str = required_str_field(root, "name")?
+    let raw_status: str = required_str_field(root, "status")?
+    let status: JobStatus = decode_status(raw_status)?
+    let created_at_ns: i64 = required_i64_field(root, "created_at_ns")?
+    let started_at_ns: Option<i64> = match optional_i64_field(root, "started_at_ns") {
+        .Some(value) => value,
+        .None => return .None,
+    }
+    let finished_at_ns: Option<i64> = match optional_i64_field(root, "finished_at_ns") {
+        .Some(value) => value,
+        .None => return .None,
+    }
+    let result: std.json.Value = match field_opt(root, "result") {
+        .Some(value) => value,
+        .None => return .None,
+    }
+    let error: Option<str> = match optional_str_field(root, "error") {
+        .Some(value) => value,
+        .None => return .None,
+    }
+    let events: Vec<JobEvent> = Vec.new<JobEvent>()
+    match field_opt(root, "events") {
+        .Some(value) => match value {
+            .List { items } => {
+                if std.buf.len(items) > 10000u64 {
+                    return .None
+                }
+                for i in 0..std.buf.len(items) {
+                    let item: std.json.Value = std.buf.get(items, i)
+                    let event: JobEvent = decode_event(item)?
+                    events.push(event)
+                }
+            },
+            _ => return .None,
+        },
+        .None => return .None,
+    }
+    .Some(Job {
+        id: id.clone(),
+        name: name.clone(),
+        status: status,
+        created_at_ns: created_at_ns,
+        started_at_ns: started_at_ns,
+        finished_at_ns: finished_at_ns,
+        result: result,
+        error: error,
+        events: events,
+    })
+}
+
+priv fn load_snapshots(dir: str) -> Vec<Job> needs { std.sys.Fs } {
+    let jobs: Vec<Job> = Vec.new<Job>()
+    let entries: Vec<std.sys.DirEntry> = try {
+        std.sys.Fs.list(dir)?
+    } catch {
+        std.sys.IoError { .. } => return jobs,
+    }
+    for entry in entries {
+        if !(entry.kind is .File) {
+            continue
+        }
+        let name: str = entry.name.clone()
+        if name.len() <= 5u64 || !name.ends_with(".json") {
+            continue
+        }
+        let stem: str = name[0u64..name.len() - 5u64].clone()
+        if !safe_job_id(stem) {
+            continue
+        }
+        let path: str = match snapshot_path(dir, stem) {
+            .Ok(value) => value,
+            .Err(_) => continue,
+        }
+        let text: str = match read_text_option(path) {
+            .Some(value) => value,
+            .None => continue,
+        }
+        let job: Job = match decode_snapshot(text) {
+            .Some(value) => value,
+            .None => continue,
+        }
+        if job.id != stem {
+            continue
+        }
+        jobs.push(job)
+    }
+    jobs.sort_by { a, b =>
+        if a.created_at_ns < b.created_at_ns {
+            std.Ordering.Less
+        } else if a.created_at_ns > b.created_at_ns {
+            std.Ordering.Greater
+        } else {
+            std.text.cmp(a.id, b.id)
+        }
+    }
+    jobs
+}
+
+priv fn prune_store(dir: str, keep: u64) -> bool needs { std.sys.Fs } {
+    let cap: u64 = if keep == 0u64 { 1u64 } else { keep }
+    let jobs: Vec<Job> = load_snapshots(dir)
+    let total: u64 = jobs.len()
+    if total <= cap {
+        return true
+    }
+    let removed_all: bool = true
+    for i in 0..jobs.len() {
+        if total <= cap {
+            break
+        }
+        if !status_is_terminal(jobs[i].status) {
+            continue
+        }
+        let path: str = match snapshot_path(dir, jobs[i].id) {
+            .Ok(value) => value,
+            .Err(_) => {
+                removed_all = false
+                continue
+            },
+        }
+        if try_remove(path) {
+            total = total - 1u64
+        } else {
+            removed_all = false
+        }
+    }
+    if total > cap {
+        removed_all = false
+    }
+    removed_all
+}
+
+priv fn manager_dir(manager: JobManager) -> Option<str> {
+    std.sync.Shared.with_mutex<ManagerState, Option<str>>(
+        manager.state,
+        |mut state: ManagerState| -> Option<str> { state.dir.clone() },
+    )
+}
+
+priv fn manager_keep(manager: JobManager) -> u64 {
+    std.sync.Shared.with_mutex<ManagerState, u64>(
+        manager.state,
+        |mut state: ManagerState| -> u64 { state.keep },
+    )
+}
+
+priv fn sync_state_from_store(manager: JobManager, dir: str) needs { std.sys.Fs } {
+    let loaded: Vec<Job> = load_snapshots(dir)
+    let _: () = std.sync.Shared.with_mutex<ManagerState, ()>(
+        manager.state,
+        |mut state: ManagerState| -> () { state.jobs = loaded.clone() },
+    )
+}
+
+priv fn persist_and_sync(manager: JobManager, job: Job) -> bool needs { std.sys.Fs } {
+    let dir: str = match manager_dir(manager) {
+        .Some(value) => value,
+        .None => return true,
+    }
+    if !write_snapshot(dir, job) {
+        return false
+    }
+    let keep: u64 = manager_keep(manager)
+    let pruned: bool = prune_store(dir, keep)
+    sync_state_from_store(manager, dir)
+    pruned
 }
 
 priv fn failed_placeholder() -> Job {
@@ -585,7 +1083,7 @@ test "snapshot serialization preserves exact timestamps events result and error"
 }
 
 test "job manager records success and failure results with event history" {
-    provide { std.sys.Clock.Fixed } {
+    provide { std.sys.Clock.Fixed, std.sys.MemFs } {
         let manager = new_manager(2u64, 10u64)
         let success: Job = match submit(
             manager,
@@ -642,7 +1140,7 @@ test "job manager records success and failure results with event history" {
 }
 
 test "job manager evicts oldest terminal jobs and preserves order" {
-    provide { std.sys.Clock.Fixed } {
+    provide { std.sys.Clock.Fixed, std.sys.MemFs } {
         let manager = new_manager(1u64, 3u64)
         let ids: Vec<str> = Vec.new()
         for i in 0..5u64 {
@@ -679,7 +1177,7 @@ test "job manager evicts oldest terminal jobs and preserves order" {
 }
 
 test "job manager ids are non-empty alphanumeric and unique" {
-    provide { std.sys.Clock.Fixed } {
+    provide { std.sys.Clock.Fixed, std.sys.MemFs } {
         let manager = new_manager(1u64, 10u64)
         let previous: str = ""
         for _ in 0..4u64 {
@@ -722,7 +1220,7 @@ test "job manager ids are non-empty alphanumeric and unique" {
 }
 
 test "job manager rejects saturation and nested submission without deadlock" {
-    provide { std.tasks.Tasks = std.tasks.PoolTasks, std.sys.Clock.Fixed } {
+    provide { std.tasks.Tasks = std.tasks.PoolTasks, std.sys.Clock.Fixed, std.sys.MemFs } {
         let manager = new_manager(1u64, 1u64)
         let outer: Job = match submit(
             manager,
@@ -758,7 +1256,7 @@ test "job manager rejects saturation and nested submission without deadlock" {
 }
 
 test "job manager rejects queued work at capacity then admits after completion" {
-    provide { std.tasks.Tasks = std.tasks.PoolTasks, std.sys.Clock.Fixed } {
+    provide { std.tasks.Tasks = std.tasks.PoolTasks, std.sys.Clock.Fixed, std.sys.MemFs } {
         let manager = new_manager(1u64, 2u64)
         let entered: std.sync.Shared<std.sync.Mutex<u64>> =
             std.sync.Shared.new_mutex<u64>(0u64)
@@ -809,7 +1307,7 @@ test "job manager rejects queued work at capacity then admits after completion" 
 }
 
 test "job manager enforces worker limit and keeps concurrent submissions" {
-    provide { std.tasks.Tasks = std.tasks.PoolTasks, std.sys.Clock.Fixed } {
+    provide { std.tasks.Tasks = std.tasks.PoolTasks, std.sys.Clock.Fixed, std.sys.MemFs } {
         let manager = new_manager(2u64, 20u64)
         let active: std.sync.Shared<std.sync.Mutex<u64>> =
             std.sync.Shared.new_mutex<u64>(0u64)
@@ -892,5 +1390,359 @@ test "job manager enforces worker limit and keeps concurrent submissions" {
         std.sync.Shared.release_mutex(move active)
         std.sync.Shared.release_mutex(move peak)
         release_manager(move manager)
+    }
+}
+
+test "job snapshots persist reload and clean temporary files" {
+    provide { std.sys.Clock.Fixed, std.sys.MemFs } {
+        let manager = new_persistent_manager(1u64, 5u64, "/jobs")
+        let job: Job = match submit(
+            manager,
+            "persist",
+            || -> std.Result<std.json.Value, str> {
+                Result.Ok { value: std.json.Value.from_i64(42i64) }
+            },
+        ) {
+            .Ok(value) => value,
+            .Err(_) => failed_placeholder(),
+        }
+        assert job.status == .Succeeded
+        let path: str = snapshot_file_path("/jobs", job.id)
+        assert path.len() > 0u64
+        assert file_exists(path)
+        let raw: str = read_text_option(path) ?? ""
+        let decoded: Option<Job> = decode_snapshot(raw)
+        match decoded {
+            .Some(copy) => {
+                assert copy.id == job.id
+                assert copy.name == "persist"
+                assert copy.status == .Succeeded
+                assert copy.result.as_i64() == .Some(42i64)
+                assert copy.events.len() == 3u64
+                assert copy.events[0].kind == "queued"
+                assert copy.events[1].kind == "started"
+                assert copy.events[2].kind == "finished"
+                assert copy.events[2].status == .Succeeded
+            },
+            .None => assert false,
+        }
+        let entries: Vec<std.sys.DirEntry> = list_entries("/jobs")
+        assert entries.len() == 1u64
+        assert entries[0u64].name == "${job.id}.json"
+        for entry in entries {
+            assert !entry.name.ends_with(".tmp")
+        }
+
+        let reloaded = new_persistent_manager(1u64, 5u64, "/jobs")
+        let listed: Vec<Job> = list_jobs(reloaded)
+        assert listed.len() == 1u64
+        assert listed[0u64].id == job.id
+        match get_job(reloaded, job.id) {
+            .Some(found) => {
+                assert found.status == .Succeeded
+                assert found.result.as_i64() == .Some(42i64)
+            },
+            .None => assert false,
+        }
+        release_manager(move reloaded)
+        release_manager(move manager)
+    }
+}
+
+test "failed snapshot write removes its temporary file" {
+    provide { std.sys.Clock.Fixed, std.sys.MemFs } {
+        let job: Job = Job {
+            id: "blockedjob1",
+            name: "blocked",
+            status: .Queued,
+            created_at_ns: 1000000000i64,
+            started_at_ns: .None,
+            finished_at_ns: .None,
+            result: std.json.Value.Null,
+            error: .None,
+            events: Vec.new<JobEvent>(),
+        }
+        let _ready: bool = ensure_store_dir("/jobs")
+        let _blocked: bool = ensure_store_dir("/jobs/blockedjob1.json")
+        let wrote: bool = write_snapshot("/jobs", job)
+        assert !wrote
+        let entries: Vec<std.sys.DirEntry> = list_entries("/jobs")
+        for entry in entries {
+            assert !entry.name.ends_with(".tmp")
+        }
+    }
+}
+
+test "corrupt mismatched and unsafe snapshots are skipped" {
+    provide { std.sys.Clock.Fixed, std.sys.MemFs } {
+        let valid: Job = Job {
+            id: "validjob1",
+            name: "valid",
+            status: .Succeeded,
+            created_at_ns: 1000000000i64,
+            started_at_ns: .Some(1100000000i64),
+            finished_at_ns: .Some(1200000000i64),
+            result: std.json.Value.from_i64(1i64),
+            error: .None,
+            events: Vec.new<JobEvent>(),
+        }
+        let _ready: bool = ensure_store_dir("/jobs")
+        let encoded: str = snapshot_json(valid)
+        let _ok: bool = write_text_file("/jobs/validjob1.json", encoded)
+        let _corrupt: bool = write_text_file("/jobs/corrupt.json", "{not json")
+        let _unsafe: bool = write_text_file("/jobs/bad-id.json", encoded)
+        let mismatch_job: Job = Job {
+            id: "otherjob1",
+            name: "mismatch",
+            status: .Queued,
+            created_at_ns: 900000000i64,
+            started_at_ns: .None,
+            finished_at_ns: .None,
+            result: std.json.Value.Null,
+            error: .None,
+            events: Vec.new<JobEvent>(),
+        }
+        let _mismatch: bool = write_text_file("/jobs/mismatch.json", snapshot_json(mismatch_job))
+        let _not_snapshot: bool = write_text_file("/jobs/notes.txt", "ignore")
+
+        let manager = new_persistent_manager(1u64, 10u64, "/jobs")
+        let listed: Vec<Job> = list_jobs(manager)
+        assert listed.len() == 1u64
+        assert listed[0u64].id == "validjob1"
+        assert get_job(manager, "corrupt") is .None
+        assert get_job(manager, "bad-id") is .None
+        assert get_job(manager, "mismatch") is .None
+        release_manager(move manager)
+    }
+}
+
+test "unsafe job ids are rejected before path construction and persistence" {
+    provide { std.sys.Clock.Fixed, std.sys.MemFs } {
+        assert safe_job_id("jobABC123")
+        assert !safe_job_id("")
+        assert !safe_job_id("job-1")
+        assert !safe_job_id("../escape")
+        assert !safe_job_id("a/b")
+        assert !safe_job_id("..")
+        assert !safe_job_id(std.text.repeat("a", 129u64))
+        match snapshot_path("/jobs", "../escape") {
+            .Ok(_) => assert false,
+            .Err(message) => assert message == "unsafe job id",
+        }
+        match snapshot_path("/jobs", "job-1") {
+            .Ok(_) => assert false,
+            .Err(message) => assert message == "unsafe job id",
+        }
+        let unsafe_job: Job = Job {
+            id: "../escape",
+            name: "escape",
+            status: .Queued,
+            created_at_ns: 1000000000i64,
+            started_at_ns: .None,
+            finished_at_ns: .None,
+            result: std.json.Value.Null,
+            error: .None,
+            events: Vec.new<JobEvent>(),
+        }
+        assert !write_snapshot("/jobs", unsafe_job)
+        assert !file_exists("/escape.json")
+        assert !file_exists("/jobs/../escape.json")
+
+        let manager = new_persistent_manager(1u64, 5u64, "/jobs")
+        assert get_job(manager, "../escape") is .None
+        assert get_job(manager, "bad-id") is .None
+        release_manager(move manager)
+    }
+}
+
+test "disabled jobs directory leaves no files" {
+    provide { std.sys.Clock.Fixed, std.sys.MemFs } {
+        let manager = new_persistent_manager(1u64, 5u64, "   ")
+        let job: Job = match submit(
+            manager,
+            "memory-only",
+            || -> std.Result<std.json.Value, str> {
+                Result.Ok { value: std.json.Value.from_i64(9i64) }
+            },
+        ) {
+            .Ok(value) => value,
+            .Err(_) => failed_placeholder(),
+        }
+        assert job.status == .Succeeded
+        assert list_jobs(manager).len() == 1u64
+        let entries: Vec<std.sys.DirEntry> = list_entries("/")
+        assert entries.len() == 0u64
+        release_manager(move manager)
+    }
+}
+
+test "shared pruning keeps running snapshots and evicts oldest terminal snapshots" {
+    provide { std.sys.Clock.Fixed, std.sys.MemFs } {
+        let _ready: bool = ensure_store_dir("/prune")
+        let running: Job = Job {
+            id: "runningjob1",
+            name: "running",
+            status: .Running,
+            created_at_ns: 1000000000i64,
+            started_at_ns: .Some(1100000000i64),
+            finished_at_ns: .None,
+            result: std.json.Value.Null,
+            error: .None,
+            events: Vec.new<JobEvent>(),
+        }
+        let oldest: Job = Job {
+            id: "oldestterm1",
+            name: "oldest",
+            status: .Succeeded,
+            created_at_ns: 2000000000i64,
+            started_at_ns: .Some(2100000000i64),
+            finished_at_ns: .Some(2200000000i64),
+            result: std.json.Value.from_i64(1i64),
+            error: .None,
+            events: Vec.new<JobEvent>(),
+        }
+        let newer: Job = Job {
+            id: "newerterm1",
+            name: "newer",
+            status: .Failed,
+            created_at_ns: 3000000000i64,
+            started_at_ns: .Some(3100000000i64),
+            finished_at_ns: .Some(3200000000i64),
+            result: std.json.Value.Null,
+            error: .Some("failed"),
+            events: Vec.new<JobEvent>(),
+        }
+        assert write_snapshot("/prune", running)
+        assert write_snapshot("/prune", oldest)
+        assert write_snapshot("/prune", newer)
+        assert prune_store("/prune", 2u64)
+        assert file_exists(snapshot_file_path("/prune", "runningjob1"))
+        assert !file_exists(snapshot_file_path("/prune", "oldestterm1"))
+        assert file_exists(snapshot_file_path("/prune", "newerterm1"))
+        let listed: Vec<Job> = load_snapshots("/prune")
+        assert listed.len() == 2u64
+        assert listed[0u64].id == "runningjob1"
+        assert listed[1u64].id == "newerterm1"
+
+        let second_running: Job = Job {
+            id: "secondrun1",
+            name: "second",
+            status: .Running,
+            created_at_ns: 4000000000i64,
+            started_at_ns: .Some(4100000000i64),
+            finished_at_ns: .None,
+            result: std.json.Value.Null,
+            error: .None,
+            events: Vec.new<JobEvent>(),
+        }
+        assert write_snapshot("/prune", second_running)
+        assert !prune_store("/prune", 1u64)
+        assert file_exists(snapshot_file_path("/prune", "runningjob1"))
+        assert file_exists(snapshot_file_path("/prune", "secondrun1"))
+        assert !file_exists(snapshot_file_path("/prune", "newerterm1"))
+        assert load_snapshots("/prune").len() == 2u64
+    }
+}
+
+test "long persistent run keeps snapshot count and removes evicted files" {
+    provide { std.sys.Clock.Fixed, std.sys.MemFs } {
+        let manager = new_persistent_manager(1u64, 3u64, "/jobs")
+        let ids: Vec<str> = Vec.new<str>()
+        for i in 0..6u64 {
+            let job: Job = match submit(
+                manager,
+                "task-${i}",
+                || -> std.Result<std.json.Value, str> {
+                    Result.Ok { value: std.json.Value.from_i64(i.to_i64()) }
+                },
+            ) {
+                .Ok(value) => value,
+                .Err(_) => failed_placeholder(),
+            }
+            ids.push(job.id)
+        }
+        let entries: Vec<std.sys.DirEntry> = list_entries("/jobs")
+        assert entries.len() == 3u64
+        for entry in entries {
+            assert entry.name.ends_with(".json")
+            assert !entry.name.ends_with(".tmp")
+        }
+        let listed: Vec<Job> = list_jobs(manager)
+        assert listed.len() == 3u64
+        assert listed[0u64].name == "task-3"
+        assert listed[1u64].name == "task-4"
+        assert listed[2u64].name == "task-5"
+        for i in 0..3u64 {
+            let evicted_path: str = snapshot_file_path("/jobs", ids[i].clone())
+            assert evicted_path.len() > 0u64
+            assert !file_exists(evicted_path)
+        }
+        for i in 3..6u64 {
+            let kept_path: str = snapshot_file_path("/jobs", ids[i].clone())
+            assert file_exists(kept_path)
+        }
+        release_manager(move manager)
+    }
+}
+
+test "two persistent workers share one keep policy and retained set" {
+    provide { std.sys.Clock.Fixed, std.sys.MemFs } {
+        let first = new_persistent_manager(1u64, 4u64, "/shared")
+        let second = new_persistent_manager(1u64, 4u64, "/shared")
+        let all_ids: Vec<str> = Vec.new<str>()
+        for i in 0..3u64 {
+            let job: Job = match submit(
+                first,
+                "first-${i}",
+                || -> std.Result<std.json.Value, str> {
+                    Result.Ok { value: std.json.Value.from_i64(i.to_i64()) }
+                },
+            ) {
+                .Ok(value) => value,
+                .Err(_) => failed_placeholder(),
+            }
+            all_ids.push(job.id)
+        }
+        for i in 0..5u64 {
+            let job: Job = match submit(
+                second,
+                "second-${i}",
+                || -> std.Result<std.json.Value, str> {
+                    Result.Ok { value: std.json.Value.from_i64(i.to_i64()) }
+                },
+            ) {
+                .Ok(value) => value,
+                .Err(_) => failed_placeholder(),
+            }
+            all_ids.push(job.id)
+        }
+        let first_list: Vec<Job> = list_jobs(first)
+        let second_list: Vec<Job> = list_jobs(second)
+        assert first_list.len() == 4u64
+        assert second_list.len() == 4u64
+        for i in 0..4u64 {
+            assert first_list[i].id == second_list[i].id
+            assert first_list[i].name == second_list[i].name
+        }
+        assert first_list[0u64].name == "second-1"
+        assert first_list[1u64].name == "second-2"
+        assert first_list[2u64].name == "second-3"
+        assert first_list[3u64].name == "second-4"
+        for i in 0..4u64 {
+            let evicted_path: str = snapshot_file_path("/shared", all_ids[i])
+            assert evicted_path.len() > 0u64
+            assert !file_exists(evicted_path)
+        }
+        for i in 4..8u64 {
+            let id: str = all_ids[i].clone()
+            let kept_path: str = snapshot_file_path("/shared", id)
+            assert file_exists(kept_path)
+            assert get_job(first, id) is .Some
+            assert get_job(second, id) is .Some
+        }
+        let entries: Vec<std.sys.DirEntry> = list_entries("/shared")
+        assert entries.len() == 4u64
+        release_manager(move second)
+        release_manager(move first)
     }
 }
