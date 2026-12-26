@@ -253,7 +253,7 @@ Mandatory gate for every phase PR:
     multi-worker test shares one store directory between two managers, prunes past `keep`, then
     asserts both load the same retained set and no retained job's snapshot disappeared.
 
-- [ ] P29: List jobs route.
+- [x] P29: List jobs route.
   - Scope: `GET /api/v1/jobs` returning list payload with stable ordering and public job objects.
     Files: `src/jobs.blood`, `src/app.blood`.
   - Verify: exact JSON shape for empty list, multiple jobs with different statuses, and ordering

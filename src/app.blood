@@ -822,6 +822,8 @@ priv fn handle_playlist_import(req: http.Request, request_id: str) -> http.Respo
 layer AntraApp: http.App needs { std.sys.Env, std.sys.Clock, std.sys.Fs } {
     let limiter: std.sync.Shared<std.sync.Mutex<RateLimiter>> =
         std.sync.Shared.new_mutex<RateLimiter>(rate_limiter_new(120i64))
+    let jobs: antra.jobs.JobManager = antra.jobs.manager_from_env()
+    defer antra.jobs.release_manager(move jobs)
 
     fn routes(mut b: http.RouterBuilder) fails { http.RouteConflict } {
         b.add(.Get, "/", 1u32)?
@@ -832,12 +834,14 @@ layer AntraApp: http.App needs { std.sys.Env, std.sys.Clock, std.sys.Fs } {
         b.add(.Get, "/api/v1/playlists/formats", 6u32)?
         b.add(.Post, "/api/v1/playlists/export", 7u32)?
         b.add(.Post, "/api/v1/playlists/import", 8u32)?
+        b.add(.Get, "/api/v1/jobs", 9u32)?
     }
 
     fn handle(mut req: http.Request) -> http.Response {
         let settings: antra.config.Settings = antra.config.load()
         let cors: http.CorsConfig = cors_config_from_settings(settings)
         let request_id: str = request_id_for(req)
+        let _: bool = antra.jobs.configure_from_env(jobs)
         if cors_preflight_response(req, cors) is .Some(pre) {
             return attach_request_id(move pre, request_id)
         }
@@ -875,6 +879,7 @@ layer AntraApp: http.App needs { std.sys.Env, std.sys.Clock, std.sys.Fs } {
             6u32 => http.Response.json(200u16, antra.playlist.formats_value()),
             7u32 => handle_playlist_export(req, settings, request_id),
             8u32 => handle_playlist_import(req, request_id),
+            9u32 => http.Response.json(200u16, antra.jobs.list_value(jobs, std.time.wall_ns())),
             _ => error_response_with_id(antra.errors.not_found("route not found"), request_id),
         }
         response_with_context(req, move response, request_id, cors)
@@ -1312,5 +1317,61 @@ test "playlist import route rejects invalid playlist payloads with exact envelop
         assert bad_field.status == 400u16
         assert_error_headers(bad_field, "imp-field")
         assert response_text(bad_field) == "{\"error\":{\"code\":\"bad_request\",\"message\":\"track artists must be a string or list of strings\",\"details\":null},\"request_id\":\"imp-field\"}"
+    }
+}
+
+test "jobs list route returns exact empty payload with request id and limiter" {
+    provide { std.sys.Env.Test, std.sys.Clock.Fixed, std.sys.MemFs, AntraApp } {
+        std.sys.Env.Test.set("ANTRA_ENGINE_PATH", "/missing-engine")
+        std.sys.Env.Test.set("ANTRA_API_RATE_LIMIT", "1")
+        let resp: http.Response = app_call(.Get, "/api/v1/jobs", "X-Request-ID: jobs-1\r\n")
+        assert resp.status == 200u16
+        assert resp.header("Content-Type") == .Some("application/json")
+        assert resp.header(REQUEST_ID_HEADER) == .Some("jobs-1")
+        assert resp.header("Access-Control-Allow-Origin") == .Some("*")
+        assert response_text(resp) == "{\"count\":0,\"jobs\":[]}"
+
+        let limited: http.Response = app_call(.Get, "/api/v1/jobs", "X-Request-ID: jobs-2\r\n")
+        assert limited.status == 429u16
+        assert limited.header("Content-Type") == .Some("application/json")
+        assert limited.header(REQUEST_ID_HEADER) == .Some("jobs-2")
+        assert response_text(limited) == "{\"error\":{\"code\":\"rate_limited\",\"message\":\"rate limit exceeded (1/min)\",\"details\":{\"retry_after_seconds\":60}},\"request_id\":\"jobs-2\"}"
+    }
+}
+
+test "jobs list route serves configured persistent jobs in creation order" {
+    provide { std.sys.Env.Test, std.sys.Clock.Fixed, std.sys.MemFs, AntraApp } {
+        std.sys.Env.Test.set("ANTRA_ENGINE_PATH", "/missing-engine")
+        std.sys.Env.Test.set("ANTRA_JOBS_DIR", "/routejobs")
+        std.sys.Fs.make_dir_all("/routejobs")?
+        let newer: antra.jobs.Job = antra.jobs.Job {
+            id: "routenew1",
+            name: "newer",
+            status: .Failed,
+            created_at_ns: 2000000000i64,
+            started_at_ns: .Some(2000000000i64),
+            finished_at_ns: .Some(3000000000i64),
+            result: std.json.Value.Null,
+            error: .Some("failed route"),
+            events: Vec.new<antra.jobs.JobEvent>(),
+        }
+        let older: antra.jobs.Job = antra.jobs.Job {
+            id: "routeold1",
+            name: "older",
+            status: .Succeeded,
+            created_at_ns: 1000000000i64,
+            started_at_ns: .Some(1000000000i64),
+            finished_at_ns: .Some(2000000000i64),
+            result: std.json.Value.from_i64(5i64),
+            error: .None,
+            events: Vec.new<antra.jobs.JobEvent>(),
+        }
+        std.sys.Fs.write("/routejobs/routenew1.json", std.bytes.of_str(antra.jobs.snapshot_json(newer)))?
+        std.sys.Fs.write("/routejobs/routeold1.json", std.bytes.of_str(antra.jobs.snapshot_json(older)))?
+        let resp: http.Response = app_call(.Get, "/api/v1/jobs", "X-Request-ID: jobs-list\r\n")
+        assert resp.status == 200u16
+        assert resp.header("Content-Type") == .Some("application/json")
+        assert resp.header(REQUEST_ID_HEADER) == .Some("jobs-list")
+        assert response_text(resp) == "{\"count\":2,\"jobs\":[{\"id\":\"routeold1\",\"name\":\"older\",\"status\":\"succeeded\",\"created_at\":1.0,\"started_at\":1.0,\"finished_at\":2.0,\"duration_seconds\":1.0,\"result\":5,\"error\":null},{\"id\":\"routenew1\",\"name\":\"newer\",\"status\":\"failed\",\"created_at\":2.0,\"started_at\":2.0,\"finished_at\":3.0,\"duration_seconds\":1.0,\"result\":null,\"error\":\"failed route\"}]}"
     }
 }

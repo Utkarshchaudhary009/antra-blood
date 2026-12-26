@@ -119,6 +119,60 @@ pub fn default_manager() -> JobManager {
     new_manager(DEFAULT_WORKERS, DEFAULT_KEEP)
 }
 
+pub fn manager_from_env() -> JobManager needs { std.sys.Env, std.sys.Fs } {
+    match std.sys.Env.var("ANTRA_JOBS_DIR") {
+        .Some(raw) => {
+            let dir: str = raw.trim()
+            if dir.len() == 0u64 {
+                default_manager()
+            } else {
+                new_persistent_manager(DEFAULT_WORKERS, DEFAULT_KEEP, dir)
+            }
+        },
+        .None => default_manager(),
+    }
+}
+
+pub fn configure_from_env(manager: JobManager) -> bool needs { std.sys.Env, std.sys.Fs } {
+    if manager_dir(manager) is .Some(_) {
+        return true
+    }
+    match std.sys.Env.var("ANTRA_JOBS_DIR") {
+        .Some(value) => {
+            let trimmed: str = value.trim()
+            if trimmed.len() == 0u64 {
+                return false
+            }
+            let normalized: str = normalize_store_dir(trimmed)
+            let loaded: Vec<Job> = load_snapshots(normalized)
+            let _: () = std.sync.Shared.with_mutex<ManagerState, ()>(
+                manager.state,
+                |mut state: ManagerState| -> () {
+                    if state.dir is .None {
+                        state.dir = .Some(normalized.clone())
+                        state.jobs = loaded.clone()
+                    }
+                },
+            )
+            true
+        },
+        .None => false,
+    }
+}
+
+priv fn normalize_store_dir(dir: str) -> str {
+    let trimmed: str = dir.trim()
+    if trimmed == "/" {
+        "/"
+    } else {
+        let out: str = trimmed.clone()
+        while out.len() > 1u64 && out.ends_with("/") {
+            out = out[..out.len() - 1u64].clone()
+        }
+        out
+    }
+}
+
 pub fn new_persistent_manager(
     max_workers: u64,
     keep: u64,
@@ -128,13 +182,7 @@ pub fn new_persistent_manager(
     if trimmed.len() == 0u64 {
         return new_manager(max_workers, keep)
     }
-    let normalized: str = if trimmed == "/" { "/" } else {
-        let out: str = trimmed.clone()
-        while out.len() > 1u64 && out.ends_with("/") {
-            out = out[..out.len() - 1u64].clone()
-        }
-        out
-    }
+    let normalized: str = normalize_store_dir(trimmed)
     let workers: u64 = if max_workers == 0u64 { 1u64 } else { max_workers }
     let cap: u64 = if keep == 0u64 { 1u64 } else { keep }
     let loaded: Vec<Job> = load_snapshots(normalized)
@@ -357,6 +405,19 @@ pub fn list_jobs(manager: JobManager) -> Vec<Job> needs { std.sys.Fs } {
             |mut state: ManagerState| -> Vec<Job> { state.jobs.clone() },
         ),
     }
+}
+
+pub fn list_value(manager: JobManager, now_ns: i64) -> std.json.Value needs { std.sys.Fs } {
+    let jobs: Vec<Job> = list_jobs(manager)
+    let count: u64 = jobs.len()
+    let items: buf<std.json.Value> = antra.jsonutil.arr()
+    for job in jobs {
+        antra.jsonutil.push_value(mut items, public_value(job, now_ns))
+    }
+    let o: std.json.ObjectBuilder = antra.jsonutil.obj()
+    antra.jsonutil.put_u64(mut o, "count", count)
+    antra.jsonutil.put_value(mut o, "jobs", antra.jsonutil.list(move items))
+    antra.jsonutil.finish(move o)
 }
 
 pub fn get_job(manager: JobManager, id: str) -> Option<Job> needs { std.sys.Fs } {
@@ -1744,5 +1805,152 @@ test "two persistent workers share one keep policy and retained set" {
         assert entries.len() == 4u64
         release_manager(move second)
         release_manager(move first)
+    }
+}
+
+test "list value returns exact empty and ordered multi-status payload" {
+    provide { std.sys.Clock.Fixed, std.sys.MemFs } {
+        let manager = new_persistent_manager(1u64, 10u64, "/jobs")
+        assert antra.jsonutil.encode(list_value(manager, 5000000000i64))
+            == "{\"count\":0,\"jobs\":[]}"
+        let queued: Job = Job {
+            id: "jobqueued1",
+            name: "wait",
+            status: .Queued,
+            created_at_ns: 1000000000i64,
+            started_at_ns: .None,
+            finished_at_ns: .None,
+            result: std.json.Value.Null,
+            error: .None,
+            events: Vec.new<JobEvent>(),
+        }
+        let running: Job = Job {
+            id: "jobrunning1",
+            name: "run",
+            status: .Running,
+            created_at_ns: 1500000000i64,
+            started_at_ns: .Some(1600000000i64),
+            finished_at_ns: .None,
+            result: std.json.Value.Null,
+            error: .None,
+            events: Vec.new<JobEvent>(),
+        }
+        let succeeded: Job = Job {
+            id: "jobsucceeded1",
+            name: "done",
+            status: .Succeeded,
+            created_at_ns: 2000000000i64,
+            started_at_ns: .Some(2100000000i64),
+            finished_at_ns: .Some(3100000000i64),
+            result: std.json.Value.from_i64(7i64),
+            error: .None,
+            events: Vec.new<JobEvent>(),
+        }
+        let failed: Job = Job {
+            id: "jobfailed1",
+            name: "fail",
+            status: .Failed,
+            created_at_ns: 2500000000i64,
+            started_at_ns: .Some(2500000000i64),
+            finished_at_ns: .Some(3500000000i64),
+            result: std.json.Value.Null,
+            error: .Some("boom"),
+            events: Vec.new<JobEvent>(),
+        }
+        assert write_snapshot("/jobs", failed)
+        assert write_snapshot("/jobs", succeeded)
+        assert write_snapshot("/jobs", queued)
+        assert write_snapshot("/jobs", running)
+        assert antra.jsonutil.encode(list_value(manager, 5000000000i64))
+            == "{\"count\":4,\"jobs\":[{\"id\":\"jobqueued1\",\"name\":\"wait\",\"status\":\"queued\",\"created_at\":1.0,\"started_at\":null,\"finished_at\":null,\"duration_seconds\":4.0,\"result\":null,\"error\":null},{\"id\":\"jobrunning1\",\"name\":\"run\",\"status\":\"running\",\"created_at\":1.5,\"started_at\":1.6,\"finished_at\":null,\"duration_seconds\":3.4,\"result\":null,\"error\":null},{\"id\":\"jobsucceeded1\",\"name\":\"done\",\"status\":\"succeeded\",\"created_at\":2.0,\"started_at\":2.1,\"finished_at\":3.1,\"duration_seconds\":1.0,\"result\":7,\"error\":null},{\"id\":\"jobfailed1\",\"name\":\"fail\",\"status\":\"failed\",\"created_at\":2.5,\"started_at\":2.5,\"finished_at\":3.5,\"duration_seconds\":1.0,\"result\":null,\"error\":\"boom\"}]}"
+        release_manager(move manager)
+    }
+}
+
+test "list value keeps creation order after persisted eviction" {
+    provide { std.sys.Clock.Fixed, std.sys.MemFs } {
+        let evicted: Job = Job {
+            id: "evicted1",
+            name: "old",
+            status: .Succeeded,
+            created_at_ns: 1000000000i64,
+            started_at_ns: .Some(1000000000i64),
+            finished_at_ns: .Some(2000000000i64),
+            result: std.json.Value.from_i64(1i64),
+            error: .None,
+            events: Vec.new<JobEvent>(),
+        }
+        let kept_old: Job = Job {
+            id: "keptold1",
+            name: "middle",
+            status: .Succeeded,
+            created_at_ns: 3000000000i64,
+            started_at_ns: .Some(3000000000i64),
+            finished_at_ns: .Some(4000000000i64),
+            result: std.json.Value.from_i64(2i64),
+            error: .None,
+            events: Vec.new<JobEvent>(),
+        }
+        let kept_new: Job = Job {
+            id: "keptnew1",
+            name: "new",
+            status: .Failed,
+            created_at_ns: 4000000000i64,
+            started_at_ns: .Some(4000000000i64),
+            finished_at_ns: .Some(5000000000i64),
+            result: std.json.Value.Null,
+            error: .Some("no"),
+            events: Vec.new<JobEvent>(),
+        }
+        assert write_snapshot("/evict", kept_new)
+        assert write_snapshot("/evict", evicted)
+        assert write_snapshot("/evict", kept_old)
+        assert prune_store("/evict", 2u64)
+        assert !file_exists("/evict/evicted1.json")
+        let manager = new_persistent_manager(1u64, 2u64, "/evict")
+        assert antra.jsonutil.encode(list_value(manager, 6000000000i64))
+            == "{\"count\":2,\"jobs\":[{\"id\":\"keptold1\",\"name\":\"middle\",\"status\":\"succeeded\",\"created_at\":3.0,\"started_at\":3.0,\"finished_at\":4.0,\"duration_seconds\":1.0,\"result\":2,\"error\":null},{\"id\":\"keptnew1\",\"name\":\"new\",\"status\":\"failed\",\"created_at\":4.0,\"started_at\":4.0,\"finished_at\":5.0,\"duration_seconds\":1.0,\"result\":null,\"error\":\"no\"}]}"
+        release_manager(move manager)
+    }
+}
+
+test "manager from env loads configured directory and disables on blank" {
+    provide { std.sys.Env.Test, std.sys.Clock.Fixed, std.sys.MemFs } {
+        let memory = manager_from_env()
+        let memory_job: Job = match submit(
+            memory,
+            "memory",
+            || -> std.Result<std.json.Value, str> { Result.Ok { value: std.json.Value.Null } },
+        ) {
+            .Ok(value) => value,
+            .Err(_) => failed_placeholder(),
+        }
+        assert list_jobs(memory).len() == 1u64
+        assert memory_job.status == .Succeeded
+        release_manager(move memory)
+
+        std.sys.Env.Test.set("ANTRA_JOBS_DIR", "  /envjobs  ")
+        let persistent = manager_from_env()
+        let persisted: Job = match submit(
+            persistent,
+            "persisted",
+            || -> std.Result<std.json.Value, str> { Result.Ok { value: std.json.Value.Null } },
+        ) {
+            .Ok(value) => value,
+            .Err(_) => failed_placeholder(),
+        }
+        assert file_exists("/envjobs/${persisted.id}.json")
+        release_manager(move persistent)
+        let reloaded = manager_from_env()
+        let stored: Vec<Job> = list_jobs(reloaded)
+        assert stored.len() == 1u64
+        assert stored[0u64].id == persisted.id
+        assert stored[0u64].name == "persisted"
+        release_manager(move reloaded)
+
+        std.sys.Env.Test.set("ANTRA_JOBS_DIR", "   ")
+        let disabled = manager_from_env()
+        assert list_jobs(disabled).len() == 0u64
+        release_manager(move disabled)
     }
 }
