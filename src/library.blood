@@ -1409,3 +1409,190 @@ test "id3 utf16 decoding and nested album fallback resolve duplicates accurately
         assert groups[0u64].duplicates[0u64] == "/nest/Albums/Band/Record (2022)/CD1/01 - Song.mp3"
     }
 }
+
+pub struct CleanupCandidate {
+    pub path: str
+    pub kind: str
+    pub size_bytes: u64
+}
+
+priv fn is_safe_root_file(name: str) -> bool {
+    name == ".cache" || name == ".spotipyoauthcache" || name == "antra.log"
+}
+
+priv fn is_safe_root_dir(name: str) -> bool {
+    name == "build" || name == "dist"
+}
+
+priv fn is_safe_cache_dir(name: str) -> bool {
+    name == "__pycache__" || name == ".pytest_cache" || name == ".mypy_cache" || name == ".ruff_cache"
+}
+
+priv fn is_safe_temp_suffix(name: str) -> bool {
+    let ext: str = lower_ext(name)
+    ext == ".pyc"
+        || ext == ".pyo"
+        || ext == ".tmp"
+        || ext == ".temp"
+        || ext == ".part"
+        || ext == ".aria2"
+        || ext == ".ytdl"
+}
+
+priv fn is_skip_dir(name: str) -> bool {
+    name == ".git" || name == "Music" || name == "Albums" || name == "Playlists" || name == "venv"
+}
+
+priv fn measure_file_bytes(path: str) -> u64 needs { std.sys.Fs } {
+    try {
+        let meta: std.sys.Stat = std.sys.Fs.stat(path)?
+        if meta.kind == .File { meta.len } else { 0u64 }
+    } catch {
+        std.sys.IoError { .. } => 0u64,
+    }
+}
+
+priv fn measure_dir_bytes(root_dir: str) -> u64 needs { std.sys.Fs } {
+    let total: u64 = 0u64
+    let stack: Vec<str> = Vec.new<str>()
+    stack.push(root_dir.clone())
+    while stack.len() > 0u64 {
+        let dir: str = stack[stack.len() - 1u64].clone()
+        try {
+            let _ = stack.pop()?
+        } catch {
+            std.NotFound => break,
+        }
+        for child in list_dir_sorted(dir) {
+            let child_path: str = std.path.join(dir, child.name)
+            if child.kind == .Dir {
+                stack.push(child_path)
+            } else if child.kind == .File {
+                total = total + measure_file_bytes(child_path)
+            }
+        }
+    }
+    total
+}
+
+priv fn cmp_cleanup_candidate(a: CleanupCandidate, b: CleanupCandidate) -> std.Ordering {
+    cmp_lower_then_exact(a.path, b.path)
+}
+
+pub fn find_cleanup_candidates(root_resolved: str) -> Vec<CleanupCandidate> needs { std.sys.Fs } {
+    let out: Vec<CleanupCandidate> = Vec.new<CleanupCandidate>()
+    let stack: Vec<str> = Vec.new<str>()
+    stack.push(root_resolved.clone())
+    while stack.len() > 0u64 {
+        let dir: str = stack[stack.len() - 1u64].clone()
+        try {
+            let _ = stack.pop()?
+        } catch {
+            std.NotFound => break,
+        }
+        let at_root: bool = dir == root_resolved
+        for child in list_dir_sorted(dir) {
+            let child_path: str = std.path.join(dir, child.name)
+            if child.kind == .File {
+                if (at_root && is_safe_root_file(child.name)) || is_safe_temp_suffix(child.name) {
+                    out.push(CleanupCandidate {
+                        path: child_path.clone(),
+                        kind: "file",
+                        size_bytes: measure_file_bytes(child_path),
+                    })
+                }
+            } else if child.kind == .Dir {
+                if at_root && is_safe_root_dir(child.name) {
+                    out.push(CleanupCandidate {
+                        path: child_path.clone(),
+                        kind: "dir",
+                        size_bytes: measure_dir_bytes(child_path),
+                    })
+                } else if is_safe_root_dir(child.name) || is_skip_dir(child.name) {
+                    continue
+                } else if is_safe_cache_dir(child.name) {
+                    out.push(CleanupCandidate {
+                        path: child_path.clone(),
+                        kind: "dir",
+                        size_bytes: measure_dir_bytes(child_path),
+                    })
+                } else {
+                    stack.push(child_path)
+                }
+            }
+        }
+    }
+    out.sort_by(cmp_cleanup_candidate)
+    out
+}
+
+pub fn reclaimable_bytes(candidates: Vec<CleanupCandidate>) -> u64 {
+    let total: u64 = 0u64
+    for item in candidates {
+        total = total + item.size_bytes
+    }
+    total
+}
+
+pub fn cleanup_candidates_value(root_resolved: str, candidates: Vec<CleanupCandidate>) -> std.json.Value {
+    let items: buf<std.json.Value> = antra.jsonutil.arr()
+    for item in candidates {
+        let c: std.json.ObjectBuilder = antra.jsonutil.obj()
+        antra.jsonutil.put_str(mut c, "path", item.path)
+        antra.jsonutil.put_str(mut c, "kind", item.kind)
+        antra.jsonutil.put_u64(mut c, "size_bytes", item.size_bytes)
+        antra.jsonutil.push_value(mut items, antra.jsonutil.finish(move c))
+    }
+    let out: std.json.ObjectBuilder = antra.jsonutil.obj()
+    antra.jsonutil.put_str(mut out, "root", root_resolved)
+    antra.jsonutil.put_u64(mut out, "count", std.buf.len(items))
+    antra.jsonutil.put_value(mut out, "candidates", antra.jsonutil.list(move items))
+    antra.jsonutil.finish(move out)
+}
+
+test "find cleanup candidates filters safely sums dir bytes sorts deterministically and skips symlinks" {
+    provide { std.sys.MemFs } {
+        std.sys.Fs.make_dir_all("/clean/build/nested")?
+        std.sys.Fs.make_dir_all("/clean/pkg/__pycache__")?
+        std.sys.Fs.make_dir_all("/clean/pkg/sub")?
+        std.sys.Fs.make_dir_all("/clean/pkg/dist")?
+        std.sys.Fs.make_dir_all("/clean/Albums/Band/Album")?
+        std.sys.Fs.make_dir_all("/clean/.git")?
+        std.sys.Fs.make_dir_all("/clean/empty")?
+        std.sys.Fs.make_dir_all("/outside")?
+        std.sys.Fs.write("/outside/secret.tmp", std.bytes.of_str("1234567890"))?
+        std.sys.Fs.symlink("/outside", "/clean/dist")?
+        std.sys.Fs.symlink("/outside/secret.tmp", "/clean/link.tmp")?
+        std.sys.Fs.write("/clean/antra.log", std.bytes.of_str("log"))?
+        std.sys.Fs.write("/clean/.cache", std.bytes.of_str("cc"))?
+        std.sys.Fs.write("/clean/keep.txt", std.bytes.of_str("keep"))?
+        std.sys.Fs.write("/clean/build/nested/out.bin", std.bytes.of_str("12345"))?
+        std.sys.Fs.write("/clean/pkg/__pycache__/mod.pyc", std.bytes.of_str("abcd"))?
+        std.sys.Fs.write("/clean/pkg/sub/dl.PART", std.bytes.of_str("xyz"))?
+        std.sys.Fs.write("/clean/pkg/dist/skip.tmp", std.bytes.of_str("99"))?
+        std.sys.Fs.write("/clean/Albums/Band/Album/keep.tmp", std.bytes.of_str("88"))?
+        std.sys.Fs.write("/clean/.git/ignore.tmp", std.bytes.of_str("77"))?
+
+        let found: Vec<CleanupCandidate> = find_cleanup_candidates("/clean")
+        assert found.len() == 5u64
+        assert found[0u64].path == "/clean/.cache"
+        assert found[0u64].kind == "file"
+        assert found[0u64].size_bytes == 2u64
+        assert found[1u64].path == "/clean/antra.log"
+        assert found[1u64].size_bytes == 3u64
+        assert found[2u64].path == "/clean/build"
+        assert found[2u64].kind == "dir"
+        assert found[2u64].size_bytes == 5u64
+        assert found[3u64].path == "/clean/pkg/__pycache__"
+        assert found[3u64].kind == "dir"
+        assert found[3u64].size_bytes == 4u64
+        assert found[4u64].path == "/clean/pkg/sub/dl.PART"
+        assert found[4u64].kind == "file"
+        assert found[4u64].size_bytes == 3u64
+        assert reclaimable_bytes(found) == 17u64
+
+        assert find_cleanup_candidates("/clean/empty").len() == 0u64
+        let payload: str = antra.jsonutil.encode(cleanup_candidates_value("/clean", found))
+        assert payload == "{\"root\":\"/clean\",\"count\":5,\"candidates\":[{\"path\":\"/clean/.cache\",\"kind\":\"file\",\"size_bytes\":2},{\"path\":\"/clean/antra.log\",\"kind\":\"file\",\"size_bytes\":3},{\"path\":\"/clean/build\",\"kind\":\"dir\",\"size_bytes\":5},{\"path\":\"/clean/pkg/__pycache__\",\"kind\":\"dir\",\"size_bytes\":4},{\"path\":\"/clean/pkg/sub/dl.PART\",\"kind\":\"file\",\"size_bytes\":3}]}"
+    }
+}

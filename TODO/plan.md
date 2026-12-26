@@ -296,10 +296,11 @@ Mandatory gate for every phase PR:
   - Verify: fixture tree golden JSON for duplicates, non-duplicates, nested dirs, and unreadable
     file handling; second call yields identical bytes.
 
-- [ ] P35: Cleanup candidates scan.
-  - Scope: `GET /api/v1/library/cleanup/candidates` reporting reclaimable cache/temp candidates,
-    file list, and reclaimable byte total deterministically. Files: `src/library.blood`,
-    `src/app.blood`.
+- [x] P35: Cleanup candidates scan.
+  - Scope: `GET /api/v1/library/cleanup/candidates` reporting reclaimable cache/temp candidates
+    matching Antra v2.0.0 `{"root","count","candidates":[{"path","kind","size_bytes"}]}`
+    deterministically (aggregate `reclaimable_bytes` helper ready for P36 dry-run). Files:
+    `src/library.blood`, `src/app.blood`.
   - Verify: fixture tree tests for candidate filters, empty tree, nested dirs, size sum, sorted
     output, and confinement error.
 
