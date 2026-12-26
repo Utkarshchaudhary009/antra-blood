@@ -1,13 +1,27 @@
 namespace antra.library
 
-pub fn is_within_root(candidate: str, root: str) -> bool {
+priv fn has_parent_segment(value: str) -> bool {
+    let start: u64 = if value.starts_with("/") { 1u64 } else { 0u64 }
+    let rest: str = value[start..value.len()].clone()
+    for segment in rest.split("/") {
+        if segment == ".." {
+            return true
+        }
+    }
+    false
+}
+
+priv fn is_within_root(candidate: str, root: str) -> bool {
+    if root.len() == 0u64 || candidate.len() == 0u64 { return false }
+    if !root.starts_with("/") || !candidate.starts_with("/") { return false }
+    if has_parent_segment(root) || has_parent_segment(candidate) { return false }
     if candidate == root { return true }
     let prefix: str = if root.ends_with("/") { root.clone() } else { "${root}/" }
     candidate.starts_with(prefix)
 }
 
 priv fn validate_path_text(value: str, label: str) fails { antra.errors.AppError } {
-    if value.len() == 0u64 {
+    if value.trim().len() == 0u64 {
         fail antra.errors.unsafe_request("${label} must not be empty")
     }
     for i in 0..value.len() {
@@ -19,19 +33,24 @@ priv fn validate_path_text(value: str, label: str) fails { antra.errors.AppError
             fail antra.errors.unsafe_request("${label} must use forward slashes")
         }
     }
-    let start: u64 = if value.starts_with("/") { 1u64 } else { 0u64 }
-    let rest: str = value[start..value.len()].clone()
-    for segment in rest.split("/") {
-        if segment == ".." {
-            fail antra.errors.unsafe_request("${label} must not contain .. segments")
-        }
+    if has_parent_segment(value) {
+        fail antra.errors.unsafe_request("${label} must not contain .. segments")
     }
 }
 
-priv fn resolve_existing_root(raw: str, label: str) -> str needs { std.sys.Env, std.sys.Fs } fails { antra.errors.AppError } {
+priv fn expand_checked(raw: str, label: str) -> str needs { std.sys.Env } fails { antra.errors.AppError } {
+    validate_path_text(raw, label)?
     let trimmed: str = raw.trim()
-    validate_path_text(trimmed, label)?
     let expanded: str = antra.config.expand_user(trimmed)
+    if expanded == "~" || expanded.starts_with("~/") {
+        fail antra.errors.unsafe_request("${label} home directory could not be resolved")
+    }
+    validate_path_text(expanded, label)?
+    expanded
+}
+
+priv fn resolve_existing_root(raw: str, label: str) -> str needs { std.sys.Env, std.sys.Fs } fails { antra.errors.AppError } {
+    let expanded: str = expand_checked(raw, label)?
     let resolved: str = try {
         std.sys.Fs.resolve(expanded)?
     } catch {
@@ -52,9 +71,7 @@ pub fn resolve_inside_root(
     root_resolved: str,
     raw: str,
 ) -> str needs { std.sys.Env, std.sys.Fs } fails { antra.errors.AppError } {
-    let trimmed: str = raw.trim()
-    validate_path_text(trimmed, "path")?
-    let expanded: str = antra.config.expand_user(trimmed)
+    let expanded: str = expand_checked(raw, "path")?
     let candidate_raw: str = if expanded.starts_with("/") {
         expanded
     } else {
@@ -196,11 +213,33 @@ test "resolve library root rejects escapes traversal siblings symlinks and empty
             .Ok { .. } => assert false,
             .Err { error } => assert error.code == "unsafe_request",
         }
+        match resolve_outcome(settings, .Some("sub\n")) {
+            .Ok { .. } => assert false,
+            .Err { error } => assert error.code == "unsafe_request",
+        }
+        std.sys.Env.Test.unset("HOME")
+        match resolve_outcome(settings, .Some("~/Music")) {
+            .Ok { .. } => assert false,
+            .Err { error } => assert error.code == "unsafe_request",
+        }
+        match resolve_outcome(settings, .Some("~")) {
+            .Ok { .. } => assert false,
+            .Err { error } => assert error.code == "unsafe_request",
+        }
     }
 }
 
 test "resolve library root rejects unresolvable or empty configured root" {
     provide { std.sys.Env.Test, std.sys.MemFs } {
+        std.sys.Env.Test.unset("HOME")
+        let no_home: antra.config.Settings = test_settings("~/Music")
+        match resolve_outcome(no_home, .None) {
+            .Ok { .. } => assert false,
+            .Err { error } => {
+                assert error.status == 400u16
+                assert error.code == "unsafe_request"
+            },
+        }
         let missing: antra.config.Settings = test_settings("/nope")
         match resolve_outcome(missing, .None) {
             .Ok { .. } => assert false,
@@ -227,4 +266,8 @@ test "is within root handles root slash and sibling prefixes" {
     assert !is_within_root("/music-evil/a", "/music")
     assert is_within_root("/music", "/")
     assert !is_within_root("/other", "/music")
+    assert !is_within_root("/music", "")
+    assert !is_within_root("", "/music")
+    assert !is_within_root("/music/../outside", "/music")
+    assert !is_within_root("music/sub", "music")
 }
