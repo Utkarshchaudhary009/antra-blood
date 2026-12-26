@@ -686,26 +686,30 @@ priv fn param_value(header: str, wanted: str) -> Option<str> {
     }
     .None
 }
+priv fn boundary_char_ok(b: u8) -> bool {
+    if b >= 48u8 && b <= 57u8 { return true }
+    if b >= 65u8 && b <= 90u8 { return true }
+    if b >= 97u8 && b <= 122u8 { return true }
+    b == 32u8 || b == 39u8 || b == 40u8 || b == 41u8 || b == 43u8 || b == 44u8
+        || b == 45u8 || b == 46u8 || b == 47u8 || b == 58u8 || b == 61u8 || b == 63u8 || b == 95u8
+}
 priv fn multipart_boundary(content_type: Option<str>) -> str fails { antra.errors.AppError } {
     let raw: str = match content_type {
         .Some(value) => value,
         .None => fail antra.errors.bad_request("request must be multipart/form-data"),
     }
     let semi: u64 = std.text.find_byte_in(raw, 0u64, raw.len, 59u8)
-    if !std.text.eq_ignore_ascii_case(raw[0..semi].trim(), "multipart/form-data") {
-        fail antra.errors.bad_request("request must be multipart/form-data")
-    }
-    if semi >= raw.len {
-        fail antra.errors.bad_request("multipart boundary is required")
-    }
+    if !std.text.eq_ignore_ascii_case(raw[0..semi].trim(), "multipart/form-data") { fail antra.errors.bad_request("request must be multipart/form-data") }
+    if semi >= raw.len { fail antra.errors.bad_request("multipart boundary is required") }
     let value: str = match param_value(raw, "boundary") {
         .Some(found) => found,
         .None => fail antra.errors.bad_request("multipart boundary is required"),
     }
     if value.len() == 0u64 || value.len() > 70u64 { fail antra.errors.bad_request("multipart boundary is invalid") }
     for i in 0..value.len() {
-        if value.byte(i) < 32u8 || value.byte(i) == 127u8 { fail antra.errors.bad_request("multipart boundary is invalid") }
+        if !boundary_char_ok(value.byte(i)) { fail antra.errors.bad_request("multipart boundary is invalid") }
     }
+    if value.byte(value.len() - 1u64) == 32u8 { fail antra.errors.bad_request("multipart boundary is invalid") }
     value
 }
 priv fn disposition_name(headers: str) -> Option<str> {
@@ -717,62 +721,70 @@ priv fn disposition_name(headers: str) -> Option<str> {
     }
     .None
 }
+priv fn boundary_marker(body: [u8], at: u64, marker: [u8]) -> bool {
+    if at + marker.len() + 2u64 > body.len() { return false }
+    if !std.bytes.starts_with(body[at..at + marker.len()], marker) { return false }
+    let end: u64 = at + marker.len()
+    (body[end] == 13u8 && body[end + 1u64] == 10u8) || (body[end] == 45u8 && body[end + 1u64] == 45u8)
+}
+priv fn next_boundary(body: [u8], from: u64, marker: [u8]) -> u64 {
+    let cur: u64 = from
+    while cur < body.len() {
+        let hit: u64 = std.bytes.find(body, cur, body.len, marker)
+        if hit >= body.len() { return body.len() }
+        if boundary_marker(body, hit, marker) { return hit }
+        cur = hit + 1u64
+    }
+    body.len()
+}
+priv fn closing_tail_ok(body: [u8], after_close: u64) -> bool {
+    if after_close == body.len() { return true }
+    after_close + 2u64 <= body.len() && body[after_close] == 13u8 && body[after_close + 1u64] == 10u8
+}
 pub fn multipart_file(content_type: Option<str>, body: [u8]) -> Vec<u8> fails { antra.errors.AppError } {
-    if body.len() > MAX_REQUEST_BYTES {
-        fail antra.errors.bad_request("request body is too large")
-    }
+    if body.len() > MAX_REQUEST_BYTES { fail antra.errors.bad_request("request body is too large") }
     let boundary: str = multipart_boundary(content_type)?
-    let delimiter: Vec<u8> = std.bytes.of_str("--${boundary}")
-    let first: u64 = std.bytes.find(body, 0u64, body.len, delimiter.view_of())
-    if first >= body.len {
+    let opener: Vec<u8> = std.bytes.of_str("--${boundary}")
+    if !boundary_marker(body, 0u64, opener.view_of()) { fail antra.errors.bad_request("multipart body is malformed") }
+    let pos: u64 = opener.len() + 2u64
+    if body[opener.len()] == 45u8 {
+        if closing_tail_ok(body, pos) {
+            fail antra.errors.bad_request("multipart form must include a file part named file")
+        }
         fail antra.errors.bad_request("multipart body is malformed")
     }
-    let pos: u64 = first + delimiter.len()
-    if pos + 2u64 <= body.len && body[pos] == 45u8 && body[pos + 1u64] == 45u8 {
-        fail antra.errors.bad_request("multipart form must include a file part named file")
-    }
-    if pos + 2u64 > body.len || body[pos] != 13u8 || body[pos + 1u64] != 10u8 {
-        fail antra.errors.bad_request("multipart body is malformed")
-    }
-    pos = pos + 2u64
+    let sep: Vec<u8> = std.bytes.of_str("\r\n--${boundary}")
     let header_sep: Vec<u8> = std.bytes.of_str("\r\n\r\n")
-    let marker: Vec<u8> = std.bytes.of_str("\r\n--${boundary}")
-    while pos < body.len {
+    let file: Option<Vec<u8>> = .None
+    let closed: bool = false
+    while pos < body.len() {
         let header_end: u64 = std.bytes.find(body, pos, body.len, header_sep.view_of())
-        if header_end >= body.len {
-            fail antra.errors.bad_request("multipart body is malformed")
-        }
-        let headers: str = try {
-            std.bytes.to_str(body[pos..header_end])?
-        } catch {
-            std.Malformed { .. } => fail antra.errors.bad_request("multipart headers must be UTF-8"),
-        }
+        if header_end >= body.len() { fail antra.errors.bad_request("multipart body is malformed") }
+        let headers: str = try { std.bytes.to_str(body[pos..header_end])? } catch { std.Malformed { .. } => fail antra.errors.bad_request("multipart headers must be UTF-8") }
         let content_start: u64 = header_end + 4u64
-        let next: u64 = std.bytes.find(body, content_start, body.len, marker.view_of())
-        if next >= body.len {
-            fail antra.errors.bad_request("multipart body is malformed")
-        }
-        let after: u64 = next + marker.len()
-        let is_final: bool = after + 2u64 <= body.len && body[after] == 45u8 && body[after + 1u64] == 45u8
-        if !is_final {
-            if after + 2u64 > body.len || body[after] != 13u8 || body[after + 1u64] != 10u8 {
-                fail antra.errors.bad_request("multipart body is malformed")
-            }
-        }
-        if disposition_name(headers) == .Some("file") {
-            let content: [u8] = body[content_start..next]
+        let next: u64 = next_boundary(body, content_start, sep.view_of())
+        if next >= body.len() { fail antra.errors.bad_request("multipart body is malformed") }
+        let after: u64 = next + sep.len()
+        let is_final: bool = body[after] == 45u8
+        if is_final && !closing_tail_ok(body, after + 2u64) { fail antra.errors.bad_request("multipart body is malformed") }
+        if disposition_name(headers) == .Some("file") && file is .None {
             let out: Vec<u8> = Vec.new()
-            for i in 0..content.len() {
-                out.push(content[i])
+            for i in content_start..next {
+                out.push(body[i])
             }
-            return out
+            file = .Some(out)
         }
         if is_final {
+            closed = true
             break
         }
         pos = after + 2u64
     }
-    fail antra.errors.bad_request("multipart form must include a file part named file")
+    if !closed { fail antra.errors.bad_request("multipart body is malformed") }
+    match file {
+        .Some(content) => content,
+        .None => fail antra.errors.bad_request("multipart form must include a file part named file"),
+    }
 }
 priv fn optional_i64(root: std.json.Value, key: str, label: str) -> Option<i64> fails { antra.errors.AppError } {
     match field_opt(root, key) {
@@ -826,10 +838,12 @@ priv fn normalize_import_track(track: std.json.Value) -> std.json.Value fails { 
     let artist_fallback: Option<str> = .None
     match field_opt(track, "artists") {
         .Some(value) if !value.is_null() => match value {
-            .Str { value: name } => antra.jsonutil.push_str(mut artists, name),
+            .Str { value: name } if name.trim().len() > 0u64 => antra.jsonutil.push_str(mut artists, name),
+            .Str { .. } => (),
             .List { items } => for i in 0..std.buf.len(items) {
                 match std.buf.get(items, i).as_str() {
-                    .Some(name) => antra.jsonutil.push_str(mut artists, name),
+                    .Some(name) if name.trim().len() > 0u64 => antra.jsonutil.push_str(mut artists, name),
+                    .Some(_) => (),
                     .None => fail antra.errors.bad_request("track artists must be a string or list of strings"),
                 }
             },
@@ -877,17 +891,9 @@ priv fn normalize_import_track(track: std.json.Value) -> std.json.Value fails { 
     antra.jsonutil.finish(move o)
 }
 pub fn import_playlist_json(content: [u8]) -> std.json.Value fails { antra.errors.AppError } {
-    if content.len() > MAX_REQUEST_BYTES {
-        fail antra.errors.bad_request("request body is too large")
-    }
-    let parsed: std.json.Value = try {
-        std.json.Value.parse_bytes(content)?
-    } catch {
-        std.json.Bad { .. } => fail antra.errors.bad_request("playlist file must be valid JSON"),
-    }
-    if !parsed.is_object() {
-        fail antra.errors.bad_request("playlist file must be a JSON object")
-    }
+    if content.len() > MAX_REQUEST_BYTES { fail antra.errors.bad_request("request body is too large") }
+    let parsed: std.json.Value = try { std.json.Value.parse_bytes(content)? } catch { std.json.Bad { .. } => fail antra.errors.bad_request("playlist file must be valid JSON") }
+    if !parsed.is_object() { fail antra.errors.bad_request("playlist file must be a JSON object") }
     let name: str = optional_string(parsed, "name", "name")? ?? "Playlist"
     if name.trim().len() == 0u64 { name = "Playlist" }
     let tracks: buf<std.json.Value> = match field_opt(parsed, "tracks") {
@@ -910,6 +916,9 @@ test "multipart file parser extracts the named file part with quoted and unquote
     assert std.bytes.to_str(file.view_of())? == "{\"tracks\":[]}"
     let quoted: Vec<u8> = multipart_file(.Some("multipart/form-data; charset=utf-8; boundary=\"abc\""), std.bytes.of_str(body).view_of())?
     assert std.bytes.to_str(quoted.view_of())? == "{\"tracks\":[]}"
+    let tricky: str = "--abc\r\nContent-Disposition: form-data; name=\"file\"\r\n\r\n{\"x\":\"\r\n--abcX\"}\r\n--abc--"
+    let extracted: Vec<u8> = multipart_file(.Some("multipart/form-data; boundary=abc"), std.bytes.of_str(tricky).view_of())?
+    assert std.bytes.to_str(extracted.view_of())? == "{\"x\":\"\r\n--abcX\"}"
 }
 priv fn multipart_rejection_code(content_type: Option<str>, body: [u8]) -> str {
     let outcome: Result<Vec<u8>, antra.errors.AppError> = try { Result.Ok { value: multipart_file(content_type, body)? } } catch { error => Result.Err { error: error } }
@@ -920,10 +929,11 @@ test "multipart file parser rejects missing boundary malformed body and missing 
     assert multipart_rejection_code(.Some("application/json"), b"") == "bad_request"
     assert multipart_rejection_code(.Some("multipart/form-data"), b"") == "bad_request"
     assert multipart_rejection_code(.Some("multipart/form-data; boundary=abc"), b"nope") == "bad_request"
-    let no_file: str = "--abc\r\nContent-Disposition: form-data; name=\"other\"\r\n\r\nx\r\n--abc--\r\n"
-    assert multipart_rejection_code(.Some("multipart/form-data; boundary=abc"), std.bytes.of_str(no_file).view_of()) == "bad_request"
-    let truncated: str = "--abc\r\nContent-Disposition: form-data; name=\"file\"\r\n\r\n{}\r\n--abc"
-    assert multipart_rejection_code(.Some("multipart/form-data; boundary=abc"), std.bytes.of_str(truncated).view_of()) == "bad_request"
+    assert multipart_rejection_code(.Some("multipart/form-data; boundary=abc!"), b"") == "bad_request"
+    assert multipart_rejection_code(.Some("multipart/form-data; boundary=\"abc \""), b"") == "bad_request"
+    for body in ["--abc\r\nContent-Disposition: form-data; name=\"other\"\r\n\r\nx\r\n--abc--\r\n", "--abc\r\nContent-Disposition: form-data; name=\"file\"\r\n\r\n{}\r\n--abc", "preamble\r\n--abc\r\nContent-Disposition: form-data; name=\"file\"\r\n\r\n{}\r\n--abc--", "--abc\r\nContent-Disposition: form-data; name=\"file\"\r\n\r\n{}\r\n--abc\r\n", "--abc\r\nContent-Disposition: form-data; name=\"file\"\r\n\r\n{}\r\n--abc--x", "--abc--x"] {
+        assert multipart_rejection_code(.Some("multipart/form-data; boundary=abc"), std.bytes.of_str(body).view_of()) == "bad_request"
+    }
 }
 priv fn import_encoded(content: [u8]) -> str fails { antra.errors.AppError } {
     antra.jsonutil.encode(import_playlist_json(content)?)
@@ -937,6 +947,12 @@ test "import playlist preserves unicode and maps exported artist fallback" {
     assert import_encoded(b"{\"name\":\"Mix \\u4e13\\u8f91\",\"tracks\":[{\"title\":\"Caf\\u00e9 \\ud83d\\ude00\",\"artists\":[\"Bj\\u00f6rk\"],\"album\":\"\\u4e13\\u8f91\",\"isrc\":\"ISRC\",\"duration_ms\":42000,\"track_number\":1,\"disc_number\":2,\"release_date\":\"2024-01-01\",\"genres\":[\"Pop\",\"Jazz\"],\"composer\":\"Comp\",\"spotify_url\":\"https://example.test/x\"}]}")? == expected
     let fallback: str = "{\"name\":\"Mix\",\"track_count\":2,\"tracks\":[{\"title\":\"Song\",\"artists\":[\"Artist\"],\"album\":\"Album\",\"artist_string\":\"Artist\",\"isrc\":null,\"duration_ms\":1234,\"track_number\":null,\"disc_number\":null,\"release_date\":null,\"genres\":[],\"composer\":null,\"spotify_url\":null},{\"title\":\"Solo\",\"artists\":[\"Solo\"],\"album\":\"\",\"artist_string\":\"Solo\",\"isrc\":null,\"duration_ms\":null,\"track_number\":null,\"disc_number\":null,\"release_date\":null,\"genres\":[],\"composer\":null,\"spotify_url\":null}]}"
     assert import_encoded(b"{\"name\":\"Mix\",\"tracks\":[{\"title\":\"Song\",\"artist\":\"Artist\",\"album\":\"Album\",\"duration_ms\":1234,\"location\":\"/music/song.flac\"},{\"title\":\"Solo\",\"artists\":[],\"artist\":\"Solo\"}]}")? == fallback
+}
+test "import playlist ignores blank artists and falls back to artist" {
+    let filtered: str = import_encoded(b"{\"tracks\":[{\"title\":\"Song\",\"artists\":[\" \",\"Real\",\"\"],\"artist\":\"Fallback\"}]}")?
+    assert std.text.contains(filtered, "\"artists\":[\"Real\"]") && std.text.contains(filtered, "\"artist_string\":null")
+    let fallback: str = import_encoded(b"{\"tracks\":[{\"title\":\"Song\",\"artists\":[\"\",\"  \"],\"artist\":\"Fallback\"}]}")?
+    assert std.text.contains(fallback, "\"artists\":[\"Fallback\"]") && std.text.contains(fallback, "\"artist_string\":\"Fallback\"")
 }
 test "import playlist allows empty tracks and defaults missing name" {
     assert import_encoded(b"{\"name\":\"Empty\",\"tracks\":[]}")? == "{\"name\":\"Empty\",\"track_count\":0,\"tracks\":[]}"
