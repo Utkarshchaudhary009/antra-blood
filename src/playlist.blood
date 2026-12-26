@@ -614,54 +614,33 @@ pub fn confining_save_path(
     library_root: str,
 ) -> str needs { std.sys.Fs } fails { antra.errors.AppError } {
     let value: str = raw.trim()
-    if value.len() == 0u64 {
+    if value.len() == 0u64 || value.ends_with("/") {
         fail antra.errors.unsafe_request("save_path must name a file")
     }
-    if value.ends_with("/") {
-        fail antra.errors.unsafe_request("save_path must name a file")
-    }
-    for i in 0..value.len() {
-        let b: u8 = value.byte(i)
-        if b < 32u8 || b == 127u8 {
-            fail antra.errors.unsafe_request("save_path contains control characters")
+    let start: u64 = if value.starts_with("/") { 1u64 } else { 0u64 }
+    let rest: str = value[start..value.len()].clone()
+    for segment in rest.split("/") {
+        if segment.len() == 0u64 {
+            fail antra.errors.unsafe_request("save_path contains an empty segment")
         }
-        if b == 92u8 {
-            fail antra.errors.unsafe_request("save_path must use forward slashes")
+        if segment == "." || segment == ".." {
+            fail antra.errors.unsafe_request("save_path must not contain . or .. segments")
         }
-    }
-    let absolute: bool = value.starts_with("/")
-    let start: u64 = if absolute { 1u64 } else { 0u64 }
-    let segment_start: u64 = start
-    let i: u64 = start
-    while i < value.len() {
-        if value.byte(i) == 47u8 {
-            let segment: str = value[segment_start..i]
-            if segment.len() == 0u64 {
-                fail antra.errors.unsafe_request("save_path contains an empty segment")
+        for i in 0..segment.len() {
+            let b: u8 = segment.byte(i)
+            if b < 32u8 || b == 127u8 {
+                fail antra.errors.unsafe_request("save_path contains control characters")
             }
-            if segment == "." || segment == ".." {
-                fail antra.errors.unsafe_request("save_path must not contain . or .. segments")
+            if b == 92u8 {
+                fail antra.errors.unsafe_request("save_path must use forward slashes")
             }
-            segment_start = i + 1u64
         }
-        i = i + 1u64
-    }
-    let last: str = value[segment_start..value.len()]
-    if last.len() == 0u64 {
-        fail antra.errors.unsafe_request("save_path contains an empty segment")
-    }
-    if last == "." || last == ".." {
-        fail antra.errors.unsafe_request("save_path must not contain . or .. segments")
     }
     let root: str = library_root.trim()
     if root.len() == 0u64 {
         fail antra.errors.unsafe_request("library root is not configured")
     }
-    let candidate_raw: str = if absolute {
-        value.clone()
-    } else {
-        std.path.join(root, value)
-    }
+    let candidate_raw: str = if value.starts_with("/") { value.clone() } else { std.path.join(root, value) }
     let root_resolved: str = try {
         std.sys.Fs.resolve(root)?
     } catch {
@@ -672,11 +651,7 @@ pub fn confining_save_path(
     } catch {
         std.sys.IoError { .. } => fail antra.errors.unsafe_request("save_path must stay inside the library root"),
     }
-    let prefix: str = if root_resolved.ends_with("/") {
-        root_resolved.clone()
-    } else {
-        "${root_resolved}/"
-    }
+    let prefix: str = if root_resolved.ends_with("/") { root_resolved.clone() } else { "${root_resolved}/" }
     if candidate_resolved.len() <= prefix.len() || !candidate_resolved.starts_with(prefix) {
         fail antra.errors.unsafe_request("save_path must stay inside the library root")
     }
@@ -855,15 +830,8 @@ test "export summary reports deterministic columns and bytes for every format" {
 }
 
 priv fn path_rejection_code(raw: str, root: str) -> str needs { std.sys.Fs } {
-    let outcome: Result<str, antra.errors.AppError> = try {
-        Result.Ok { value: confining_save_path(raw, root)? }
-    } catch {
-        error => Result.Err { error: error },
-    }
-    match outcome {
-        .Ok { .. } => "",
-        .Err { error } => error.code.clone(),
-    }
+    let outcome: Result<str, antra.errors.AppError> = try { Result.Ok { value: confining_save_path(raw, root)? } } catch { error => Result.Err { error: error } }
+    match outcome { .Ok { .. } => "", .Err { error } => error.code.clone() }
 }
 
 test "confining save path accepts relative absolute and nested paths inside library root" {
@@ -882,19 +850,9 @@ test "confining save path rejects traversal separators escapes and control bytes
         std.sys.Fs.make_dir_all("/library/sub")?
         std.sys.Fs.make_dir_all("/outside")?
         std.sys.Fs.symlink("/outside", "/library/escape")?
-        assert path_rejection_code("", "/library") == "unsafe_request"
-        assert path_rejection_code("   ", "/library") == "unsafe_request"
-        assert path_rejection_code("../outside.csv", "/library") == "unsafe_request"
-        assert path_rejection_code("sub/../outside.csv", "/library") == "unsafe_request"
-        assert path_rejection_code("./out.csv", "/library") == "unsafe_request"
-        assert path_rejection_code("/library/../outside.csv", "/library") == "unsafe_request"
-        assert path_rejection_code("/outside/out.csv", "/library") == "unsafe_request"
-        assert path_rejection_code("/library-evil/out.csv", "/library") == "unsafe_request"
-        assert path_rejection_code("/library", "/library") == "unsafe_request"
-        assert path_rejection_code("sub/", "/library") == "unsafe_request"
-        assert path_rejection_code("sub//out.csv", "/library") == "unsafe_request"
-        assert path_rejection_code("dir\\out.csv", "/library") == "unsafe_request"
-        assert path_rejection_code("escape/out.csv", "/library") == "unsafe_request"
+        for raw in ["", "   ", "../outside.csv", "sub/../outside.csv", "./out.csv", "/library/../outside.csv", "/outside/out.csv", "/library-evil/out.csv", "/library", "sub/", "sub//out.csv", "dir\\out.csv", "escape/out.csv"] {
+            assert path_rejection_code(raw, "/library") == "unsafe_request"
+        }
         let control: str = "out"
         control.push_scalar(1u32)
         control.push(".csv")
