@@ -460,6 +460,13 @@ pub fn get_job(manager: JobManager, id: str) -> Option<Job> needs { std.sys.Fs }
     }
 }
 
+pub fn get_value(manager: JobManager, id: str, now_ns: i64) -> Option<std.json.Value> needs { std.sys.Fs } {
+    match get_job(manager, id) {
+        .Some(job) => .Some(public_value(job, now_ns)),
+        .None => .None,
+    }
+}
+
 pub fn status_str(status: JobStatus) -> str {
     match status {
         .Queued => "queued",
@@ -1920,6 +1927,49 @@ test "list value keeps creation order after persisted eviction" {
         assert antra.jsonutil.encode(list_value(manager, 6000000000i64))
             == "{\"count\":2,\"jobs\":[{\"id\":\"keptold1\",\"name\":\"middle\",\"status\":\"succeeded\",\"created_at\":3.0,\"started_at\":3.0,\"finished_at\":4.0,\"duration_seconds\":1.0,\"result\":2,\"error\":null},{\"id\":\"keptnew1\",\"name\":\"new\",\"status\":\"failed\",\"created_at\":4.0,\"started_at\":4.0,\"finished_at\":5.0,\"duration_seconds\":1.0,\"result\":null,\"error\":\"no\"}]}"
         release_manager(move manager)
+    }
+}
+
+test "get value returns public job JSON for memory and snapshot-only jobs" {
+    provide { std.sys.Clock.Fixed, std.sys.MemFs } {
+        let manager = new_manager(1u64, 10u64)
+        let job: Job = match submit(
+            manager,
+            "memory",
+            || -> std.Result<std.json.Value, str> {
+                Result.Ok { value: std.json.Value.from_i64(3i64) }
+            },
+        ) {
+            .Ok(value) => value,
+            .Err(_) => failed_placeholder(),
+        }
+        match get_value(manager, job.id, 5000000000i64) {
+            .Some(value) => assert antra.jsonutil.encode(value)
+                == antra.jsonutil.encode(public_value(job, 5000000000i64)),
+            .None => assert false,
+        }
+        assert get_value(manager, "missing1", 5000000000i64) is .None
+        release_manager(move manager)
+
+        let snapshot_job: Job = Job {
+            id: "snapshot1",
+            name: "stored",
+            status: .Succeeded,
+            created_at_ns: 1000000000i64,
+            started_at_ns: .Some(1200000000i64),
+            finished_at_ns: .Some(2700000000i64),
+            result: std.json.Value.from_i64(9i64),
+            error: .None,
+            events: Vec.new<JobEvent>(),
+        }
+        assert write_snapshot("/getjobs", snapshot_job)
+        let persistent = new_persistent_manager(1u64, 10u64, "/getjobs")
+        match get_value(persistent, "snapshot1", 5000000000i64) {
+            .Some(value) => assert antra.jsonutil.encode(value)
+                == "{\"id\":\"snapshot1\",\"name\":\"stored\",\"status\":\"succeeded\",\"created_at\":1.0,\"started_at\":1.2,\"finished_at\":2.7,\"duration_seconds\":1.5,\"result\":9,\"error\":null}",
+            .None => assert false,
+        }
+        release_manager(move persistent)
     }
 }
 
