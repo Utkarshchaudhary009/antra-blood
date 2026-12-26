@@ -288,10 +288,11 @@ Mandatory gate for every phase PR:
     `{artist, album, canonical, duplicates}` (sizes live on `/library/cleanup/candidates`),
     repeated request stability, empty root behavior, and root confinement error.
 
-- [ ] P34: Duplicate song scan.
+- [x] P34: Duplicate song scan.
   - Scope: `GET /api/v1/library/duplicates/songs` deterministic duplicate audio report (keyed by
-    metadata/signature as defined in Antra) with sizes and paths. Files: `src/library.blood`,
-    `src/app.blood`.
+    metadata/signature as defined in Antra) matching Antra v2.0.0 `{identity, title, artist,
+    canonical, duplicates}` (sizes live on `/library/cleanup/candidates`). Files:
+    `src/library.blood`, `src/app.blood`.
   - Verify: fixture tree golden JSON for duplicates, non-duplicates, nested dirs, and unreadable
     file handling; second call yields identical bytes.
 
