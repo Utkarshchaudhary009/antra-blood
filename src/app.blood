@@ -819,6 +819,16 @@ priv fn handle_playlist_import(req: http.Request, request_id: str) -> http.Respo
     http.Response.json(200u16, parsed)
 }
 
+priv fn handle_job_get(jobs: antra.jobs.JobManager, id: str, request_id: str) -> http.Response needs { std.sys.Clock, std.sys.Fs } {
+    if !antra.jobs.safe_job_id(id) {
+        return error_response_with_id(antra.errors.bad_request("job_id must be 1-128 alphanumeric characters"), request_id)
+    }
+    match antra.jobs.get_value(jobs, id, std.time.wall_ns()) {
+        .Some(value) => http.Response.json(200u16, value),
+        .None => error_response_with_id(antra.errors.not_found("job not found: ${id}"), request_id),
+    }
+}
+
 layer AntraApp: http.App needs { std.sys.Env, std.sys.Clock, std.sys.Fs } {
     let limiter: std.sync.Shared<std.sync.Mutex<RateLimiter>> =
         std.sync.Shared.new_mutex<RateLimiter>(rate_limiter_new(120i64))
@@ -835,6 +845,7 @@ layer AntraApp: http.App needs { std.sys.Env, std.sys.Clock, std.sys.Fs } {
         b.add(.Post, "/api/v1/playlists/export", 7u32)?
         b.add(.Post, "/api/v1/playlists/import", 8u32)?
         b.add(.Get, "/api/v1/jobs", 9u32)?
+        b.add(.Get, "/api/v1/jobs/{job_id}", 10u32)?
     }
 
     fn handle(mut req: http.Request) -> http.Response {
@@ -880,6 +891,7 @@ layer AntraApp: http.App needs { std.sys.Env, std.sys.Clock, std.sys.Fs } {
             7u32 => handle_playlist_export(req, settings, request_id),
             8u32 => handle_playlist_import(req, request_id),
             9u32 => http.Response.json(200u16, antra.jobs.list_value(jobs, std.time.wall_ns())),
+            10u32 => handle_job_get(jobs, req.param(0u64) ?? "", request_id),
             _ => error_response_with_id(antra.errors.not_found("route not found"), request_id),
         }
         response_with_context(req, move response, request_id, cors)
@@ -1373,5 +1385,60 @@ test "jobs list route serves configured persistent jobs in creation order" {
         assert resp.header("Content-Type") == .Some("application/json")
         assert resp.header(REQUEST_ID_HEADER) == .Some("jobs-list")
         assert response_text(resp) == "{\"count\":2,\"jobs\":[{\"id\":\"routeold1\",\"name\":\"older\",\"status\":\"succeeded\",\"created_at\":1.0,\"started_at\":1.0,\"finished_at\":2.0,\"duration_seconds\":1.0,\"result\":5,\"error\":null},{\"id\":\"routenew1\",\"name\":\"newer\",\"status\":\"failed\",\"created_at\":2.0,\"started_at\":2.0,\"finished_at\":3.0,\"duration_seconds\":1.0,\"result\":null,\"error\":\"failed route\"}]}"
+    }
+}
+
+test "jobs get route returns existing terminal and queued jobs and envelopes misses and bad ids" {
+    provide { std.sys.Env.Test, std.sys.Clock.Fixed, std.sys.MemFs, AntraApp } {
+        std.sys.Env.Test.set("ANTRA_ENGINE_PATH", "/missing-engine")
+        std.sys.Env.Test.set("ANTRA_JOBS_DIR", "/jobget")
+        std.sys.Fs.make_dir_all("/jobget")?
+        let queued: antra.jobs.Job = antra.jobs.Job {
+            id: "queuedjob1",
+            name: "waiting",
+            status: .Queued,
+            created_at_ns: 0i64,
+            started_at_ns: .None,
+            finished_at_ns: .None,
+            result: std.json.Value.Null,
+            error: .None,
+            events: Vec.new<antra.jobs.JobEvent>(),
+        }
+        let terminal: antra.jobs.Job = antra.jobs.Job {
+            id: "snapjob1",
+            name: "stored",
+            status: .Succeeded,
+            created_at_ns: 1000000000i64,
+            started_at_ns: .Some(1200000000i64),
+            finished_at_ns: .Some(2700000000i64),
+            result: std.json.Value.from_i64(9i64),
+            error: .None,
+            events: Vec.new<antra.jobs.JobEvent>(),
+        }
+        std.sys.Fs.write("/jobget/queuedjob1.json", std.bytes.of_str(antra.jobs.snapshot_json(queued)))?
+        std.sys.Fs.write("/jobget/snapjob1.json", std.bytes.of_str(antra.jobs.snapshot_json(terminal)))?
+
+        let queued_resp: http.Response = app_call(.Get, "/api/v1/jobs/queuedjob1", "X-Request-ID: job-queued\r\n")
+        assert queued_resp.status == 200u16
+        assert queued_resp.header("Content-Type") == .Some("application/json")
+        assert queued_resp.header(REQUEST_ID_HEADER) == .Some("job-queued")
+        assert response_text(queued_resp) == "{\"id\":\"queuedjob1\",\"name\":\"waiting\",\"status\":\"queued\",\"created_at\":0.0,\"started_at\":null,\"finished_at\":null,\"duration_seconds\":0.0,\"result\":null,\"error\":null}"
+
+        let ok: http.Response = app_call(.Get, "/api/v1/jobs/snapjob1", "X-Request-ID: job-get\r\nOrigin: https://client.example\r\n")
+        assert ok.status == 200u16
+        assert ok.header("Content-Type") == .Some("application/json")
+        assert ok.header(REQUEST_ID_HEADER) == .Some("job-get")
+        assert ok.header("Access-Control-Allow-Origin") == .Some("*")
+        assert response_text(ok) == "{\"id\":\"snapjob1\",\"name\":\"stored\",\"status\":\"succeeded\",\"created_at\":1.0,\"started_at\":1.2,\"finished_at\":2.7,\"duration_seconds\":1.5,\"result\":9,\"error\":null}"
+
+        let missing: http.Response = app_call(.Get, "/api/v1/jobs/missing1", "X-Request-ID: job-miss\r\n")
+        assert missing.status == 404u16
+        assert_error_headers(missing, "job-miss")
+        assert response_text(missing) == "{\"error\":{\"code\":\"not_found\",\"message\":\"job not found: missing1\",\"details\":null},\"request_id\":\"job-miss\"}"
+
+        let malformed: http.Response = app_call(.Get, "/api/v1/jobs/bad-id", "X-Request-ID: job-bad\r\n")
+        assert malformed.status == 400u16
+        assert_error_headers(malformed, "job-bad")
+        assert response_text(malformed) == "{\"error\":{\"code\":\"bad_request\",\"message\":\"job_id must be 1-128 alphanumeric characters\",\"details\":null},\"request_id\":\"job-bad\"}"
     }
 }

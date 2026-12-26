@@ -259,7 +259,7 @@ Mandatory gate for every phase PR:
   - Verify: exact JSON shape for empty list, multiple jobs with different statuses, and ordering
     after eviction; rate limit and request id present.
 
-- [ ] P30: Get job route.
+- [x] P30: Get job route.
   - Scope: `GET /api/v1/jobs/{job_id}` returning full job status object, 404 envelope for unknown
     id, and validation for malformed ids. Files: `src/jobs.blood`, `src/app.blood`.
   - Verify: tests for existing job, terminal job, missing id, non-alphanumeric id, and snapshot-only
