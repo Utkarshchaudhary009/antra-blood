@@ -938,6 +938,25 @@ priv fn handle_duplicate_songs(
     http.Response.json(200u16, antra.library.duplicate_songs_value(resolved, groups))
 }
 
+priv fn handle_cleanup_candidates(
+    req: http.Request,
+    settings: antra.config.Settings,
+    request_id: str,
+) -> http.Response needs { std.sys.Env, std.sys.Fs } {
+    let requested: Option<str> = try {
+        query_param(req.query(), "root")?
+    } catch {
+        error => return error_response_with_id(error, request_id),
+    }
+    let resolved: str = try {
+        antra.library.resolve_library_root(settings, requested)?
+    } catch {
+        error => return error_response_with_id(error, request_id),
+    }
+    let candidates: Vec<antra.library.CleanupCandidate> = antra.library.find_cleanup_candidates(resolved)
+    http.Response.json(200u16, antra.library.cleanup_candidates_value(resolved, candidates))
+}
+
 priv fn handle_job_events(jobs: antra.jobs.JobManager, id: str, request_id: str) -> http.Response needs { std.sys.Fs } {
     if !antra.jobs.safe_job_id(id) {
         return error_response_with_id(antra.errors.bad_request("job_id must be 1-128 alphanumeric characters"), request_id)
@@ -971,6 +990,7 @@ layer AntraApp: http.App needs { std.sys.Env, std.sys.Clock, std.sys.Fs } {
         b.add(.Get, "/api/v1/jobs/{job_id}/events", 11u32)?
         b.add(.Get, "/api/v1/library/duplicates/albums", 12u32)?
         b.add(.Get, "/api/v1/library/duplicates/songs", 13u32)?
+        b.add(.Get, "/api/v1/library/cleanup/candidates", 14u32)?
     }
 
     fn handle(mut req: http.Request) -> http.Response {
@@ -1020,6 +1040,7 @@ layer AntraApp: http.App needs { std.sys.Env, std.sys.Clock, std.sys.Fs } {
             11u32 => handle_job_events(jobs, req.param(0u64) ?? "", request_id),
             12u32 => handle_duplicate_albums(req, settings, request_id),
             13u32 => handle_duplicate_songs(req, settings, request_id),
+            14u32 => handle_cleanup_candidates(req, settings, request_id),
             _ => error_response_with_id(antra.errors.not_found("route not found"), request_id),
         }
         response_with_context(req, move response, request_id, cors)
@@ -1725,6 +1746,41 @@ test "duplicate songs route returns deterministic groups empty root and confinem
         let escape: http.Response = app_call(.Get, "/api/v1/library/duplicates/songs?root=..%2Flib-evil", "X-Request-ID: sng-esc\r\n")
         assert escape.status == 400u16
         assert_error_headers(escape, "sng-esc")
+        assert response_text(escape).contains("\"code\":\"unsafe_request\"")
+    }
+}
+
+test "cleanup candidates route returns sorted candidates empty root and confinement errors" {
+    provide { std.sys.Env.Test, std.sys.Clock.Fixed, std.sys.MemFs, AntraApp } {
+        std.sys.Env.Test.set("HOME", "/home/tester")
+        std.sys.Env.Test.set("ANTRA_ENGINE_PATH", "/missing-engine")
+        std.sys.Env.Test.set("ANTRA_LIBRARY_ROOT", "/lib")
+        std.sys.Env.Test.set("ANTRA_API_RATE_LIMIT", "10")
+        std.sys.Fs.make_dir_all("/lib/sub/.pytest_cache")?
+        std.sys.Fs.make_dir_all("/lib/empty")?
+        std.sys.Fs.make_dir_all("/lib-evil")?
+        std.sys.Fs.write("/lib/antra.log", std.bytes.of_str("abcd"))?
+        std.sys.Fs.write("/lib/sub/.pytest_cache/data", std.bytes.of_str("123456"))?
+        std.sys.Fs.write("/lib/sub/temp.tmp", std.bytes.of_str("xy"))?
+
+        let first: http.Response = app_call(.Get, "/api/v1/library/cleanup/candidates", "X-Request-ID: cln-1\r\n")
+        assert first.status == 200u16
+        assert first.header("Content-Type") == .Some("application/json")
+        assert first.header(REQUEST_ID_HEADER) == .Some("cln-1")
+        let expected: str = "{\"root\":\"/lib\",\"count\":3,\"candidates\":[{\"path\":\"/lib/antra.log\",\"kind\":\"file\",\"size_bytes\":4},{\"path\":\"/lib/sub/.pytest_cache\",\"kind\":\"dir\",\"size_bytes\":6},{\"path\":\"/lib/sub/temp.tmp\",\"kind\":\"file\",\"size_bytes\":2}]}"
+        assert response_text(first) == expected
+
+        let second: http.Response = app_call(.Get, "/api/v1/library/cleanup/candidates", "X-Request-ID: cln-2\r\n")
+        assert second.status == 200u16
+        assert response_text(second) == expected
+
+        let empty: http.Response = app_call(.Get, "/api/v1/library/cleanup/candidates?root=empty", "X-Request-ID: cln-empty\r\n")
+        assert empty.status == 200u16
+        assert response_text(empty) == "{\"root\":\"/lib/empty\",\"count\":0,\"candidates\":[]}"
+
+        let escape: http.Response = app_call(.Get, "/api/v1/library/cleanup/candidates?root=..%2Flib-evil", "X-Request-ID: cln-esc\r\n")
+        assert escape.status == 400u16
+        assert_error_headers(escape, "cln-esc")
         assert response_text(escape).contains("\"code\":\"unsafe_request\"")
     }
 }
