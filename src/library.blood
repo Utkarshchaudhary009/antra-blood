@@ -869,10 +869,23 @@ priv fn parse_id3_tags(data: [u8]) -> TagFields {
     }
     let version: u8 = data[3u64]
     if version != 3u8 && version != 4u8 { return tags }
+    let flags: u8 = data[5u64]
     let tag_size: u64 = read_syncsafe(data, 6u64)
     let end: u64 = 10u64 + tag_size
     if end > data.len() { end = data.len() }
     let pos: u64 = 10u64
+    if (flags & 0x40u8) != 0u8 {
+        if pos + 4u64 > end { return tags }
+        if version == 4u8 {
+            let ext_size: u64 = read_syncsafe(data, pos)
+            if ext_size < 6u64 || pos + ext_size > end { return tags }
+            pos = pos + ext_size
+        } else {
+            let ext_size: u64 = read_u32_be(data, pos)
+            if pos + 4u64 + ext_size > end { return tags }
+            pos = pos + 4u64 + ext_size
+        }
+    }
     while pos + 10u64 <= end {
         if data[pos] == 0u8 { break }
         let frame_id: str = std.text.from_utf8_lossy(data[pos..pos + 4u64])
@@ -1366,6 +1379,21 @@ test "id3 utf16 decoding and nested album fallback resolve duplicates accurately
         utf16_be.push(ch)
     }
     assert decode_id3_text(utf16_be.view_of()) == .Some("OK")
+
+    let ext_id3: Vec<u8> = Vec.new<u8>()
+    ext_id3.push(73u8)
+    ext_id3.push(68u8)
+    ext_id3.push(51u8)
+    ext_id3.push(3u8)
+    ext_id3.push(0u8)
+    ext_id3.push(0x40u8)
+    let ext_body: Vec<u8> = Vec.new<u8>()
+    push_u32_be(mut ext_body, 6u64)
+    for _i in 0..6 { ext_body.push(0u8) }
+    push_id3_frame(mut ext_body, "TIT2", "AfterExt")
+    push_syncsafe(mut ext_id3, ext_body.len())
+    for b in ext_body { ext_id3.push(b) }
+    assert parse_id3_tags(ext_id3.view_of()).title == .Some("AfterExt")
 
     let pair: (str, str) = albums_fallback_pair("/music/Albums/Band/Record (2022)/CD1/01 - Track.flac")
     assert pair.0 == "Band"
