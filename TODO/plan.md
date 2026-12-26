@@ -229,7 +229,7 @@ Mandatory gate for every phase PR:
 
 ### M4 — Jobs
 
-- [ ] P26: Job model and public representation.
+- [x] P26: Job model and public representation.
   - Scope: job fields (`id`, `name`, `status`, timestamps, duration seconds rounded to 3 decimals,
     result, error), terminal status set, and snapshot serialization. Files: `src/jobs.blood`.
   - Verify: unit tests for queued/running/succeeded/failed public JSON exact keys, duration

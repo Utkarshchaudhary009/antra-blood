@@ -1,0 +1,264 @@
+namespace antra.jobs
+
+@derive(Copy, Eq)
+pub enum JobStatus {
+    Queued,
+    Running,
+    Succeeded,
+    Failed,
+}
+
+pub struct JobEvent {
+    pub kind: str
+    pub status: JobStatus
+    pub at_ns: i64,
+}
+
+pub struct Job {
+    pub id: str
+    pub name: str
+    pub status: JobStatus
+    pub created_at_ns: i64
+    pub started_at_ns: Option<i64>
+    pub finished_at_ns: Option<i64>
+    pub result: std.json.Value
+    pub error: Option<str>
+    pub events: Vec<JobEvent>,
+}
+
+pub fn status_str(status: JobStatus) -> str {
+    match status {
+        .Queued => "queued",
+        .Running => "running",
+        .Succeeded => "succeeded",
+        .Failed => "failed",
+    }
+}
+
+pub fn status_is_terminal(status: JobStatus) -> bool {
+    match status {
+        .Succeeded | .Failed => true,
+        .Queued | .Running => false,
+    }
+}
+
+priv fn ns_to_seconds(ns: i64) -> f64 {
+    ns.to_f64() / 1000000000.0
+}
+
+priv fn rounded_duration_ms(start_ns: i64, end_ns: i64) -> i64 {
+    if end_ns <= start_ns { return 0i64 }
+    let delta: i64 = end_ns - start_ns
+    let whole_ms: i64 = delta / 1000000i64
+    let remainder: i64 = delta % 1000000i64
+    if remainder >= 500000i64 { whole_ms + 1i64 } else { whole_ms }
+}
+
+pub fn duration_seconds(job: Job, now_ns: i64) -> f64 {
+    let start_ns: i64 = match job.started_at_ns {
+        .Some(value) => value,
+        .None => job.created_at_ns,
+    }
+    let end_ns: i64 = match job.finished_at_ns {
+        .Some(value) => value,
+        .None => now_ns,
+    }
+    let ms: i64 = rounded_duration_ms(start_ns, end_ns)
+    ms.to_f64() / 1000.0
+}
+
+pub fn public_value(job: Job, now_ns: i64) -> std.json.Value {
+    let o: std.json.ObjectBuilder = antra.jsonutil.obj()
+    antra.jsonutil.put_str(mut o, "id", job.id)
+    antra.jsonutil.put_str(mut o, "name", job.name)
+    antra.jsonutil.put_str(mut o, "status", status_str(job.status))
+    antra.jsonutil.put_value(mut o, "created_at", std.json.Value.from_f64(ns_to_seconds(job.created_at_ns)))
+    match job.started_at_ns {
+        .Some(value) => antra.jsonutil.put_value(mut o, "started_at", std.json.Value.from_f64(ns_to_seconds(value))),
+        .None => antra.jsonutil.put_null(mut o, "started_at"),
+    }
+    match job.finished_at_ns {
+        .Some(value) => antra.jsonutil.put_value(mut o, "finished_at", std.json.Value.from_f64(ns_to_seconds(value))),
+        .None => antra.jsonutil.put_null(mut o, "finished_at"),
+    }
+    antra.jsonutil.put_value(mut o, "duration_seconds", std.json.Value.from_f64(duration_seconds(job, now_ns)))
+    antra.jsonutil.put_value(mut o, "result", job.result)
+    match job.error {
+        .Some(message) => antra.jsonutil.put_str(mut o, "error", message),
+        .None => antra.jsonutil.put_null(mut o, "error"),
+    }
+    antra.jsonutil.finish(move o)
+}
+
+priv fn event_value(event: JobEvent) -> std.json.Value {
+    let e: std.json.ObjectBuilder = antra.jsonutil.obj()
+    antra.jsonutil.put_str(mut e, "type", event.kind)
+    antra.jsonutil.put_str(mut e, "status", status_str(event.status))
+    antra.jsonutil.put_i64(mut e, "at_ns", event.at_ns)
+    antra.jsonutil.finish(move e)
+}
+
+pub fn snapshot_value(job: Job) -> std.json.Value {
+    let o: std.json.ObjectBuilder = antra.jsonutil.obj()
+    antra.jsonutil.put_str(mut o, "id", job.id)
+    antra.jsonutil.put_str(mut o, "name", job.name)
+    antra.jsonutil.put_str(mut o, "status", status_str(job.status))
+    antra.jsonutil.put_i64(mut o, "created_at_ns", job.created_at_ns)
+    match job.started_at_ns {
+        .Some(value) => antra.jsonutil.put_i64(mut o, "started_at_ns", value),
+        .None => antra.jsonutil.put_null(mut o, "started_at_ns"),
+    }
+    match job.finished_at_ns {
+        .Some(value) => antra.jsonutil.put_i64(mut o, "finished_at_ns", value),
+        .None => antra.jsonutil.put_null(mut o, "finished_at_ns"),
+    }
+    antra.jsonutil.put_value(mut o, "result", job.result)
+    match job.error {
+        .Some(message) => antra.jsonutil.put_str(mut o, "error", message),
+        .None => antra.jsonutil.put_null(mut o, "error"),
+    }
+    let items: buf<std.json.Value> = antra.jsonutil.arr()
+    for event in job.events {
+        antra.jsonutil.push_value(mut items, event_value(event))
+    }
+    antra.jsonutil.put_value(mut o, "events", antra.jsonutil.list(move items))
+    antra.jsonutil.finish(move o)
+}
+
+pub fn snapshot_json(job: Job) -> str {
+    antra.jsonutil.encode(snapshot_value(job))
+}
+
+test "public JSON has exact keys for queued running succeeded and failed jobs" {
+    let queued: Job = Job {
+        id: "job-1",
+        name: "sync",
+        status: .Queued,
+        created_at_ns: 1000000000i64,
+        started_at_ns: .None,
+        finished_at_ns: .None,
+        result: std.json.Value.Null,
+        error: .None,
+        events: Vec.new<JobEvent>(),
+    }
+    assert antra.jsonutil.encode(public_value(queued, 1750000000i64))
+        == "{\"id\":\"job-1\",\"name\":\"sync\",\"status\":\"queued\",\"created_at\":1.0,\"started_at\":null,\"finished_at\":null,\"duration_seconds\":0.75,\"result\":null,\"error\":null}"
+
+    let running: Job = Job {
+        id: "job-2",
+        name: "scan",
+        status: .Running,
+        created_at_ns: 1000000000i64,
+        started_at_ns: .Some(1250000000i64),
+        finished_at_ns: .None,
+        result: std.json.Value.Null,
+        error: .None,
+        events: Vec.new<JobEvent>(),
+    }
+    assert antra.jsonutil.encode(public_value(running, 2250000000i64))
+        == "{\"id\":\"job-2\",\"name\":\"scan\",\"status\":\"running\",\"created_at\":1.0,\"started_at\":1.25,\"finished_at\":null,\"duration_seconds\":1.0,\"result\":null,\"error\":null}"
+
+    let succeeded: Job = Job {
+        id: "job-3",
+        name: "write",
+        status: .Succeeded,
+        created_at_ns: 1000000000i64,
+        started_at_ns: .Some(1500000000i64),
+        finished_at_ns: .Some(2500000000i64),
+        result: std.json.Value.from_i64(42i64),
+        error: .None,
+        events: Vec.new<JobEvent>(),
+    }
+    assert antra.jsonutil.encode(public_value(succeeded, 9990000000i64))
+        == "{\"id\":\"job-3\",\"name\":\"write\",\"status\":\"succeeded\",\"created_at\":1.0,\"started_at\":1.5,\"finished_at\":2.5,\"duration_seconds\":1.0,\"result\":42,\"error\":null}"
+
+    let failed: Job = Job {
+        id: "job-4",
+        name: "cleanup",
+        status: .Failed,
+        created_at_ns: 1000000000i64,
+        started_at_ns: .Some(2000000000i64),
+        finished_at_ns: .Some(2000000000i64),
+        result: std.json.Value.Null,
+        error: .Some("boom"),
+        events: Vec.new<JobEvent>(),
+    }
+    assert antra.jsonutil.encode(public_value(failed, 9990000000i64))
+        == "{\"id\":\"job-4\",\"name\":\"cleanup\",\"status\":\"failed\",\"created_at\":1.0,\"started_at\":2.0,\"finished_at\":2.0,\"duration_seconds\":0.0,\"result\":null,\"error\":\"boom\"}"
+}
+
+test "duration rounds to three decimals using injected timestamps" {
+    let rounded_up: Job = Job {
+        id: "job-round",
+        name: "round",
+        status: .Running,
+        created_at_ns: 1000000000i64,
+        started_at_ns: .Some(1100000000i64),
+        finished_at_ns: .None,
+        result: std.json.Value.Null,
+        error: .None,
+        events: Vec.new<JobEvent>(),
+    }
+    assert duration_seconds(rounded_up, 2334567891i64) == 1.235
+
+    let rounded_down: Job = Job {
+        id: "job-round-2",
+        name: "round",
+        status: .Running,
+        created_at_ns: 1000000000i64,
+        started_at_ns: .Some(1100000000i64),
+        finished_at_ns: .None,
+        result: std.json.Value.Null,
+        error: .None,
+        events: Vec.new<JobEvent>(),
+    }
+    assert duration_seconds(rounded_down, 2334499999i64) == 1.234
+    assert duration_seconds(rounded_down, 1000000000i64) == 0.0
+}
+
+test "terminal predicate covers only succeeded and failed" {
+    assert !status_is_terminal(.Queued)
+    assert !status_is_terminal(.Running)
+    assert status_is_terminal(.Succeeded)
+    assert status_is_terminal(.Failed)
+    assert status_str(.Queued) == "queued"
+    assert status_str(.Running) == "running"
+    assert status_str(.Succeeded) == "succeeded"
+    assert status_str(.Failed) == "failed"
+}
+
+test "snapshot serialization preserves exact timestamps events result and error" {
+    let events: Vec<JobEvent> = Vec.new<JobEvent>()
+    events.push(JobEvent { kind: "queued", status: .Queued, at_ns: 1000000001i64 })
+    events.push(JobEvent { kind: "finished", status: .Failed, at_ns: 2500000002i64 })
+    let job: Job = Job {
+        id: "job-snap",
+        name: "snapshot",
+        status: .Failed,
+        created_at_ns: 1000000001i64,
+        started_at_ns: .Some(1500000001i64),
+        finished_at_ns: .Some(2500000002i64),
+        result: std.json.Value.from_i64(7i64),
+        error: .Some("failed hard"),
+        events: events,
+    }
+    let encoded: str = snapshot_json(job)
+    let parsed: std.json.Value = std.json.Value.parse(encoded)?
+    assert parsed.len() == 9u64
+    assert (parsed.get("id")?.as_str() ?? "") == "job-snap"
+    assert (parsed.get("name")?.as_str() ?? "") == "snapshot"
+    assert (parsed.get("status")?.as_str() ?? "") == "failed"
+    assert (parsed.get("created_at_ns")?.as_i64() ?? 0i64) == 1000000001i64
+    assert (parsed.get("started_at_ns")?.as_i64() ?? 0i64) == 1500000001i64
+    assert (parsed.get("finished_at_ns")?.as_i64() ?? 0i64) == 2500000002i64
+    assert (parsed.get("result")?.as_i64() ?? 0i64) == 7i64
+    assert (parsed.get("error")?.as_str() ?? "") == "failed hard"
+    let stored_events: std.json.Value = parsed.get("events")?
+    assert stored_events.len() == 2u64
+    assert (stored_events.at(0u64)?.get("type")?.as_str() ?? "") == "queued"
+    assert (stored_events.at(0u64)?.get("status")?.as_str() ?? "") == "queued"
+    assert (stored_events.at(0u64)?.get("at_ns")?.as_i64() ?? 0i64) == 1000000001i64
+    assert (stored_events.at(1u64)?.get("type")?.as_str() ?? "") == "finished"
+    assert (stored_events.at(1u64)?.get("status")?.as_str() ?? "") == "failed"
+    assert (stored_events.at(1u64)?.get("at_ns")?.as_i64() ?? 0i64) == 2500000002i64
+}
