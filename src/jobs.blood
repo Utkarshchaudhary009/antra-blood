@@ -409,6 +409,15 @@ pub fn list_jobs(manager: JobManager) -> Vec<Job> needs { std.sys.Fs } {
 
 pub fn list_value(manager: JobManager, now_ns: i64) -> std.json.Value needs { std.sys.Fs } {
     let jobs: Vec<Job> = list_jobs(manager)
+    jobs.sort_by { a, b =>
+        if a.created_at_ns < b.created_at_ns {
+            std.Ordering.Less
+        } else if a.created_at_ns > b.created_at_ns {
+            std.Ordering.Greater
+        } else {
+            std.text.cmp(a.id, b.id)
+        }
+    }
     let count: u64 = jobs.len()
     let items: buf<std.json.Value> = antra.jsonutil.arr()
     for job in jobs {
