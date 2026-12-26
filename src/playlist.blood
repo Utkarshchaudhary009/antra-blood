@@ -405,6 +405,98 @@ pub fn m3u8_content(request: PlaylistExportRequest) -> str {
     m3u8_from_tracks(request.tracks, request.audio_extension, request.playlist_title)
 }
 
+fn xml_clean(value: str) -> str {
+    let out: str = ""
+    for c in value.chars() {
+        let cp: u32 = c
+        let valid: bool = cp == 9u32
+            || cp == 10u32
+            || cp == 13u32
+            || (cp >= 32u32 && cp <= 0xD7FFu32)
+            || (cp >= 0xE000u32 && cp <= 0xFFFDu32)
+            || (cp >= 0x10000u32 && cp <= 0x10FFFFu32)
+        if valid { out.push_scalar(cp) }
+    }
+    out
+}
+
+fn xml_escape(value: str) -> str {
+    xml_clean(value)
+        .replace("&", "&amp;")
+        .replace("<", "&lt;")
+        .replace(">", "&gt;")
+        .replace("\"", "&quot;")
+        .replace("'", "&apos;")
+}
+
+pub fn xspf_from_tracks(
+    tracks: buf<std.json.Value>,
+    audio_extension: str,
+    playlist_title: Option<str>,
+) -> str {
+    let title: str = match non_empty(playlist_title) {
+        .Some(value) => value,
+        .None => "Playlist",
+    }
+    let out: str = "<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n<playlist version=\"1\" xmlns=\"http://xspf.org/ns/0/\">\n  <title>"
+    out.push(xml_escape(title))
+    out.push("</title>\n  <trackList>\n")
+    for i in 0..std.buf.len(tracks) {
+        let track: std.json.Value = std.buf.get(tracks, i)
+        let fields: CommonTrackFields = track_common_fields(track, audio_extension)
+        out.push("    <track>\n      <location>")
+        out.push(xml_escape(fields.location))
+        out.push("</location>\n      <title>")
+        out.push(xml_escape(fields.title))
+        out.push("</title>\n      <creator>")
+        out.push(xml_escape(fields.artist))
+        out.push("</creator>\n")
+        match fields.duration_ms {
+            .Some(value) if value >= 0i64 => {
+                out.push("      <duration>")
+                out.push("${value}")
+                out.push("</duration>\n")
+            },
+            _ => (),
+        }
+        out.push("    </track>\n")
+    }
+    out.push("  </trackList>\n</playlist>\n")
+    out
+}
+
+pub fn xspf_content(request: PlaylistExportRequest) -> str {
+    xspf_from_tracks(request.tracks, request.audio_extension, request.playlist_title)
+}
+
+test "xspf exporter emits golden XML with escaped metadata and ordered tracks" {
+    let tracks: buf<std.json.Value> = antra.jsonutil.arr()
+    antra.jsonutil.push_value(mut tracks, std.json.Value.parse("{\"title\":\"Rock & <Roll> \\\"Live\\\" 'Now'\",\"artists\":[\"A & B\"],\"duration_ms\":123456,\"path\":\"/music/a&b.flac\"}")?)
+    antra.jsonutil.push_value(mut tracks, std.json.Value.parse("{\"title\":\"Second\",\"artist_string\":\"C\",\"url\":\"https://example.test/x?a=1&b=2\"}")?)
+    let expected: str = "<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n<playlist version=\"1\" xmlns=\"http://xspf.org/ns/0/\">\n  <title>Mix &amp; &lt;Match&gt;</title>\n  <trackList>\n    <track>\n      <location>/music/a&amp;b.flac</location>\n      <title>Rock &amp; &lt;Roll&gt; &quot;Live&quot; &apos;Now&apos;</title>\n      <creator>A &amp; B</creator>\n      <duration>123456</duration>\n    </track>\n    <track>\n      <location>https://example.test/x?a=1&amp;b=2</location>\n      <title>Second</title>\n      <creator>C</creator>\n    </track>\n  </trackList>\n</playlist>\n"
+    assert xspf_from_tracks(tracks, ".flac", .Some("Mix & <Match>")) == expected
+}
+
+test "xspf exporter emits a valid empty playlist with default title" {
+    let empty: buf<std.json.Value> = std.buf.new<std.json.Value>()
+    let expected: str = "<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n<playlist version=\"1\" xmlns=\"http://xspf.org/ns/0/\">\n  <title>Playlist</title>\n  <trackList>\n  </trackList>\n</playlist>\n"
+    assert xspf_from_tracks(empty, ".flac", .None) == expected
+    assert xspf_from_tracks(empty, ".flac", .Some("  ")) == expected
+}
+
+test "xspf exporter preserves unicode and strips invalid XML control characters" {
+    let tracks: buf<std.json.Value> = antra.jsonutil.arr()
+    antra.jsonutil.push_value(mut tracks, std.json.Value.parse("{\"title\":\"Caf\\u00e9\\u0001 \\ud83d\\ude00\",\"artist_string\":\"Bj\\u00f6rk\",\"album\":\"\\u4e13\\u8f91\",\"duration_ms\":-1,\"path\":\"/m\\u00fasica/caf\\u00e9.flac\"}")?)
+    let expected: str = "<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n<playlist version=\"1\" xmlns=\"http://xspf.org/ns/0/\">\n  <title>专辑</title>\n  <trackList>\n    <track>\n      <location>/música/café.flac</location>\n      <title>Café 😀</title>\n      <creator>Björk</creator>\n    </track>\n  </trackList>\n</playlist>\n"
+    assert xspf_from_tracks(tracks, ".flac", .Some("专辑")) == expected
+}
+
+test "xspf_content uses request extension defaults missing optional fields and preserves order" {
+    let request: PlaylistExportRequest = parse_export_request(b"{\"tracks\":[{\"title\":\"First\",\"artists\":[\"A\"]},{\"title\":\"Second\",\"artists\":[\"B\"],\"album\":\"Record\"}],\"format\":\"xspf\",\"audio_extension\":\"mp3\"}")?
+    let expected: str = "<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n<playlist version=\"1\" xmlns=\"http://xspf.org/ns/0/\">\n  <title>Playlist</title>\n  <trackList>\n    <track>\n      <location>A/First.mp3</location>\n      <title>First</title>\n      <creator>A</creator>\n    </track>\n    <track>\n      <location>B/Record/Second.mp3</location>\n      <title>Second</title>\n      <creator>B</creator>\n    </track>\n  </trackList>\n</playlist>\n"
+    assert xspf_content(request) == expected
+}
+
 test "m3u8 exporter emits golden bytes for local paths durations and playlist title" {
     let tracks: buf<std.json.Value> = antra.jsonutil.arr()
     antra.jsonutil.push_value(mut tracks, std.json.Value.parse("{\"title\":\"Song\",\"artists\":[\"Artist\"],\"duration_ms\":123456,\"path\":\"/music/song.flac\"}")?)
