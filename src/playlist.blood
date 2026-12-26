@@ -360,6 +360,93 @@ pub fn csv_content(request: PlaylistExportRequest) -> str {
     csv_from_tracks(request.tracks, request.audio_extension)
 }
 
+fn m3u8_escape(value: str) -> str {
+    let out: str = ""
+    for i in 0..value.len() {
+        let b: u8 = value.byte(i)
+        if b == '\r' || b == '\n' {
+            out.push(" ")
+        } else {
+            out.push(value[i..i + 1u64])
+        }
+    }
+    out
+}
+
+fn m3u8_duration(duration_ms: Option<i64>) -> str {
+    match duration_ms {
+        .Some(value) if value >= 0i64 => "${value / 1000i64}",
+        _ => "-1",
+    }
+}
+
+pub fn m3u8_from_tracks(
+    tracks: buf<std.json.Value>,
+    audio_extension: str,
+    playlist_title: Option<str>,
+) -> str {
+    let out: str = "#EXTM3U\n"
+    match playlist_title {
+        .Some(value) if value.trim().len() > 0u64 => {
+            out.push("#PLAYLIST:")
+            out.push(m3u8_escape(value))
+            out.push("\n")
+        },
+        _ => (),
+    }
+    for i in 0..std.buf.len(tracks) {
+        let track: std.json.Value = std.buf.get(tracks, i)
+        let fields: CommonTrackFields = track_common_fields(track, audio_extension)
+        out.push("#EXTINF:")
+        out.push(m3u8_duration(fields.duration_ms))
+        out.push(",")
+        out.push(m3u8_escape(fields.artist))
+        out.push(" - ")
+        out.push(m3u8_escape(fields.title))
+        out.push("\n")
+        out.push(m3u8_escape(fields.location))
+        out.push("\n")
+    }
+    out
+}
+
+pub fn m3u8_content(request: PlaylistExportRequest) -> str {
+    m3u8_from_tracks(request.tracks, request.audio_extension, request.playlist_title)
+}
+
+test "m3u8 exporter emits golden bytes for local paths durations and playlist title" {
+    let tracks: buf<std.json.Value> = antra.jsonutil.arr()
+    antra.jsonutil.push_value(mut tracks, std.json.Value.parse("{\"title\":\"Song\",\"artists\":[\"Artist\"],\"duration_ms\":123456,\"path\":\"/music/song.flac\"}")?)
+    antra.jsonutil.push_value(mut tracks, std.json.Value.parse("{\"title\":\"No Duration\",\"artists\":[\"Band\"]}")?)
+    antra.jsonutil.push_value(mut tracks, std.json.Value.parse("{\"title\":\"Short\",\"artists\":[\"Solo\"],\"duration_ms\":999,\"path\":\"/music/short.flac\"}")?)
+    antra.jsonutil.push_value(mut tracks, std.json.Value.parse("{\"title\":\"Negative\",\"artists\":[\"Solo\"],\"duration_ms\":-5,\"path\":\"/music/negative.flac\"}")?)
+    let expected: str = "#EXTM3U\n#PLAYLIST:Road Trip\n#EXTINF:123,Artist - Song\n/music/song.flac\n#EXTINF:-1,Band - No Duration\nBand/No Duration.flac\n#EXTINF:0,Solo - Short\n/music/short.flac\n#EXTINF:-1,Solo - Negative\n/music/negative.flac\n"
+    assert m3u8_from_tracks(tracks, ".flac", .Some("Road Trip")) == expected
+}
+
+test "m3u8 exporter preserves remote URLs and track order" {
+    let tracks: buf<std.json.Value> = antra.jsonutil.arr()
+    antra.jsonutil.push_value(mut tracks, std.json.Value.parse("{\"title\":\"First\",\"artists\":[\"A\",\"B\"],\"duration_ms\":0,\"url\":\"https://example.test/a.mp3\"}")?)
+    antra.jsonutil.push_value(mut tracks, std.json.Value.parse("{\"title\":\"Second\",\"artist_string\":\"C\",\"duration_ms\":1500,\"url\":\"https://example.test/b.mp3\"}")?)
+    let expected: str = "#EXTM3U\n#EXTINF:0,A, B - First\nhttps://example.test/a.mp3\n#EXTINF:1,C - Second\nhttps://example.test/b.mp3\n"
+    assert m3u8_from_tracks(tracks, ".flac", .None) == expected
+}
+
+test "m3u8 exporter escapes line breaks in metadata and location" {
+    let tracks: buf<std.json.Value> = antra.jsonutil.arr()
+    antra.jsonutil.push_value(mut tracks, std.json.Value.parse("{\"title\":\"Line1\\nLine2\",\"artists\":[\"Art\\r\\nBreak\"],\"duration_ms\":5000,\"path\":\"/music/a\\nb.flac\"}")?)
+    let expected: str = "#EXTM3U\n#PLAYLIST:Title  One Two\n#EXTINF:5,Art  Break - Line1 Line2\n/music/a b.flac\n"
+    assert m3u8_from_tracks(tracks, ".flac", .Some("Title\r\nOne\rTwo")) == expected
+}
+
+test "m3u8_content uses request extension title and order and handles empty tracks" {
+    let request: PlaylistExportRequest = parse_export_request(b"{\"tracks\":[{\"title\":\"First\",\"artists\":[\"A\"]},{\"title\":\"Second\",\"artists\":[\"B\"],\"album\":\"Record\"}],\"format\":\"m3u8\",\"playlist_title\":\"Mix\",\"audio_extension\":\"mp3\"}")?
+    let expected: str = "#EXTM3U\n#PLAYLIST:Mix\n#EXTINF:-1,A - First\nA/First.mp3\n#EXTINF:-1,B - Second\nB/Record/Second.mp3\n"
+    assert m3u8_content(request) == expected
+    let empty: buf<std.json.Value> = std.buf.new<std.json.Value>()
+    assert m3u8_from_tracks(empty, ".flac", .Some("")) == "#EXTM3U\n"
+}
+
 test "csv exporter emits only the deterministic header for an empty track list" {
     let empty: buf<std.json.Value> = std.buf.new<std.json.Value>()
     assert csv_from_tracks(empty, ".flac") == "title,artist,album,duration_ms,path\n"

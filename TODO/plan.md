@@ -188,7 +188,7 @@ Mandatory gate for every phase PR:
   - Verify: golden-byte tests with empty list, special characters, windows newlines, and unicode;
     parse-back or exact string assertions.
 
-- [ ] P21: M3U8 exporter.
+- [x] P21: M3U8 exporter.
   - Scope: `#EXTM3U` header, `#EXTINF` duration/title/artist formatting, path/URL lines with stable
     ordering and safe escaping. Files: `src/playlist.blood`.
   - Verify: golden-byte tests for local paths, remote URLs, missing duration defaults, and special
