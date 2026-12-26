@@ -235,7 +235,7 @@ Mandatory gate for every phase PR:
   - Verify: unit tests for queued/running/succeeded/failed public JSON exact keys, duration
     rounding with injected timestamps, and terminal predicate.
 
-- [ ] P27: Bounded job manager.
+- [x] P27: Bounded job manager.
   - Scope: in-process executor with worker limit, bounded retained history (default 200), FIFO
     eviction order, unique alphanumeric job ids, and failure capture. Files: `src/jobs.blood`.
   - Verify: tests for success/failure result recording, keep limit eviction, order preservation,

@@ -26,6 +26,255 @@ pub struct Job {
     pub events: Vec<JobEvent>,
 }
 
+pub const DEFAULT_KEEP: u64 = 200u64
+pub const DEFAULT_WORKERS: u64 = 4u64
+
+pub struct ManagerState {
+    jobs: Vec<Job>,
+    keep: u64,
+    seq: u64,
+    seed: u64,
+}
+
+pub struct JobManager {
+    state: std.sync.Shared<std.sync.Mutex<ManagerState>>,
+    workers: std.sync.Semaphore,
+}
+
+priv fn now_ns() -> i64 needs { std.sys.Clock } {
+    std.time.wall_ns()
+}
+
+priv fn fixed_hex(value: u64) -> str {
+    let out: str = ""
+    for i in 0..16u64 {
+        let shift: u64 = (15u64 - i) * 4u64
+        let digit: u64 = (value >> shift) & 15u64
+        if digit < 10u64 {
+            out.push_byte(48u8 + digit.to_u8())
+        } else {
+            out.push_byte(87u8 + digit.to_u8())
+        }
+    }
+    out
+}
+
+priv fn make_id(state: ManagerState) -> str {
+    "job${fixed_hex(state.seed)}${fixed_hex(state.seq)}"
+}
+
+priv fn find_index(state: ManagerState, id: str) -> Option<u64> {
+    for i in 0..state.jobs.len() {
+        match state.jobs.get_view(i) {
+            .Some(job) => if job.id == id { return .Some(i) },
+            .None => {},
+        }
+    }
+    .None
+}
+
+priv fn remove_oldest_terminal_locked(mut state: ManagerState) -> bool {
+    let oldest_terminal: Option<u64> = .None
+    for i in 0..state.jobs.len() {
+        match state.jobs.get_view(i) {
+            .Some(job) => {
+                if status_is_terminal(job.status) {
+                    oldest_terminal = .Some(i)
+                    break
+                }
+            },
+            .None => {},
+        }
+    }
+    match oldest_terminal {
+        .Some(index) => {
+            try {
+                let _: Job = state.jobs.remove(index)?
+                true
+            } catch {
+                std.NotFound { .. } => false,
+            }
+        },
+        .None => false,
+    }
+}
+
+pub fn new_manager(max_workers: u64, keep: u64) -> JobManager {
+    let workers: u64 = if max_workers == 0u64 { 1u64 } else { max_workers }
+    let cap: u64 = if keep == 0u64 { 1u64 } else { keep }
+    JobManager {
+        state: std.sync.Shared.new_mutex<ManagerState>(ManagerState {
+            jobs: Vec.new<Job>(),
+            keep: cap,
+            seq: 0u64,
+            seed: std.sync.next_unique_id(),
+        }),
+        workers: std.sync.Semaphore.new(workers),
+    }
+}
+
+pub fn default_manager() -> JobManager {
+    new_manager(DEFAULT_WORKERS, DEFAULT_KEEP)
+}
+
+pub fn release_manager(move manager: JobManager) {
+    std.sync.Shared.release_mutex(move manager.state)
+}
+
+priv fn create_queued(
+    manager: JobManager,
+    name: str,
+    created_ns: i64,
+) -> Option<str> {
+    std.sync.Shared.with_mutex<ManagerState, Option<str>>(
+        manager.state,
+        |mut state: ManagerState| -> Option<str> {
+            if state.jobs.len() >= state.keep {
+                if !remove_oldest_terminal_locked(mut state) {
+                    return .None
+                }
+            }
+            state.seq += 1u64
+            let job_id: str = make_id(state)
+            let events: Vec<JobEvent> = Vec.new<JobEvent>()
+            events.push(JobEvent { kind: "queued", status: .Queued, at_ns: created_ns })
+            let job: Job = Job {
+                id: job_id.clone(),
+                name: name.clone(),
+                status: .Queued,
+                created_at_ns: created_ns,
+                started_at_ns: .None,
+                finished_at_ns: .None,
+                result: std.json.Value.Null,
+                error: .None,
+                events: events,
+            }
+            state.jobs.push(job)
+            .Some(job_id)
+        },
+    )
+}
+
+priv fn mark_running(manager: JobManager, id: str, started_ns: i64) -> bool {
+    std.sync.Shared.with_mutex<ManagerState, bool>(
+        manager.state,
+        |mut state: ManagerState| -> bool {
+            match find_index(state, id) {
+                .Some(index) => {
+                    match state.jobs.get_cloned(index) {
+                        .Some(job_copy) => {
+                            let job: Job = job_copy
+                            job.status = .Running
+                            job.started_at_ns = .Some(started_ns)
+                            job.events.push(JobEvent {
+                                kind: "started",
+                                status: .Running,
+                                at_ns: started_ns,
+                            })
+                            try {
+                                let _: () = state.jobs.set(index, move job)?
+                                true
+                            } catch {
+                                std.NotFound { .. } => false,
+                            }
+                        },
+                        .None => false,
+                    }
+                },
+                .None => false,
+            }
+        },
+    )
+}
+
+pub fn submit(
+    manager: JobManager,
+    name: str,
+    work: () -> std.Result<std.json.Value, str>,
+) -> std.Result<Job, str> needs { std.sys.Clock } {
+    let created_ns: i64 = now_ns()
+    let id: str = match create_queued(manager, name, created_ns) {
+        .Some(job_id) => job_id,
+        .None => return Result.Err { error: "job manager saturated" },
+    }
+    std.sync.Semaphore.acquire(manager.workers, 1u64)
+    let started_ns: i64 = now_ns()
+    if !mark_running(manager, id, started_ns) {
+        std.sync.Semaphore.release(manager.workers, 1u64)
+        return Result.Err { error: "job disappeared before start" }
+    }
+    let outcome: std.Result<std.json.Value, str> = work()
+    let finished_ns: i64 = now_ns()
+    let updated: Option<Job> = std.sync.Shared.with_mutex<ManagerState, Option<Job>>(
+        manager.state,
+        |mut state: ManagerState| -> Option<Job> {
+            let maybe_index: Option<u64> = find_index(state, id)
+            match maybe_index {
+                .None => .None,
+                .Some(index) => {
+                    let maybe_copy: Option<Job> = state.jobs.get_cloned(index)
+                    match maybe_copy {
+                        .None => .None,
+                        .Some(copy) => {
+                            let job: Job = copy
+                            job.finished_at_ns = .Some(finished_ns)
+                            match outcome {
+                                .Ok(value) => {
+                                    job.status = .Succeeded
+                                    job.result = value
+                                    job.error = .None
+                                },
+                                .Err(message) => {
+                                    job.status = .Failed
+                                    job.result = std.json.Value.Null
+                                    job.error = .Some(message)
+                                },
+                            }
+                            job.events.push(JobEvent {
+                                kind: "finished",
+                                status: job.status,
+                                at_ns: finished_ns,
+                            })
+                            let returned: Job = job.clone()
+                            let stored: bool = try {
+                                let _: () = state.jobs.set(index, move job)?
+                                true
+                            } catch {
+                                std.NotFound { .. } => false,
+                            }
+                            if stored { .Some(returned) } else { .None }
+                        },
+                    }
+                },
+            }
+        },
+    )
+    std.sync.Semaphore.release(manager.workers, 1u64)
+    match updated {
+        .Some(job) => Result.Ok { value: job },
+        .None => Result.Err { error: "job state disappeared before completion" },
+    }
+}
+
+pub fn list_jobs(manager: JobManager) -> Vec<Job> {
+    std.sync.Shared.with_mutex<ManagerState, Vec<Job>>(
+        manager.state,
+        |mut state: ManagerState| -> Vec<Job> { state.jobs.clone() },
+    )
+}
+
+pub fn get_job(manager: JobManager, id: str) -> Option<Job> {
+    std.sync.Shared.with_mutex<ManagerState, Option<Job>>(
+        manager.state,
+        |mut state: ManagerState| -> Option<Job> {
+            match find_index(state, id) {
+                .Some(index) => state.jobs.get_cloned(index),
+                .None => .None,
+            }
+        },
+    )
+}
+
 pub fn status_str(status: JobStatus) -> str {
     match status {
         .Queued => "queued",
@@ -127,6 +376,78 @@ pub fn snapshot_value(job: Job) -> std.json.Value {
 
 pub fn snapshot_json(job: Job) -> str {
     antra.jsonutil.encode(snapshot_value(job))
+}
+
+priv fn failed_placeholder() -> Job {
+    Job {
+        id: "failed",
+        name: "failed",
+        status: .Failed,
+        created_at_ns: 0i64,
+        started_at_ns: .None,
+        finished_at_ns: .Some(0i64),
+        result: std.json.Value.Null,
+        error: .Some("task failed"),
+        events: Vec.new<JobEvent>(),
+    }
+}
+
+priv fn joined_submit(outcome: Option<std.Result<Job, str>>) -> Job {
+    match outcome {
+        .Some(result) => match result {
+            .Ok(job) => job.clone(),
+            .Err(_) => failed_placeholder(),
+        },
+        .None => failed_placeholder(),
+    }
+}
+
+priv fn state_value(value: std.sync.Shared<std.sync.Mutex<u64>>) -> u64 {
+    std.sync.Shared.with_mutex<u64, u64>(
+        value,
+        |mut v: u64| -> u64 { v },
+    )
+}
+
+priv fn state_set(value: std.sync.Shared<std.sync.Mutex<u64>>, next: u64) {
+    let _: () = std.sync.Shared.with_mutex<u64, ()>(
+        value,
+        |mut v: u64| -> () { v = next },
+    )
+}
+
+priv fn wait_state(value: std.sync.Shared<std.sync.Mutex<u64>>, expected: u64) {
+    loop {
+        if state_value(value) == expected { return }
+        std.tasks.fiber_yield()
+    }
+}
+
+priv fn worker_enter(
+    active: std.sync.Shared<std.sync.Mutex<u64>>,
+    peak: std.sync.Shared<std.sync.Mutex<u64>>,
+) {
+    let _: () = std.sync.Shared.with_mutex<u64, ()>(
+        active,
+        |mut value: u64| -> () { value = value + 1u64 },
+    )
+    let _: () = std.sync.Shared.with_mutex<u64, ()>(
+        peak,
+        |mut value: u64| -> () {
+            let now_active: u64 = std.sync.Shared.with_mutex<u64, u64>(
+                active,
+                |mut value: u64| -> u64 { value },
+            )
+            if now_active > value { value = now_active }
+        },
+    )
+}
+
+priv fn worker_leave(active: std.sync.Shared<std.sync.Mutex<u64>>) {
+    let _: () = std.sync.Shared.with_mutex<u64, ()>(
+        active,
+        |mut value: u64| -> () { value = value - 1u64 },
+    )
 }
 
 test "public JSON has exact keys for queued running succeeded and failed jobs" {
@@ -261,4 +582,315 @@ test "snapshot serialization preserves exact timestamps events result and error"
     assert (stored_events.at(1u64)?.get("type")?.as_str() ?? "") == "finished"
     assert (stored_events.at(1u64)?.get("status")?.as_str() ?? "") == "failed"
     assert (stored_events.at(1u64)?.get("at_ns")?.as_i64() ?? 0i64) == 2500000002i64
+}
+
+test "job manager records success and failure results with event history" {
+    provide { std.sys.Clock.Fixed } {
+        let manager = new_manager(2u64, 10u64)
+        let success: Job = match submit(
+            manager,
+            "works",
+            || -> std.Result<std.json.Value, str> {
+                Result.Ok { value: std.json.Value.from_i64(42i64) }
+            },
+        ) {
+            .Ok(job) => job,
+            .Err(_) => failed_placeholder(),
+        }
+        assert success.status == .Succeeded
+        assert success.result.as_i64() == .Some(42i64)
+        assert success.error is .None
+        assert success.started_at_ns is .Some
+        assert success.finished_at_ns is .Some
+        assert success.events.len() == 3u64
+        assert success.events[0].kind == "queued"
+        assert success.events[0].status == .Queued
+        assert success.events[1].kind == "started"
+        assert success.events[1].status == .Running
+        assert success.events[2].kind == "finished"
+        assert success.events[2].status == .Succeeded
+
+        let failed: Job = match submit(
+            manager,
+            "breaks",
+            || -> std.Result<std.json.Value, str> {
+                Result.Err { error: "boom" }
+            },
+        ) {
+            .Ok(job) => job,
+            .Err(_) => failed_placeholder(),
+        }
+        assert failed.status == .Failed
+        assert failed.result.is_null()
+        assert failed.error == .Some("boom")
+        assert failed.events.len() == 3u64
+        assert failed.events[2].kind == "finished"
+        assert failed.events[2].status == .Failed
+
+        let stored: Vec<Job> = list_jobs(manager)
+        assert stored.len() == 2u64
+        assert stored[0].id == success.id
+        assert stored[1].id == failed.id
+        let fetched: Option<Job> = get_job(manager, failed.id)
+        assert fetched is .Some
+        match fetched {
+            .Some(job) => assert job.status == .Failed
+            .None => assert false
+        }
+        release_manager(move manager)
+    }
+}
+
+test "job manager evicts oldest terminal jobs and preserves order" {
+    provide { std.sys.Clock.Fixed } {
+        let manager = new_manager(1u64, 3u64)
+        let ids: Vec<str> = Vec.new()
+        for i in 0..5u64 {
+            let job: Job = match submit(
+                manager,
+                "task-${i}",
+                || -> std.Result<std.json.Value, str> {
+                    Result.Ok { value: std.json.Value.from_i64(i.to_i64()) }
+                },
+            ) {
+                .Ok(job) => job,
+                .Err(_) => failed_placeholder(),
+            }
+            ids.push(job.id)
+        }
+        let stored: Vec<Job> = list_jobs(manager)
+        assert stored.len() == 3u64
+        assert stored[0].name == "task-2"
+        assert stored[1].name == "task-3"
+        assert stored[2].name == "task-4"
+        assert stored[0].id == ids[2]
+        assert stored[1].id == ids[3]
+        assert stored[2].id == ids[4]
+        assert get_job(manager, ids[0]) is .None
+        assert get_job(manager, ids[1]) is .None
+        assert get_job(manager, ids[2]) is .Some
+        for i in 0..ids.len() {
+            for j in (i + 1u64)..ids.len() {
+                assert ids[i] != ids[j]
+            }
+        }
+        release_manager(move manager)
+    }
+}
+
+test "job manager ids are non-empty alphanumeric and unique" {
+    provide { std.sys.Clock.Fixed } {
+        let manager = new_manager(1u64, 10u64)
+        let previous: str = ""
+        for _ in 0..4u64 {
+            let job: Job = match submit(
+                manager,
+                "id-check",
+                || -> std.Result<std.json.Value, str> {
+                    Result.Ok { value: std.json.Value.Null }
+                },
+            ) {
+                .Ok(job) => job,
+                .Err(_) => failed_placeholder(),
+            }
+            assert job.id.len() > 0u64
+            assert job.id != previous
+            for i in 0..job.id.len() {
+                let b: u8 = job.id.byte(i)
+                let digit: bool = b >= 48u8 && b <= 57u8
+                let upper: bool = b >= 65u8 && b <= 90u8
+                let lower: bool = b >= 97u8 && b <= 122u8
+                assert digit || upper || lower
+            }
+            previous = job.id
+        }
+        let other = new_manager(1u64, 10u64)
+        let other_job: Job = match submit(
+            other,
+            "other",
+            || -> std.Result<std.json.Value, str> {
+                Result.Ok { value: std.json.Value.Null }
+            },
+        ) {
+            .Ok(job) => job,
+            .Err(_) => failed_placeholder(),
+        }
+        assert other_job.id != previous
+        release_manager(move other)
+        release_manager(move manager)
+    }
+}
+
+test "job manager rejects saturation and nested submission without deadlock" {
+    provide { std.tasks.Tasks = std.tasks.PoolTasks, std.sys.Clock.Fixed } {
+        let manager = new_manager(1u64, 1u64)
+        let outer: Job = match submit(
+            manager,
+            "outer",
+            || -> std.Result<std.json.Value, str> {
+                let nested: std.Result<Job, str> = submit(
+                    manager,
+                    "nested",
+                    || -> std.Result<std.json.Value, str> {
+                        Result.Ok { value: std.json.Value.Null }
+                    },
+                )
+                match nested {
+                    .Ok(_) => Result.Err { error: "nested job admitted over capacity" },
+                    .Err(message) => if message == "job manager saturated" {
+                        Result.Ok { value: std.json.Value.from_i64(7i64) }
+                    } else {
+                        Result.Err { error: "unexpected nested failure" }
+                    },
+                }
+            },
+        ) {
+            .Ok(job) => job,
+            .Err(_) => failed_placeholder(),
+        }
+        assert outer.status == .Succeeded
+        assert outer.result.as_i64() == .Some(7i64)
+        let stored: Vec<Job> = list_jobs(manager)
+        assert stored.len() == 1u64
+        assert stored[0].name == "outer"
+        release_manager(move manager)
+    }
+}
+
+test "job manager rejects queued work at capacity then admits after completion" {
+    provide { std.tasks.Tasks = std.tasks.PoolTasks, std.sys.Clock.Fixed } {
+        let manager = new_manager(1u64, 2u64)
+        let entered: std.sync.Shared<std.sync.Mutex<u64>> =
+            std.sync.Shared.new_mutex<u64>(0u64)
+        let release: std.sync.Shared<std.sync.Mutex<u64>> =
+            std.sync.Shared.new_mutex<u64>(0u64)
+        let first: Job = scope {
+            let t1 = fork {
+                submit(manager, "first", || -> std.Result<std.json.Value, str> {
+                    state_set(entered, 1u64)
+                    wait_state(release, 1u64)
+                    Result.Ok { value: std.json.Value.from_i64(1i64) }
+                })
+            }
+            let t2 = fork {
+                submit(manager, "second", || -> std.Result<std.json.Value, str> {
+                    Result.Ok { value: std.json.Value.from_i64(2i64) }
+                })
+            }
+            wait_state(entered, 1u64)
+            loop {
+                if list_jobs(manager).len() == 2u64 { break }
+                std.tasks.fiber_yield()
+            }
+            let third: std.Result<Job, str> = submit(
+                manager,
+                "third",
+                || -> std.Result<std.json.Value, str> {
+                    Result.Ok { value: std.json.Value.from_i64(3i64) }
+                },
+            )
+            assert third.is_err()
+            state_set(release, 1u64)
+            let one: Job = joined_submit(std.tasks.Task.join(move t1).ok())
+            let two: Job = joined_submit(std.tasks.Task.join(move t2).ok())
+            assert one.status == .Succeeded
+            assert two.status == .Succeeded
+            one
+        }
+        assert first.status == .Succeeded
+        let stored: Vec<Job> = list_jobs(manager)
+        assert stored.len() == 2u64
+        assert stored[0].name == "first"
+        assert stored[1].name == "second"
+        std.sync.Shared.release_mutex(move release)
+        std.sync.Shared.release_mutex(move entered)
+        release_manager(move manager)
+    }
+}
+
+test "job manager enforces worker limit and keeps concurrent submissions" {
+    provide { std.tasks.Tasks = std.tasks.PoolTasks, std.sys.Clock.Fixed } {
+        let manager = new_manager(2u64, 20u64)
+        let active: std.sync.Shared<std.sync.Mutex<u64>> =
+            std.sync.Shared.new_mutex<u64>(0u64)
+        let peak: std.sync.Shared<std.sync.Mutex<u64>> =
+            std.sync.Shared.new_mutex<u64>(0u64)
+        let barrier: std.sync.Barrier = std.sync.Barrier.new(2u64)
+        let jobs: Vec<Job> = scope {
+            let t1 = fork {
+                submit(manager, "c1", || -> std.Result<std.json.Value, str> {
+                    worker_enter(active, peak)
+                    let _: bool = std.sync.Barrier.wait(barrier)
+                    worker_leave(active)
+                    Result.Ok { value: std.json.Value.from_i64(1i64) }
+                })
+            }
+            let t2 = fork {
+                submit(manager, "c2", || -> std.Result<std.json.Value, str> {
+                    worker_enter(active, peak)
+                    let _: bool = std.sync.Barrier.wait(barrier)
+                    worker_leave(active)
+                    Result.Ok { value: std.json.Value.from_i64(2i64) }
+                })
+            }
+            let t3 = fork {
+                submit(manager, "c3", || -> std.Result<std.json.Value, str> {
+                    worker_enter(active, peak)
+                    let _: bool = std.sync.Barrier.wait(barrier)
+                    worker_leave(active)
+                    Result.Ok { value: std.json.Value.from_i64(3i64) }
+                })
+            }
+            let t4 = fork {
+                submit(manager, "c4", || -> std.Result<std.json.Value, str> {
+                    worker_enter(active, peak)
+                    let _: bool = std.sync.Barrier.wait(barrier)
+                    worker_leave(active)
+                    Result.Ok { value: std.json.Value.from_i64(4i64) }
+                })
+            }
+            let t5 = fork {
+                submit(manager, "c5", || -> std.Result<std.json.Value, str> {
+                    worker_enter(active, peak)
+                    let _: bool = std.sync.Barrier.wait(barrier)
+                    worker_leave(active)
+                    Result.Ok { value: std.json.Value.from_i64(5i64) }
+                })
+            }
+            let t6 = fork {
+                submit(manager, "c6", || -> std.Result<std.json.Value, str> {
+                    worker_enter(active, peak)
+                    let _: bool = std.sync.Barrier.wait(barrier)
+                    worker_leave(active)
+                    Result.Ok { value: std.json.Value.from_i64(6i64) }
+                })
+            }
+            let out: Vec<Job> = Vec.new()
+            out.push(joined_submit(std.tasks.Task.join(move t1).ok()))
+            out.push(joined_submit(std.tasks.Task.join(move t2).ok()))
+            out.push(joined_submit(std.tasks.Task.join(move t3).ok()))
+            out.push(joined_submit(std.tasks.Task.join(move t4).ok()))
+            out.push(joined_submit(std.tasks.Task.join(move t5).ok()))
+            out.push(joined_submit(std.tasks.Task.join(move t6).ok()))
+            out
+        }
+        assert jobs.len() == 6u64
+        for job in jobs {
+            assert job.status == .Succeeded
+        }
+        assert list_jobs(manager).len() == 6u64
+        let observed_peak: u64 = std.sync.Shared.with_mutex<u64, u64>(
+            peak,
+            |mut value: u64| -> u64 { value },
+        )
+        assert observed_peak == 2u64
+        let observed_active: u64 = std.sync.Shared.with_mutex<u64, u64>(
+            active,
+            |mut value: u64| -> u64 { value },
+        )
+        assert observed_active == 0u64
+        std.sync.Shared.release_mutex(move active)
+        std.sync.Shared.release_mutex(move peak)
+        release_manager(move manager)
+    }
 }
