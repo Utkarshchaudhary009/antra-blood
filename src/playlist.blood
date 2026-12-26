@@ -672,6 +672,306 @@ pub fn write_export_file(
     written
 }
 
+priv fn param_value(header: str, wanted: str) -> Option<str> {
+    for part in header.split(";") {
+        let item: str = part.trim()
+        let eq: u64 = std.text.find_byte_in(item, 0u64, item.len, 61u8)
+        if eq < item.len && std.text.eq_ignore_ascii_case(item[0..eq].trim(), wanted) {
+            let value: str = item[eq + 1u64..item.len].trim().clone()
+            if value.len() >= 2u64 && value.starts_with("\"") && value.ends_with("\"") {
+                return .Some(value[1u64..value.len - 1u64].clone())
+            }
+            return .Some(value)
+        }
+    }
+    .None
+}
+priv fn boundary_char_ok(b: u8) -> bool {
+    if b >= 48u8 && b <= 57u8 { return true }
+    if b >= 65u8 && b <= 90u8 { return true }
+    if b >= 97u8 && b <= 122u8 { return true }
+    b == 32u8 || b == 39u8 || b == 40u8 || b == 41u8 || b == 43u8 || b == 44u8
+        || b == 45u8 || b == 46u8 || b == 47u8 || b == 58u8 || b == 61u8 || b == 63u8 || b == 95u8
+}
+priv fn multipart_boundary(content_type: Option<str>) -> str fails { antra.errors.AppError } {
+    let raw: str = match content_type {
+        .Some(value) => value,
+        .None => fail antra.errors.bad_request("request must be multipart/form-data"),
+    }
+    let semi: u64 = std.text.find_byte_in(raw, 0u64, raw.len, 59u8)
+    if !std.text.eq_ignore_ascii_case(raw[0..semi].trim(), "multipart/form-data") { fail antra.errors.bad_request("request must be multipart/form-data") }
+    if semi >= raw.len { fail antra.errors.bad_request("multipart boundary is required") }
+    let value: str = match param_value(raw, "boundary") {
+        .Some(found) => found,
+        .None => fail antra.errors.bad_request("multipart boundary is required"),
+    }
+    if value.len() == 0u64 || value.len() > 70u64 { fail antra.errors.bad_request("multipart boundary is invalid") }
+    for i in 0..value.len() {
+        if !boundary_char_ok(value.byte(i)) { fail antra.errors.bad_request("multipart boundary is invalid") }
+    }
+    if value.byte(value.len() - 1u64) == 32u8 { fail antra.errors.bad_request("multipart boundary is invalid") }
+    value
+}
+priv fn disposition_name(headers: str) -> Option<str> {
+    for line in headers.split("\r\n") {
+        let colon: u64 = std.text.find_byte_in(line, 0u64, line.len, 58u8)
+        if colon < line.len && std.text.eq_ignore_ascii_case(line[0..colon].trim(), "content-disposition") {
+            return param_value(line[colon + 1u64..line.len], "name")
+        }
+    }
+    .None
+}
+priv fn boundary_marker(body: [u8], at: u64, marker: [u8]) -> bool {
+    if at + marker.len() + 2u64 > body.len() { return false }
+    if !std.bytes.starts_with(body[at..at + marker.len()], marker) { return false }
+    let end: u64 = at + marker.len()
+    (body[end] == 13u8 && body[end + 1u64] == 10u8) || (body[end] == 45u8 && body[end + 1u64] == 45u8)
+}
+priv fn next_boundary(body: [u8], from: u64, marker: [u8]) -> u64 {
+    let cur: u64 = from
+    while cur < body.len() {
+        let hit: u64 = std.bytes.find(body, cur, body.len, marker)
+        if hit >= body.len() { return body.len() }
+        if boundary_marker(body, hit, marker) { return hit }
+        cur = hit + 1u64
+    }
+    body.len()
+}
+priv fn closing_tail_ok(body: [u8], after_close: u64) -> bool {
+    if after_close == body.len() { return true }
+    after_close + 2u64 <= body.len() && body[after_close] == 13u8 && body[after_close + 1u64] == 10u8
+}
+pub fn multipart_file(content_type: Option<str>, body: [u8]) -> Vec<u8> fails { antra.errors.AppError } {
+    if body.len() > MAX_REQUEST_BYTES { fail antra.errors.bad_request("request body is too large") }
+    let boundary: str = multipart_boundary(content_type)?
+    let opener: Vec<u8> = std.bytes.of_str("--${boundary}")
+    if !boundary_marker(body, 0u64, opener.view_of()) { fail antra.errors.bad_request("multipart body is malformed") }
+    let pos: u64 = opener.len() + 2u64
+    if body[opener.len()] == 45u8 {
+        if closing_tail_ok(body, pos) {
+            fail antra.errors.bad_request("multipart form must include a file part named file")
+        }
+        fail antra.errors.bad_request("multipart body is malformed")
+    }
+    let sep: Vec<u8> = std.bytes.of_str("\r\n--${boundary}")
+    let header_sep: Vec<u8> = std.bytes.of_str("\r\n\r\n")
+    let file: Option<Vec<u8>> = .None
+    let closed: bool = false
+    while pos < body.len() {
+        let header_end: u64 = std.bytes.find(body, pos, body.len, header_sep.view_of())
+        if header_end >= body.len() { fail antra.errors.bad_request("multipart body is malformed") }
+        let headers: str = try { std.bytes.to_str(body[pos..header_end])? } catch { std.Malformed { .. } => fail antra.errors.bad_request("multipart headers must be UTF-8") }
+        let content_start: u64 = header_end + 4u64
+        let next: u64 = next_boundary(body, content_start, sep.view_of())
+        if next >= body.len() { fail antra.errors.bad_request("multipart body is malformed") }
+        let after: u64 = next + sep.len()
+        let is_final: bool = body[after] == 45u8
+        if is_final && !closing_tail_ok(body, after + 2u64) { fail antra.errors.bad_request("multipart body is malformed") }
+        if disposition_name(headers) == .Some("file") && file is .None {
+            let out: Vec<u8> = Vec.new()
+            for i in content_start..next {
+                out.push(body[i])
+            }
+            file = .Some(out)
+        }
+        if is_final {
+            closed = true
+            break
+        }
+        pos = after + 2u64
+    }
+    if !closed { fail antra.errors.bad_request("multipart body is malformed") }
+    match file {
+        .Some(content) => content,
+        .None => fail antra.errors.bad_request("multipart form must include a file part named file"),
+    }
+}
+priv fn optional_i64(root: std.json.Value, key: str, label: str) -> Option<i64> fails { antra.errors.AppError } {
+    match field_opt(root, key) {
+        .Some(value) if !value.is_null() => match value.as_i64() {
+            .Some(number) => .Some(number),
+            .None => fail antra.errors.bad_request("${label} must be an integer"),
+        },
+        _ => .None,
+    }
+}
+priv fn string_list(root: std.json.Value, key: str, label: str) -> Option<buf<std.json.Value>> fails { antra.errors.AppError } {
+    match field_opt(root, key) {
+        .Some(value) if !value.is_null() => match value {
+            .List { items } => {
+                for i in 0..std.buf.len(items) {
+                    if !std.buf.get(items, i).is_str() {
+                        fail antra.errors.bad_request("${label} must be a list of strings")
+                    }
+                }
+                .Some(items)
+            },
+            _ => fail antra.errors.bad_request("${label} must be a list of strings"),
+        },
+        _ => .None,
+    }
+}
+priv fn put_optional_str(mut o: std.json.ObjectBuilder, key: str, value: Option<str>) {
+    match value {
+        .Some(text) => antra.jsonutil.put_str(mut o, key, text),
+        .None => antra.jsonutil.put_null(mut o, key),
+    }
+}
+priv fn put_optional_i64(mut o: std.json.ObjectBuilder, key: str, value: Option<i64>) {
+    match value {
+        .Some(number) => antra.jsonutil.put_i64(mut o, key, number),
+        .None => antra.jsonutil.put_null(mut o, key),
+    }
+}
+priv fn normalize_import_track(track: std.json.Value) -> std.json.Value fails { antra.errors.AppError } {
+    if !track.is_object() {
+        fail antra.errors.bad_request("tracks must contain only objects")
+    }
+    let title: str = match field_opt(track, "title") {
+        .Some(value) => match value.as_str() {
+            .Some(text) if text.trim().len() > 0u64 => text.clone(),
+            _ => fail antra.errors.bad_request("each track requires a non-empty title"),
+        },
+        .None => fail antra.errors.bad_request("each track requires a non-empty title"),
+    }
+    let artists: buf<std.json.Value> = antra.jsonutil.arr()
+    let artist_fallback: Option<str> = .None
+    match field_opt(track, "artists") {
+        .Some(value) if !value.is_null() => match value {
+            .Str { value: name } if name.trim().len() > 0u64 => antra.jsonutil.push_str(mut artists, name),
+            .Str { .. } => (),
+            .List { items } => for i in 0..std.buf.len(items) {
+                match std.buf.get(items, i).as_str() {
+                    .Some(name) if name.trim().len() > 0u64 => antra.jsonutil.push_str(mut artists, name),
+                    .Some(_) => (),
+                    .None => fail antra.errors.bad_request("track artists must be a string or list of strings"),
+                }
+            },
+            _ => fail antra.errors.bad_request("track artists must be a string or list of strings"),
+        },
+        _ => (),
+    }
+    if std.buf.len(artists) == 0u64 {
+        match field_opt(track, "artist") {
+            .Some(value) if !value.is_null() => match value.as_str() {
+                .Some(name) if name.trim().len() > 0u64 => {
+                    antra.jsonutil.push_str(mut artists, name)
+                    artist_fallback = .Some(name.clone())
+                },
+                .Some(_) => (),
+                .None => fail antra.errors.bad_request("track artist must be a string"),
+            },
+            _ => (),
+        }
+    }
+    let album: str = optional_string(track, "album", "track album")? ?? ""
+    let artist_string: Option<str> = optional_string(track, "artist_string", "track artist_string")?
+    if artist_string is .None { artist_string = artist_fallback }
+    let isrc: Option<str> = optional_string(track, "isrc", "track isrc")?
+    let duration_ms: Option<i64> = optional_i64(track, "duration_ms", "track duration_ms")?
+    let track_number: Option<i64> = optional_i64(track, "track_number", "track track_number")?
+    let disc_number: Option<i64> = optional_i64(track, "disc_number", "track disc_number")?
+    let release_date: Option<str> = optional_string(track, "release_date", "track release_date")?
+    let genres: buf<std.json.Value> = string_list(track, "genres", "track genres")? ?? antra.jsonutil.arr()
+    let composer: Option<str> = optional_string(track, "composer", "track composer")?
+    let spotify_url: Option<str> = optional_string(track, "spotify_url", "track spotify_url")?
+    let o: std.json.ObjectBuilder = antra.jsonutil.obj()
+    antra.jsonutil.put_str(mut o, "title", title)
+    antra.jsonutil.put_value(mut o, "artists", antra.jsonutil.list(move artists))
+    antra.jsonutil.put_str(mut o, "album", album)
+    put_optional_str(mut o, "artist_string", artist_string)
+    put_optional_str(mut o, "isrc", isrc)
+    put_optional_i64(mut o, "duration_ms", duration_ms)
+    put_optional_i64(mut o, "track_number", track_number)
+    put_optional_i64(mut o, "disc_number", disc_number)
+    put_optional_str(mut o, "release_date", release_date)
+    antra.jsonutil.put_value(mut o, "genres", antra.jsonutil.list(move genres))
+    put_optional_str(mut o, "composer", composer)
+    put_optional_str(mut o, "spotify_url", spotify_url)
+    antra.jsonutil.finish(move o)
+}
+pub fn import_playlist_json(content: [u8]) -> std.json.Value fails { antra.errors.AppError } {
+    if content.len() > MAX_REQUEST_BYTES { fail antra.errors.bad_request("request body is too large") }
+    let parsed: std.json.Value = try { std.json.Value.parse_bytes(content)? } catch { std.json.Bad { .. } => fail antra.errors.bad_request("playlist file must be valid JSON") }
+    if !parsed.is_object() { fail antra.errors.bad_request("playlist file must be a JSON object") }
+    let name: str = optional_string(parsed, "name", "name")? ?? "Playlist"
+    if name.trim().len() == 0u64 { name = "Playlist" }
+    let tracks: buf<std.json.Value> = match field_opt(parsed, "tracks") {
+        .Some(.List { items }) => items,
+        _ => fail antra.errors.bad_request("tracks must be a list"),
+    }
+    let normalized: buf<std.json.Value> = antra.jsonutil.arr()
+    for i in 0..std.buf.len(tracks) {
+        antra.jsonutil.push_value(mut normalized, normalize_import_track(std.buf.get(tracks, i))?)
+    }
+    let root: std.json.ObjectBuilder = antra.jsonutil.obj()
+    antra.jsonutil.put_str(mut root, "name", name)
+    antra.jsonutil.put_u64(mut root, "track_count", std.buf.len(tracks))
+    antra.jsonutil.put_value(mut root, "tracks", antra.jsonutil.list(move normalized))
+    antra.jsonutil.finish(move root)
+}
+test "multipart file parser extracts the named file part with quoted and unquoted boundaries" {
+    let body: str = "--abc\r\nContent-Disposition: form-data; name=\"other\"\r\n\r\nignored\r\n--abc\r\nContent-Disposition: form-data; name=\"file\"; filename=\"p.json\"\r\nContent-Type: application/json\r\n\r\n{\"tracks\":[]}\r\n--abc--\r\n"
+    let file: Vec<u8> = multipart_file(.Some("multipart/form-data; boundary=abc"), std.bytes.of_str(body).view_of())?
+    assert std.bytes.to_str(file.view_of())? == "{\"tracks\":[]}"
+    let quoted: Vec<u8> = multipart_file(.Some("multipart/form-data; charset=utf-8; boundary=\"abc\""), std.bytes.of_str(body).view_of())?
+    assert std.bytes.to_str(quoted.view_of())? == "{\"tracks\":[]}"
+    let tricky: str = "--abc\r\nContent-Disposition: form-data; name=\"file\"\r\n\r\n{\"x\":\"\r\n--abcX\"}\r\n--abc--"
+    let extracted: Vec<u8> = multipart_file(.Some("multipart/form-data; boundary=abc"), std.bytes.of_str(tricky).view_of())?
+    assert std.bytes.to_str(extracted.view_of())? == "{\"x\":\"\r\n--abcX\"}"
+}
+priv fn multipart_rejection_code(content_type: Option<str>, body: [u8]) -> str {
+    let outcome: Result<Vec<u8>, antra.errors.AppError> = try { Result.Ok { value: multipart_file(content_type, body)? } } catch { error => Result.Err { error: error } }
+    match outcome { .Ok { .. } => "", .Err { error } => error.code.clone() }
+}
+test "multipart file parser rejects missing boundary malformed body and missing file part" {
+    assert multipart_rejection_code(.None, b"") == "bad_request"
+    assert multipart_rejection_code(.Some("application/json"), b"") == "bad_request"
+    assert multipart_rejection_code(.Some("multipart/form-data"), b"") == "bad_request"
+    assert multipart_rejection_code(.Some("multipart/form-data; boundary=abc"), b"nope") == "bad_request"
+    assert multipart_rejection_code(.Some("multipart/form-data; boundary=abc!"), b"") == "bad_request"
+    assert multipart_rejection_code(.Some("multipart/form-data; boundary=\"abc \""), b"") == "bad_request"
+    for body in ["--abc\r\nContent-Disposition: form-data; name=\"other\"\r\n\r\nx\r\n--abc--\r\n", "--abc\r\nContent-Disposition: form-data; name=\"file\"\r\n\r\n{}\r\n--abc", "preamble\r\n--abc\r\nContent-Disposition: form-data; name=\"file\"\r\n\r\n{}\r\n--abc--", "--abc\r\nContent-Disposition: form-data; name=\"file\"\r\n\r\n{}\r\n--abc\r\n", "--abc\r\nContent-Disposition: form-data; name=\"file\"\r\n\r\n{}\r\n--abc--x", "--abc--x"] {
+        assert multipart_rejection_code(.Some("multipart/form-data; boundary=abc"), std.bytes.of_str(body).view_of()) == "bad_request"
+    }
+}
+priv fn import_encoded(content: [u8]) -> str fails { antra.errors.AppError } {
+    antra.jsonutil.encode(import_playlist_json(content)?)
+}
+test "import playlist normalizes Antra track fields and ignores extra fields" {
+    let expected: str = "{\"name\":\"Mix\",\"track_count\":1,\"tracks\":[{\"title\":\"Song\",\"artists\":[\"Artist\"],\"album\":\"Album\",\"artist_string\":null,\"isrc\":null,\"duration_ms\":1234,\"track_number\":null,\"disc_number\":null,\"release_date\":null,\"genres\":[],\"composer\":null,\"spotify_url\":null}]}"
+    assert import_encoded(b"{\"name\":\"Mix\",\"extra\":true,\"tracks\":[{\"title\":\"Song\",\"artists\":[\"Artist\"],\"album\":\"Album\",\"duration_ms\":1234,\"extra\":\"ignored\"}]}")? == expected
+}
+test "import playlist preserves unicode and maps exported artist fallback" {
+    let expected: str = "{\"name\":\"Mix 专辑\",\"track_count\":1,\"tracks\":[{\"title\":\"Café 😀\",\"artists\":[\"Björk\"],\"album\":\"专辑\",\"artist_string\":null,\"isrc\":\"ISRC\",\"duration_ms\":42000,\"track_number\":1,\"disc_number\":2,\"release_date\":\"2024-01-01\",\"genres\":[\"Pop\",\"Jazz\"],\"composer\":\"Comp\",\"spotify_url\":\"https://example.test/x\"}]}"
+    assert import_encoded(b"{\"name\":\"Mix \\u4e13\\u8f91\",\"tracks\":[{\"title\":\"Caf\\u00e9 \\ud83d\\ude00\",\"artists\":[\"Bj\\u00f6rk\"],\"album\":\"\\u4e13\\u8f91\",\"isrc\":\"ISRC\",\"duration_ms\":42000,\"track_number\":1,\"disc_number\":2,\"release_date\":\"2024-01-01\",\"genres\":[\"Pop\",\"Jazz\"],\"composer\":\"Comp\",\"spotify_url\":\"https://example.test/x\"}]}")? == expected
+    let fallback: str = "{\"name\":\"Mix\",\"track_count\":2,\"tracks\":[{\"title\":\"Song\",\"artists\":[\"Artist\"],\"album\":\"Album\",\"artist_string\":\"Artist\",\"isrc\":null,\"duration_ms\":1234,\"track_number\":null,\"disc_number\":null,\"release_date\":null,\"genres\":[],\"composer\":null,\"spotify_url\":null},{\"title\":\"Solo\",\"artists\":[\"Solo\"],\"album\":\"\",\"artist_string\":\"Solo\",\"isrc\":null,\"duration_ms\":null,\"track_number\":null,\"disc_number\":null,\"release_date\":null,\"genres\":[],\"composer\":null,\"spotify_url\":null}]}"
+    assert import_encoded(b"{\"name\":\"Mix\",\"tracks\":[{\"title\":\"Song\",\"artist\":\"Artist\",\"album\":\"Album\",\"duration_ms\":1234,\"location\":\"/music/song.flac\"},{\"title\":\"Solo\",\"artists\":[],\"artist\":\"Solo\"}]}")? == fallback
+}
+test "import playlist ignores blank artists and falls back to artist" {
+    let filtered: str = import_encoded(b"{\"tracks\":[{\"title\":\"Song\",\"artists\":[\" \",\"Real\",\"\"],\"artist\":\"Fallback\"}]}")?
+    assert std.text.contains(filtered, "\"artists\":[\"Real\"]") && std.text.contains(filtered, "\"artist_string\":null")
+    let fallback: str = import_encoded(b"{\"tracks\":[{\"title\":\"Song\",\"artists\":[\"\",\"  \"],\"artist\":\"Fallback\"}]}")?
+    assert std.text.contains(fallback, "\"artists\":[\"Fallback\"]") && std.text.contains(fallback, "\"artist_string\":\"Fallback\"")
+}
+test "import playlist allows empty tracks and defaults missing name" {
+    assert import_encoded(b"{\"name\":\"Empty\",\"tracks\":[]}")? == "{\"name\":\"Empty\",\"track_count\":0,\"tracks\":[]}"
+    assert import_encoded(b"{\"tracks\":[{\"title\":\"Song\"}]}")? == "{\"name\":\"Playlist\",\"track_count\":1,\"tracks\":[{\"title\":\"Song\",\"artists\":[],\"album\":\"\",\"artist_string\":null,\"isrc\":null,\"duration_ms\":null,\"track_number\":null,\"disc_number\":null,\"release_date\":null,\"genres\":[],\"composer\":null,\"spotify_url\":null}]}"
+}
+priv fn import_rejection_code(content: [u8]) -> str {
+    let outcome: Result<std.json.Value, antra.errors.AppError> = try { Result.Ok { value: import_playlist_json(content)? } } catch { error => Result.Err { error: error } }
+    match outcome { .Ok { .. } => "", .Err { error } => error.code.clone() }
+}
+test "import playlist rejects malformed payloads and invalid field types" {
+    for body in ["not json", "[]", "\"playlist\"", "{}", "{\"tracks\":\"Song\"}", "{\"tracks\":[1]}", "{\"tracks\":[{}]}", "{\"tracks\":[{\"title\":\" \"}]}", "{\"tracks\":[{\"title\":\"Song\",\"artists\":7}]}", "{\"tracks\":[{\"title\":\"Song\",\"duration_ms\":\"fast\"}]}", "{\"tracks\":[{\"title\":\"Song\",\"genres\":\"Pop\"}]}", "{\"name\":7,\"tracks\":[]}"] {
+        assert import_rejection_code(std.bytes.of_str(body).view_of()) == "bad_request"
+    }
+}
+test "multipart and import parsers reject oversized input" {
+    let oversized: Vec<u8> = std.bytes.of_str(std.text.repeat("x", MAX_REQUEST_BYTES + 1u64))
+    assert multipart_rejection_code(.Some("multipart/form-data; boundary=abc"), oversized.view_of()) == "bad_request"
+    assert import_rejection_code(oversized.view_of()) == "bad_request"
+}
 test "json exporter emits stable golden bytes with missing optional fields" {
     let tracks: buf<std.json.Value> = antra.jsonutil.arr()
     antra.jsonutil.push_value(mut tracks, std.json.Value.parse("{\"title\":\"Song\",\"artists\":[\"Artist\"],\"album\":\"Album\",\"duration_ms\":1234,\"path\":\"/music/song.flac\"}")?)
