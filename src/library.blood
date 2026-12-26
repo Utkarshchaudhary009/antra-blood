@@ -504,17 +504,27 @@ priv fn album_group_key(artist: str, album: str) -> str {
 }
 
 pub fn find_duplicate_albums(root_resolved: str) -> Vec<DuplicateAlbumGroup> needs { std.sys.Fs } {
+    let has_albums_dir: bool = false
+    for entry in list_dir_sorted(root_resolved) {
+        if entry.name == "Albums" && entry.kind == .Dir {
+            has_albums_dir = true
+            break
+        }
+    }
+    if !has_albums_dir {
+        return Vec.new<DuplicateAlbumGroup>()
+    }
     let albums_root: str = std.path.join(root_resolved, "Albums")
-    let meta: std.sys.Stat = try {
-        std.sys.Fs.stat(albums_root)?
+    let resolved_albums: str = try {
+        std.sys.Fs.resolve(albums_root)?
     } catch {
         std.sys.IoError { .. } => return Vec.new<DuplicateAlbumGroup>(),
     }
-    if meta.kind != .Dir {
+    if !is_within_root(resolved_albums, root_resolved) {
         return Vec.new<DuplicateAlbumGroup>()
     }
     let entries: Vec<AlbumEntry> = Vec.new<AlbumEntry>()
-    collect_album_entries(albums_root, 0u32, mut entries)
+    collect_album_entries(resolved_albums, 0u32, mut entries)
     let bucket_keys: Vec<str> = Vec.new<str>()
     let buckets: Vec<Vec<AlbumEntry>> = Vec.new<Vec<AlbumEntry>>()
     for entry in entries {
@@ -609,6 +619,13 @@ test "find duplicate albums picks canonical folder sorts deterministically and i
 
         std.sys.Fs.make_dir_all("/empty")?
         assert find_duplicate_albums("/empty").len() == 0u64
+        std.sys.Fs.make_dir_all("/outside/Albums/Band/Dup")?
+        std.sys.Fs.make_dir_all("/outside/Albums/Band/Dup (2020)")?
+        std.sys.Fs.write("/outside/Albums/Band/Dup/01 - A.flac", std.bytes.of_str("a"))?
+        std.sys.Fs.write("/outside/Albums/Band/Dup (2020)/01 - A.flac", std.bytes.of_str("a"))?
+        std.sys.Fs.make_dir_all("/symroot")?
+        std.sys.Fs.symlink("/outside/Albums", "/symroot/Albums")?
+        assert find_duplicate_albums("/symroot").len() == 0u64
         let payload: str = antra.jsonutil.encode(duplicate_albums_value("/music", groups))
         assert payload == "{\"root\":\"/music\",\"count\":1,\"groups\":[{\"artist\":\"Alpha\",\"album\":\"Record\",\"canonical\":\"/music/Albums/Alpha/Record (2020)\",\"duplicates\":[\"/music/Albums/Alpha/Record\",\"/music/Albums/Alpha/Record (2021)\"]}]}"
     }
