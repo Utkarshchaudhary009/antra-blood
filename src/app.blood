@@ -829,6 +829,19 @@ priv fn handle_job_get(jobs: antra.jobs.JobManager, id: str, request_id: str) ->
     }
 }
 
+priv fn handle_job_events(jobs: antra.jobs.JobManager, id: str, request_id: str) -> http.Response needs { std.sys.Fs } {
+    if !antra.jobs.safe_job_id(id) {
+        return error_response_with_id(antra.errors.bad_request("job_id must be 1-128 alphanumeric characters"), request_id)
+    }
+    match antra.jobs.get_job(jobs, id) {
+        .Some(job) => http.Response.text(200u16, antra.jobs.sse_stream(job))
+            .with_header("Content-Type", "text/event-stream")
+            .with_header("Cache-Control", "no-cache")
+            .with_header("X-Accel-Buffering", "no"),
+        .None => error_response_with_id(antra.errors.not_found("job not found: ${id}"), request_id),
+    }
+}
+
 layer AntraApp: http.App needs { std.sys.Env, std.sys.Clock, std.sys.Fs } {
     let limiter: std.sync.Shared<std.sync.Mutex<RateLimiter>> =
         std.sync.Shared.new_mutex<RateLimiter>(rate_limiter_new(120i64))
@@ -846,6 +859,7 @@ layer AntraApp: http.App needs { std.sys.Env, std.sys.Clock, std.sys.Fs } {
         b.add(.Post, "/api/v1/playlists/import", 8u32)?
         b.add(.Get, "/api/v1/jobs", 9u32)?
         b.add(.Get, "/api/v1/jobs/{job_id}", 10u32)?
+        b.add(.Get, "/api/v1/jobs/{job_id}/events", 11u32)?
     }
 
     fn handle(mut req: http.Request) -> http.Response {
@@ -892,6 +906,7 @@ layer AntraApp: http.App needs { std.sys.Env, std.sys.Clock, std.sys.Fs } {
             8u32 => handle_playlist_import(req, request_id),
             9u32 => http.Response.json(200u16, antra.jobs.list_value(jobs, std.time.wall_ns())),
             10u32 => handle_job_get(jobs, req.param(0u64) ?? "", request_id),
+            11u32 => handle_job_events(jobs, req.param(0u64) ?? "", request_id),
             _ => error_response_with_id(antra.errors.not_found("route not found"), request_id),
         }
         response_with_context(req, move response, request_id, cors)
@@ -1440,5 +1455,51 @@ test "jobs get route returns existing terminal and queued jobs and envelopes mis
         assert malformed.status == 400u16
         assert_error_headers(malformed, "job-bad")
         assert response_text(malformed) == "{\"error\":{\"code\":\"bad_request\",\"message\":\"job_id must be 1-128 alphanumeric characters\",\"details\":null},\"request_id\":\"job-bad\"}"
+    }
+}
+
+test "job events route streams sse frames for a completed job and envelopes misses" {
+    provide { std.sys.Env.Test, std.sys.Clock.Fixed, std.sys.MemFs, AntraApp } {
+        std.sys.Env.Test.set("ANTRA_ENGINE_PATH", "/missing-engine")
+        std.sys.Env.Test.set("ANTRA_JOBS_DIR", "/jobevents")
+        std.sys.Env.Test.set("OPENCODE_SERVER_PASSWORD", "SENTINEL-EVENTS-SECRET")
+        std.sys.Fs.make_dir_all("/jobevents")?
+        let events: Vec<antra.jobs.JobEvent> = Vec.new<antra.jobs.JobEvent>()
+        events.push(antra.jobs.JobEvent { kind: "queued", status: .Queued, at_ns: 1000000000i64 })
+        events.push(antra.jobs.JobEvent { kind: "started", status: .Running, at_ns: 1200000000i64 })
+        events.push(antra.jobs.JobEvent { kind: "finished", status: .Succeeded, at_ns: 2700000000i64 })
+        let done: antra.jobs.Job = antra.jobs.Job {
+            id: "eventjob1",
+            name: "scan",
+            status: .Succeeded,
+            created_at_ns: 1000000000i64,
+            started_at_ns: .Some(1200000000i64),
+            finished_at_ns: .Some(2700000000i64),
+            result: std.json.Value.from_i64(9i64),
+            error: .None,
+            events: events,
+        }
+        std.sys.Fs.write("/jobevents/eventjob1.json", std.bytes.of_str(antra.jobs.snapshot_json(done)))?
+
+        let resp: http.Response = app_call(.Get, "/api/v1/jobs/eventjob1/events", "X-Request-ID: events-1\r\nOrigin: https://client.example\r\n")
+        assert resp.status == 200u16
+        assert resp.header("Content-Type") == .Some("text/event-stream")
+        assert resp.header("Cache-Control") == .Some("no-cache")
+        assert resp.header("X-Accel-Buffering") == .Some("no")
+        assert resp.header(REQUEST_ID_HEADER) == .Some("events-1")
+        assert resp.header("Access-Control-Allow-Origin") == .Some("*")
+        let expected: str = "data: {\"job_id\":\"eventjob1\",\"type\":\"queued\",\"status\":\"queued\",\"at_ns\":1000000000}\n\ndata: {\"job_id\":\"eventjob1\",\"type\":\"started\",\"status\":\"running\",\"at_ns\":1200000000}\n\ndata: {\"job_id\":\"eventjob1\",\"type\":\"finished\",\"status\":\"succeeded\",\"at_ns\":2700000000}\n\ndata: {\"job_id\":\"eventjob1\",\"type\":\"done\",\"result\":9,\"error\":null}\n\n"
+        assert response_text(resp) == expected
+        assert !response_text(resp).contains("SENTINEL")
+
+        let missing: http.Response = app_call(.Get, "/api/v1/jobs/missing1/events", "X-Request-ID: events-miss\r\n")
+        assert missing.status == 404u16
+        assert_error_headers(missing, "events-miss")
+        assert response_text(missing) == "{\"error\":{\"code\":\"not_found\",\"message\":\"job not found: missing1\",\"details\":null},\"request_id\":\"events-miss\"}"
+
+        let malformed: http.Response = app_call(.Get, "/api/v1/jobs/bad-id/events", "X-Request-ID: events-bad\r\n")
+        assert malformed.status == 400u16
+        assert_error_headers(malformed, "events-bad")
+        assert response_text(malformed).contains("\"code\":\"bad_request\"")
     }
 }

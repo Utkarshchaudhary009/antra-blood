@@ -265,7 +265,7 @@ Mandatory gate for every phase PR:
   - Verify: tests for existing job, terminal job, missing id, non-alphanumeric id, and snapshot-only
     job loaded from disk.
 
-- [ ] P31: Job events SSE route.
+- [x] P31: Job events SSE route.
   - Scope: `GET /api/v1/jobs/{job_id}/events` with SSE headers, event frames for status updates,
     terminal event and stream close, and 404 for unknown ids. Files: `src/jobs.blood`,
     `src/app.blood`.

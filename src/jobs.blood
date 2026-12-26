@@ -467,6 +467,32 @@ pub fn get_value(manager: JobManager, id: str, now_ns: i64) -> Option<std.json.V
     }
 }
 
+pub fn sse_frame(payload: std.json.Value) -> str {
+    "data: ${antra.jsonutil.encode(payload)}\n\n"
+}
+
+pub fn sse_stream(job: Job) -> str {
+    let out: str = ""
+    for event in job.events {
+        let frame: std.json.ObjectBuilder = antra.jsonutil.obj()
+        antra.jsonutil.put_str(mut frame, "job_id", job.id)
+        antra.jsonutil.put_str(mut frame, "type", event.kind)
+        antra.jsonutil.put_str(mut frame, "status", status_str(event.status))
+        antra.jsonutil.put_i64(mut frame, "at_ns", event.at_ns)
+        out.push(sse_frame(antra.jsonutil.finish(move frame)))
+    }
+    let done: std.json.ObjectBuilder = antra.jsonutil.obj()
+    antra.jsonutil.put_str(mut done, "job_id", job.id)
+    antra.jsonutil.put_str(mut done, "type", "done")
+    antra.jsonutil.put_value(mut done, "result", job.result)
+    match job.error {
+        .Some(message) => antra.jsonutil.put_str(mut done, "error", message),
+        .None => antra.jsonutil.put_null(mut done, "error"),
+    }
+    out.push(sse_frame(antra.jsonutil.finish(move done)))
+    out
+}
+
 pub fn status_str(status: JobStatus) -> str {
     match status {
         .Queued => "queued",
