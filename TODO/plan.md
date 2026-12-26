@@ -274,7 +274,7 @@ Mandatory gate for every phase PR:
 
 ### M5 — Library scans and file inspection
 
-- [ ] P32: Path confinement helper.
+- [x] P32: Path confinement helper.
   - Scope: accept optional requested root, default to settings library root, expand `~`, resolve
     symlinks, and reject any path outside root or unresolvable path as `unsafe_request`. Files:
     `src/config.blood`, `src/library.blood`.

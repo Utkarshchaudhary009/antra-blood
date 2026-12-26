@@ -1,0 +1,230 @@
+namespace antra.library
+
+pub fn is_within_root(candidate: str, root: str) -> bool {
+    if candidate == root { return true }
+    let prefix: str = if root.ends_with("/") { root.clone() } else { "${root}/" }
+    candidate.starts_with(prefix)
+}
+
+priv fn validate_path_text(value: str, label: str) fails { antra.errors.AppError } {
+    if value.len() == 0u64 {
+        fail antra.errors.unsafe_request("${label} must not be empty")
+    }
+    for i in 0..value.len() {
+        let b: u8 = value.byte(i)
+        if b < 32u8 || b == 127u8 {
+            fail antra.errors.unsafe_request("${label} contains control characters")
+        }
+        if b == 92u8 {
+            fail antra.errors.unsafe_request("${label} must use forward slashes")
+        }
+    }
+    let start: u64 = if value.starts_with("/") { 1u64 } else { 0u64 }
+    let rest: str = value[start..value.len()].clone()
+    for segment in rest.split("/") {
+        if segment == ".." {
+            fail antra.errors.unsafe_request("${label} must not contain .. segments")
+        }
+    }
+}
+
+priv fn resolve_existing_root(raw: str, label: str) -> str needs { std.sys.Env, std.sys.Fs } fails { antra.errors.AppError } {
+    let trimmed: str = raw.trim()
+    validate_path_text(trimmed, label)?
+    let expanded: str = antra.config.expand_user(trimmed)
+    let resolved: str = try {
+        std.sys.Fs.resolve(expanded)?
+    } catch {
+        std.sys.IoError { .. } => fail antra.errors.unsafe_request("${label} cannot be resolved"),
+    }
+    let meta: std.sys.Stat = try {
+        std.sys.Fs.stat(resolved)?
+    } catch {
+        std.sys.IoError { .. } => fail antra.errors.unsafe_request("${label} cannot be resolved"),
+    }
+    if meta.kind != .Dir {
+        fail antra.errors.unsafe_request("${label} is not a directory")
+    }
+    resolved
+}
+
+pub fn resolve_inside_root(
+    root_resolved: str,
+    raw: str,
+) -> str needs { std.sys.Env, std.sys.Fs } fails { antra.errors.AppError } {
+    let trimmed: str = raw.trim()
+    validate_path_text(trimmed, "path")?
+    let expanded: str = antra.config.expand_user(trimmed)
+    let candidate_raw: str = if expanded.starts_with("/") {
+        expanded
+    } else {
+        std.path.join(root_resolved, expanded)
+    }
+    let candidate_resolved: str = try {
+        std.sys.Fs.resolve(candidate_raw)?
+    } catch {
+        std.sys.IoError { .. } => fail antra.errors.unsafe_request("path cannot be resolved inside library root"),
+    }
+    if !is_within_root(candidate_resolved, root_resolved) {
+        fail antra.errors.unsafe_request("path must stay inside the library root")
+    }
+    try {
+        let _ignored: std.sys.Stat = std.sys.Fs.stat(candidate_resolved)?
+    } catch {
+        std.sys.IoError { .. } => fail antra.errors.unsafe_request("path cannot be resolved inside library root"),
+    }
+    candidate_resolved
+}
+
+pub fn resolve_library_root(
+    settings: antra.config.Settings,
+    requested: Option<str>,
+) -> str needs { std.sys.Env, std.sys.Fs } fails { antra.errors.AppError } {
+    let allowed: str = resolve_existing_root(settings.library_root, "library root")?
+    match requested {
+        .None => allowed,
+        .Some(raw) => {
+            let resolved: str = resolve_inside_root(allowed, raw)?
+            let meta: std.sys.Stat = try {
+                std.sys.Fs.stat(resolved)?
+            } catch {
+                std.sys.IoError { .. } => fail antra.errors.unsafe_request("path cannot be resolved inside library root"),
+            }
+            if meta.kind != .Dir {
+                fail antra.errors.unsafe_request("library root is not a directory")
+            }
+            resolved
+        },
+    }
+}
+
+priv fn test_settings(root: str) -> antra.config.Settings needs { std.sys.Env, std.sys.Env.TestControl } {
+    std.sys.Env.Test.set("ANTRA_LIBRARY_ROOT", root)
+    antra.config.load()
+}
+
+priv struct ConfinementCase {
+    label: str
+    raw: str
+    expected: str
+    reject_code: str
+}
+
+priv fn resolve_outcome(
+    settings: antra.config.Settings,
+    requested: Option<str>,
+) -> Result<str, antra.errors.AppError> needs { std.sys.Env, std.sys.Fs } {
+    try {
+        Result.Ok { value: resolve_library_root(settings, requested)? }
+    } catch {
+        error => Result.Err { error: error },
+    }
+}
+
+test "resolve library root defaults and confines valid paths including tilde and internal symlinks" {
+    provide { std.sys.Env.Test, std.sys.MemFs } {
+        std.sys.Env.Test.set("HOME", "/home/tester")
+        std.sys.Fs.make_dir_all("/home/tester/Music/Albums/Artist")?
+        std.sys.Fs.make_dir_all("/home/tester/Other")?
+        std.sys.Fs.symlink("/home/tester/Music/Albums", "/home/tester/Music/alias")?
+        let settings: antra.config.Settings = test_settings("/unused")
+        settings.library_root = "~/Music"
+
+        assert resolve_library_root(settings, .None)? == "/home/tester/Music"
+
+        let cases: [ConfinementCase; 5] = [
+            ConfinementCase { label: "exact", raw: "/home/tester/Music", expected: "/home/tester/Music", reject_code: "" },
+            ConfinementCase { label: "tilde root", raw: "~/Music", expected: "/home/tester/Music", reject_code: "" },
+            ConfinementCase { label: "subdir", raw: "Albums/Artist", expected: "/home/tester/Music/Albums/Artist", reject_code: "" },
+            ConfinementCase { label: "tilde subdir", raw: "~/Music/Albums", expected: "/home/tester/Music/Albums", reject_code: "" },
+            ConfinementCase { label: "internal symlink", raw: "alias/Artist", expected: "/home/tester/Music/Albums/Artist", reject_code: "" },
+        ]
+        for c in cases {
+            match resolve_outcome(settings, .Some(c.raw.clone())) {
+                .Ok { value } => assert value == c.expected,
+                .Err { .. } => assert false,
+            }
+        }
+    }
+}
+
+test "resolve library root rejects escapes traversal siblings symlinks and empty strings" {
+    provide { std.sys.Env.Test, std.sys.MemFs } {
+        std.sys.Env.Test.set("HOME", "/home/tester")
+        std.sys.Fs.make_dir_all("/music/sub")?
+        std.sys.Fs.make_dir_all("/music-evil/sub")?
+        std.sys.Fs.make_dir_all("/outside")?
+        std.sys.Fs.make_dir_all("/home/tester/Other")?
+        std.sys.Fs.symlink("/outside", "/music/escape")?
+        std.sys.Fs.symlink("/missing-target", "/music/dangling")?
+        std.sys.Fs.write("/music/file.mp3", std.bytes.of_str("x"))?
+        let settings: antra.config.Settings = test_settings("/music")
+
+        let cases: [ConfinementCase; 14] = [
+            ConfinementCase { label: "empty", raw: "", expected: "", reject_code: "unsafe_request" },
+            ConfinementCase { label: "whitespace", raw: "   ", expected: "", reject_code: "unsafe_request" },
+            ConfinementCase { label: "relative parent", raw: "../outside", expected: "", reject_code: "unsafe_request" },
+            ConfinementCase { label: "nested traversal", raw: "sub/../../outside", expected: "", reject_code: "unsafe_request" },
+            ConfinementCase { label: "abs traversal", raw: "/music/../outside", expected: "", reject_code: "unsafe_request" },
+            ConfinementCase { label: "abs outside", raw: "/outside", expected: "", reject_code: "unsafe_request" },
+            ConfinementCase { label: "sibling prefix", raw: "/music-evil", expected: "", reject_code: "unsafe_request" },
+            ConfinementCase { label: "sibling child", raw: "/music-evil/sub", expected: "", reject_code: "unsafe_request" },
+            ConfinementCase { label: "tilde escape", raw: "~/Other", expected: "", reject_code: "unsafe_request" },
+            ConfinementCase { label: "symlink escape", raw: "escape", expected: "", reject_code: "unsafe_request" },
+            ConfinementCase { label: "symlink child escape", raw: "/music/escape/foo", expected: "", reject_code: "unsafe_request" },
+            ConfinementCase { label: "dangling symlink", raw: "dangling", expected: "", reject_code: "unsafe_request" },
+            ConfinementCase { label: "missing path", raw: "does-not-exist", expected: "", reject_code: "unsafe_request" },
+            ConfinementCase { label: "regular file", raw: "file.mp3", expected: "", reject_code: "unsafe_request" },
+        ]
+        for c in cases {
+            match resolve_outcome(settings, .Some(c.raw.clone())) {
+                .Ok { .. } => assert false,
+                .Err { error } => {
+                    assert error.status == 400u16
+                    assert error.code == c.reject_code
+                },
+            }
+        }
+
+        let control: str = "sub"
+        control.push_scalar(1u32)
+        match resolve_outcome(settings, .Some(control)) {
+            .Ok { .. } => assert false,
+            .Err { error } => assert error.code == "unsafe_request",
+        }
+        match resolve_outcome(settings, .Some("sub\\evil")) {
+            .Ok { .. } => assert false,
+            .Err { error } => assert error.code == "unsafe_request",
+        }
+    }
+}
+
+test "resolve library root rejects unresolvable or empty configured root" {
+    provide { std.sys.Env.Test, std.sys.MemFs } {
+        let missing: antra.config.Settings = test_settings("/nope")
+        match resolve_outcome(missing, .None) {
+            .Ok { .. } => assert false,
+            .Err { error } => {
+                assert error.status == 400u16
+                assert error.code == "unsafe_request"
+            },
+        }
+        let empty: antra.config.Settings = test_settings("   ")
+        match resolve_outcome(empty, .None) {
+            .Ok { .. } => assert false,
+            .Err { error } => {
+                assert error.status == 400u16
+                assert error.code == "unsafe_request"
+            },
+        }
+    }
+}
+
+test "is within root handles root slash and sibling prefixes" {
+    assert is_within_root("/music", "/music")
+    assert is_within_root("/music/a/b", "/music")
+    assert !is_within_root("/music-evil", "/music")
+    assert !is_within_root("/music-evil/a", "/music")
+    assert is_within_root("/music", "/")
+    assert !is_within_root("/other", "/music")
+}

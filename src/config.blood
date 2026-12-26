@@ -101,7 +101,7 @@ priv fn env_url(name: str, fallback: str) -> str needs { std.sys.Env } {
     }
 }
 
-priv fn expand_user(raw: str) -> str needs { std.sys.Env } {
+pub fn expand_user(raw: str) -> str needs { std.sys.Env } {
     if raw == "~" {
         match std.sys.home_dir() {
             .Some(home) => home,
