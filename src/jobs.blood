@@ -32,10 +32,13 @@ pub const DEFAULT_WORKERS: u64 = 4u64
 pub struct ManagerState {
     jobs: Vec<Job>,
     keep: u64,
-    max_workers: u64,
-    active_workers: u64,
     seq: u64,
     seed: u64,
+}
+
+pub struct JobManager {
+    state: std.sync.Shared<std.sync.Mutex<ManagerState>>,
+    workers: std.sync.Semaphore,
 }
 
 priv fn now_ns() -> i64 needs { std.sys.Clock } {
@@ -70,157 +73,148 @@ priv fn find_index(state: ManagerState, id: str) -> Option<u64> {
     .None
 }
 
-priv fn trim_locked(mut state: ManagerState) {
-    while state.jobs.len() > state.keep {
-        let oldest_terminal: Option<u64> = .None
-        for i in 0..state.jobs.len() {
-            match state.jobs.get_view(i) {
-                .Some(job) => {
-                    if status_is_terminal(job.status) {
-                        oldest_terminal = .Some(i)
-                        break
+priv fn remove_oldest_terminal_locked(mut state: ManagerState) -> bool {
+    let oldest_terminal: Option<u64> = .None
+    for i in 0..state.jobs.len() {
+        match state.jobs.get_view(i) {
+            .Some(job) => {
+                if status_is_terminal(job.status) {
+                    oldest_terminal = .Some(i)
+                    break
+                }
+            },
+            .None => {},
+        }
+    }
+    match oldest_terminal {
+        .Some(index) => {
+            try {
+                let _: Job = state.jobs.remove(index)?
+                true
+            } catch {
+                std.NotFound { .. } => false,
+            }
+        },
+        .None => false,
+    }
+}
+
+pub fn new_manager(max_workers: u64, keep: u64) -> JobManager {
+    let workers: u64 = if max_workers == 0u64 { 1u64 } else { max_workers }
+    let cap: u64 = if keep == 0u64 { 1u64 } else { keep }
+    JobManager {
+        state: std.sync.Shared.new_mutex<ManagerState>(ManagerState {
+            jobs: Vec.new<Job>(),
+            keep: cap,
+            seq: 0u64,
+            seed: std.sync.next_unique_id(),
+        }),
+        workers: std.sync.Semaphore.new(workers),
+    }
+}
+
+pub fn default_manager() -> JobManager {
+    new_manager(DEFAULT_WORKERS, DEFAULT_KEEP)
+}
+
+pub fn release_manager(move manager: JobManager) {
+    std.sync.Shared.release_mutex(move manager.state)
+}
+
+priv fn create_queued(
+    manager: JobManager,
+    name: str,
+    created_ns: i64,
+) -> str {
+    loop {
+        let maybe_id: Option<str> = std.sync.Shared.with_mutex<ManagerState, Option<str>>(
+            manager.state,
+            |mut state: ManagerState| -> Option<str> {
+                if state.jobs.len() >= state.keep {
+                    if !remove_oldest_terminal_locked(mut state) {
+                        return .None
+                    }
+                }
+                state.seq += 1u64
+                let job_id: str = make_id(state)
+                let events: Vec<JobEvent> = Vec.new<JobEvent>()
+                events.push(JobEvent { kind: "queued", status: .Queued, at_ns: created_ns })
+                let job: Job = Job {
+                    id: job_id.clone(),
+                    name: name.clone(),
+                    status: .Queued,
+                    created_at_ns: created_ns,
+                    started_at_ns: .None,
+                    finished_at_ns: .None,
+                    result: std.json.Value.Null,
+                    error: .None,
+                    events: events,
+                }
+                state.jobs.push(job)
+                .Some(job_id)
+            },
+        )
+        match maybe_id {
+            .Some(job_id) => return job_id,
+            .None => std.tasks.fiber_yield(),
+        }
+    }
+}
+
+priv fn mark_running(manager: JobManager, id: str, started_ns: i64) {
+    let _: () = std.sync.Shared.with_mutex<ManagerState, ()>(
+        manager.state,
+        |mut state: ManagerState| -> () {
+            match find_index(state, id) {
+                .Some(index) => {
+                    match state.jobs.get_cloned(index) {
+                        .Some(job_copy) => {
+                            let job: Job = job_copy
+                            job.status = .Running
+                            job.started_at_ns = .Some(started_ns)
+                            job.events.push(JobEvent {
+                                kind: "started",
+                                status: .Running,
+                                at_ns: started_ns,
+                            })
+                            let _stored: bool = try {
+                                let _: () = state.jobs.set(index, move job)?
+                                true
+                            } catch {
+                                std.NotFound { .. } => false,
+                            }
+                        },
+                        .None => {},
                     }
                 },
                 .None => {},
             }
-        }
-        match oldest_terminal {
-            .Some(index) => {
-                let removed: bool = try {
-                    let _: Job = state.jobs.remove(index)?
-                    true
-                } catch {
-                    std.NotFound { .. } => false,
-                }
-                if !removed { break }
-            },
-            .None => break,
-        }
-    }
-}
-
-pub fn new_manager(max_workers: u64, keep: u64) -> std.sync.Shared<std.sync.Mutex<ManagerState>> needs { std.sys.Clock } {
-    let workers: u64 = if max_workers == 0u64 { 1u64 } else { max_workers }
-    let cap: u64 = if keep == 0u64 { 1u64 } else { keep }
-    let wall: i64 = now_ns()
-    let wall_seed: u64 = if wall < 0i64 { 0u64 } else { wall.to_u64() }
-    let seed: u64 = wall_seed ^ std.sync.next_unique_id()
-    std.sync.Shared.new_mutex<ManagerState>(ManagerState {
-        jobs: Vec.new<Job>(),
-        keep: cap,
-        max_workers: workers,
-        active_workers: 0u64,
-        seq: 0u64,
-        seed: seed,
-    })
-}
-
-pub fn default_manager() -> std.sync.Shared<std.sync.Mutex<ManagerState>> needs { std.sys.Clock } {
-    new_manager(DEFAULT_WORKERS, DEFAULT_KEEP)
-}
-
-priv fn acquire_and_start(manager: std.sync.Shared<std.sync.Mutex<ManagerState>>, id: str) -> bool needs { std.sys.Clock } {
-    loop {
-        let now: i64 = now_ns()
-        let claimed: bool = std.sync.Shared.with_mutex<ManagerState, bool>(
-            manager,
-            |mut state: ManagerState| -> bool {
-                if state.active_workers >= state.max_workers {
-                    return false
-                }
-                state.active_workers += 1u64
-                match find_index(state, id) {
-                    .Some(index) => {
-                        match state.jobs.get_cloned(index) {
-                            .Some(job_copy) => {
-                                let job: Job = job_copy
-                                job.status = .Running
-                                job.started_at_ns = .Some(now)
-                                job.events.push(JobEvent {
-                                    kind: "started",
-                                    status: .Running,
-                                    at_ns: now,
-                                })
-                                let stored: bool = try {
-                                    let _: () = state.jobs.set(index, move job)?
-                                    true
-                                } catch {
-                                    std.NotFound { .. } => false,
-                                }
-                                if !stored {
-                                    state.active_workers -= 1u64
-                                    return false
-                                }
-                                return true
-                            },
-                            .None => {
-                                state.active_workers -= 1u64
-                                return false
-                            },
-                        }
-                    },
-                    .None => {
-                        state.active_workers -= 1u64
-                        return false
-                    },
-                }
-            },
-        )
-        if claimed { return true }
-        std.tasks.fiber_yield()
-    }
+        },
+    )
 }
 
 pub fn submit(
-    manager: std.sync.Shared<std.sync.Mutex<ManagerState>>,
+    manager: JobManager,
     name: str,
     work: () -> std.Result<std.json.Value, str>,
 ) -> Job needs { std.sys.Clock } {
     let created_ns: i64 = now_ns()
-    let id: str = std.sync.Shared.with_mutex<ManagerState, str>(
-        manager,
-        |mut state: ManagerState| -> str {
-            state.seq += 1u64
-            let job_id: str = make_id(state)
-            let events: Vec<JobEvent> = Vec.new<JobEvent>()
-            events.push(JobEvent { kind: "queued", status: .Queued, at_ns: created_ns })
-            let job: Job = Job {
-                id: job_id.clone(),
-                name: name.clone(),
-                status: .Queued,
-                created_at_ns: created_ns,
-                started_at_ns: .None,
-                finished_at_ns: .None,
-                result: std.json.Value.Null,
-                error: .None,
-                events: events,
-            }
-            state.jobs.push(job)
-            trim_locked(mut state)
-            job_id
-        },
-    )
-    let _started: bool = acquire_and_start(manager, id)
+    let id: str = create_queued(manager, name, created_ns)
+    std.sync.Semaphore.acquire(manager.workers, 1u64)
+    let started_ns: i64 = now_ns()
+    mark_running(manager, id, started_ns)
     let outcome: std.Result<std.json.Value, str> = work()
     let finished_ns: i64 = now_ns()
     let updated: Option<Job> = std.sync.Shared.with_mutex<ManagerState, Option<Job>>(
-        manager,
+        manager.state,
         |mut state: ManagerState| -> Option<Job> {
             let maybe_index: Option<u64> = find_index(state, id)
             match maybe_index {
-                .None => {
-                    if state.active_workers > 0u64 { state.active_workers -= 1u64 }
-                    trim_locked(mut state)
-                    .None
-                },
+                .None => .None,
                 .Some(index) => {
                     let maybe_copy: Option<Job> = state.jobs.get_cloned(index)
                     match maybe_copy {
-                        .None => {
-                            if state.active_workers > 0u64 { state.active_workers -= 1u64 }
-                            trim_locked(mut state)
-                            .None
-                        },
+                        .None => .None,
                         .Some(copy) => {
                             let job: Job = copy
                             job.finished_at_ns = .Some(finished_ns)
@@ -248,20 +242,14 @@ pub fn submit(
                             } catch {
                                 std.NotFound { .. } => false,
                             }
-                            if !stored {
-                                if state.active_workers > 0u64 { state.active_workers -= 1u64 }
-                                trim_locked(mut state)
-                                return .None
-                            }
-                            if state.active_workers > 0u64 { state.active_workers -= 1u64 }
-                            trim_locked(mut state)
-                            .Some(returned)
+                            if stored { .Some(returned) } else { .None }
                         },
                     }
                 },
             }
         },
     )
+    std.sync.Semaphore.release(manager.workers, 1u64)
     match updated {
         .Some(job) => job,
         .None => Job {
@@ -269,7 +257,7 @@ pub fn submit(
             name: name.clone(),
             status: .Failed,
             created_at_ns: created_ns,
-            started_at_ns: .None,
+            started_at_ns: .Some(started_ns),
             finished_at_ns: .Some(finished_ns),
             result: std.json.Value.Null,
             error: .Some("job state was evicted before completion"),
@@ -278,20 +266,16 @@ pub fn submit(
     }
 }
 
-pub fn list_jobs(manager: std.sync.Shared<std.sync.Mutex<ManagerState>>) -> Vec<Job> {
+pub fn list_jobs(manager: JobManager) -> Vec<Job> {
     std.sync.Shared.with_mutex<ManagerState, Vec<Job>>(
-        manager,
+        manager.state,
         |mut state: ManagerState| -> Vec<Job> { state.jobs.clone() },
     )
 }
 
-pub fn release_manager(move manager: std.sync.Shared<std.sync.Mutex<ManagerState>>) {
-    std.sync.Shared.release_mutex(move manager)
-}
-
-pub fn get_job(manager: std.sync.Shared<std.sync.Mutex<ManagerState>>, id: str) -> Option<Job> {
+pub fn get_job(manager: JobManager, id: str) -> Option<Job> {
     std.sync.Shared.with_mutex<ManagerState, Option<Job>>(
-        manager,
+        manager.state,
         |mut state: ManagerState| -> Option<Job> {
             match find_index(state, id) {
                 .Some(index) => state.jobs.get_cloned(index),
@@ -686,6 +670,57 @@ test "job manager ids are non-empty alphanumeric and unique" {
                 assert digit || upper || lower
             }
             previous = job.id
+        }
+        let other = new_manager(1u64, 10u64)
+        let other_job: Job = submit(
+            other,
+            "other",
+            || -> std.Result<std.json.Value, str> {
+                Result.Ok { value: std.json.Value.Null }
+            },
+        )
+        assert other_job.id != previous
+        release_manager(move other)
+        release_manager(move manager)
+    }
+}
+
+test "job manager bounds saturated queue to keep and evicts after completion" {
+    provide { std.tasks.Tasks = std.tasks.PoolTasks, std.sys.Clock.Fixed } {
+        let manager = new_manager(2u64, 2u64)
+        let barrier: std.sync.Barrier = std.sync.Barrier.new(2u64)
+        let jobs: Vec<Job> = scope {
+            let t1 = fork {
+                submit(manager, "one", || -> std.Result<std.json.Value, str> {
+                    let _: bool = std.sync.Barrier.wait(barrier)
+                    Result.Ok { value: std.json.Value.from_i64(1i64) }
+                })
+            }
+            let t2 = fork {
+                submit(manager, "two", || -> std.Result<std.json.Value, str> {
+                    let _: bool = std.sync.Barrier.wait(barrier)
+                    Result.Ok { value: std.json.Value.from_i64(2i64) }
+                })
+            }
+            let t3 = fork {
+                submit(manager, "three", || -> std.Result<std.json.Value, str> {
+                    Result.Ok { value: std.json.Value.from_i64(3i64) }
+                })
+            }
+            let out: Vec<Job> = Vec.new()
+            out.push(std.tasks.Task.join(move t1).ok() ?? failed_placeholder())
+            out.push(std.tasks.Task.join(move t2).ok() ?? failed_placeholder())
+            out.push(std.tasks.Task.join(move t3).ok() ?? failed_placeholder())
+            out
+        }
+        assert jobs.len() == 3u64
+        for job in jobs {
+            assert job.status == .Succeeded
+        }
+        let stored: Vec<Job> = list_jobs(manager)
+        assert stored.len() == 2u64
+        for job in stored {
+            assert job.status == .Succeeded
         }
         release_manager(move manager)
     }
