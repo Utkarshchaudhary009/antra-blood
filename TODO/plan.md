@@ -215,11 +215,17 @@ Mandatory gate for every phase PR:
     `unsafe_request`, writes disabled returns 403 `forbidden`, writes enabled writes only inside
     root, and failed write does not leave temp file.
 
-- [ ] P25: Playlist import route.
-  - Scope: `POST /api/v1/playlists/import` accepting multipart Antra JSON playlist payload and
-    returning normalized import response. Files: `src/playlist.blood`, `src/app.blood`.
+- [x] P25a: Playlist import parsing and normalization.
+  - Scope: multipart file extraction and Antra JSON playlist normalization. Files:
+    `src/playlist.blood`.
+  - Verify: tests for valid payload, non-JSON, wrong top-level type, empty tracks, extra fields,
+    unicode, and malformed multipart cases.
+
+- [ ] P25b: Playlist import route.
+  - Scope: `POST /api/v1/playlists/import` returning normalized import response. Files:
+    `src/app.blood`.
   - Verify: tests for valid payload, missing file part, non-JSON, wrong top-level type, empty
-    tracks, extra fields, and unicode; malformed cases return exact error envelope.
+    tracks, extra fields, unicode, and exact error envelopes.
 
 ### M4 — Jobs
 
