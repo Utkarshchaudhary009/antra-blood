@@ -563,6 +563,140 @@ pub fn txt_content(request: PlaylistExportRequest) -> str {
     txt_from_tracks(request.tracks, request.audio_extension)
 }
 
+pub fn export_content(request: PlaylistExportRequest) -> str {
+    let format: str = request.format.clone()
+    if format == "csv" { return csv_content(request) }
+    if format == "m3u8" { return m3u8_content(request) }
+    if format == "xspf" { return xspf_content(request) }
+    if format == "json" { return json_content(request) }
+    if format == "txt" { return txt_content(request) }
+    ""
+}
+
+priv fn fill_names(spec: str, mut out: buf<std.json.Value>) {
+    for part in spec.split(",") {
+        let name: str = part.trim()
+        if name.len() > 0u64 { antra.jsonutil.push_str(mut out, name) }
+    }
+}
+
+pub fn export_summary(
+    path: str,
+    format: str,
+    track_count: u64,
+    bytes_written: u64,
+) -> std.json.Value {
+    let columns: buf<std.json.Value> = antra.jsonutil.arr()
+    let omitted: buf<std.json.Value> = antra.jsonutil.arr()
+    if format == "csv" {
+        fill_names("title,artist,album,duration_ms,path", mut columns)
+    } else if format == "m3u8" || format == "xspf" {
+        fill_names("title,artist,duration_ms,location", mut columns)
+        fill_names("album", mut omitted)
+    } else if format == "json" {
+        fill_names("title,artist,album,duration_ms,location", mut columns)
+    } else if format == "txt" {
+        fill_names("title,artist", mut columns)
+        fill_names("album,duration_ms,location", mut omitted)
+    }
+    let root: std.json.ObjectBuilder = antra.jsonutil.obj()
+    antra.jsonutil.put_str(mut root, "path", path)
+    antra.jsonutil.put_str(mut root, "format", format)
+    antra.jsonutil.put_u64(mut root, "track_count", track_count)
+    antra.jsonutil.put_value(mut root, "columns", antra.jsonutil.list(move columns))
+    antra.jsonutil.put_value(mut root, "omitted_columns", antra.jsonutil.list(move omitted))
+    antra.jsonutil.put_u64(mut root, "bytes", bytes_written)
+    antra.jsonutil.finish(move root)
+}
+
+pub fn confining_save_path(
+    raw: str,
+    library_root: str,
+) -> str needs { std.sys.Fs } fails { antra.errors.AppError } {
+    let value: str = raw.trim()
+    if value.len() == 0u64 {
+        fail antra.errors.unsafe_request("save_path must name a file")
+    }
+    if value.ends_with("/") {
+        fail antra.errors.unsafe_request("save_path must name a file")
+    }
+    for i in 0..value.len() {
+        let b: u8 = value.byte(i)
+        if b < 32u8 || b == 127u8 {
+            fail antra.errors.unsafe_request("save_path contains control characters")
+        }
+        if b == 92u8 {
+            fail antra.errors.unsafe_request("save_path must use forward slashes")
+        }
+    }
+    let absolute: bool = value.starts_with("/")
+    let start: u64 = if absolute { 1u64 } else { 0u64 }
+    let segment_start: u64 = start
+    let i: u64 = start
+    while i < value.len() {
+        if value.byte(i) == 47u8 {
+            let segment: str = value[segment_start..i]
+            if segment.len() == 0u64 {
+                fail antra.errors.unsafe_request("save_path contains an empty segment")
+            }
+            if segment == "." || segment == ".." {
+                fail antra.errors.unsafe_request("save_path must not contain . or .. segments")
+            }
+            segment_start = i + 1u64
+        }
+        i = i + 1u64
+    }
+    let last: str = value[segment_start..value.len()]
+    if last.len() == 0u64 {
+        fail antra.errors.unsafe_request("save_path contains an empty segment")
+    }
+    if last == "." || last == ".." {
+        fail antra.errors.unsafe_request("save_path must not contain . or .. segments")
+    }
+    let root: str = library_root.trim()
+    if root.len() == 0u64 {
+        fail antra.errors.unsafe_request("library root is not configured")
+    }
+    let candidate_raw: str = if absolute {
+        value.clone()
+    } else {
+        std.path.join(root, value)
+    }
+    let root_resolved: str = try {
+        std.sys.Fs.resolve(root)?
+    } catch {
+        std.sys.IoError { .. } => fail antra.errors.unsafe_request("library root cannot be resolved"),
+    }
+    let candidate_resolved: str = try {
+        std.sys.Fs.resolve(candidate_raw)?
+    } catch {
+        std.sys.IoError { .. } => fail antra.errors.unsafe_request("save_path must stay inside the library root"),
+    }
+    let prefix: str = if root_resolved.ends_with("/") {
+        root_resolved.clone()
+    } else {
+        "${root_resolved}/"
+    }
+    if candidate_resolved.len() <= prefix.len() || !candidate_resolved.starts_with(prefix) {
+        fail antra.errors.unsafe_request("save_path must stay inside the library root")
+    }
+    candidate_resolved
+}
+
+pub fn write_export_file(
+    path: str,
+    content: str,
+) -> u64 needs { std.sys.Fs } fails { antra.errors.AppError } {
+    let bytes: Vec<u8> = std.bytes.of_str(content)
+    let written: u64 = bytes.len()
+    try {
+        std.sys.Fs.write_atomic(path, bytes.view_of())?
+    } catch {
+        std.sys.IoError { .. } => fail antra.errors.internal_error("failed to write playlist export"),
+    }
+    written
+}
+
 test "json exporter emits stable golden bytes with missing optional fields" {
     let tracks: buf<std.json.Value> = antra.jsonutil.arr()
     antra.jsonutil.push_value(mut tracks, std.json.Value.parse("{\"title\":\"Song\",\"artists\":[\"Artist\"],\"album\":\"Album\",\"duration_ms\":1234,\"path\":\"/music/song.flac\"}")?)
@@ -710,4 +844,61 @@ test "csv_content uses request audio extension and preserves track order" {
     let request: PlaylistExportRequest = parse_export_request(b"{\"tracks\":[{\"title\":\"First\",\"artists\":[\"A\"]},{\"title\":\"Second\",\"artists\":[\"B\"],\"album\":\"Record\"}],\"format\":\"csv\",\"audio_extension\":\"mp3\"}")?
     let expected: str = "title,artist,album,duration_ms,path\nFirst,A,,,A/First.mp3\nSecond,B,Record,,B/Record/Second.mp3\n"
     assert csv_content(request) == expected
+}
+
+test "export summary reports deterministic columns and bytes for every format" {
+    assert antra.jsonutil.encode(export_summary("/library/out.csv", "csv", 2u64, 42u64)) == "{\"path\":\"/library/out.csv\",\"format\":\"csv\",\"track_count\":2,\"columns\":[\"title\",\"artist\",\"album\",\"duration_ms\",\"path\"],\"omitted_columns\":[],\"bytes\":42}"
+    assert antra.jsonutil.encode(export_summary("/library/out.m3u8", "m3u8", 1u64, 7u64)) == "{\"path\":\"/library/out.m3u8\",\"format\":\"m3u8\",\"track_count\":1,\"columns\":[\"title\",\"artist\",\"duration_ms\",\"location\"],\"omitted_columns\":[\"album\"],\"bytes\":7}"
+    assert antra.jsonutil.encode(export_summary("/library/out.xspf", "xspf", 1u64, 8u64)) == "{\"path\":\"/library/out.xspf\",\"format\":\"xspf\",\"track_count\":1,\"columns\":[\"title\",\"artist\",\"duration_ms\",\"location\"],\"omitted_columns\":[\"album\"],\"bytes\":8}"
+    assert antra.jsonutil.encode(export_summary("/library/out.json", "json", 3u64, 9u64)) == "{\"path\":\"/library/out.json\",\"format\":\"json\",\"track_count\":3,\"columns\":[\"title\",\"artist\",\"album\",\"duration_ms\",\"location\"],\"omitted_columns\":[],\"bytes\":9}"
+    assert antra.jsonutil.encode(export_summary("/library/out.txt", "txt", 3u64, 10u64)) == "{\"path\":\"/library/out.txt\",\"format\":\"txt\",\"track_count\":3,\"columns\":[\"title\",\"artist\"],\"omitted_columns\":[\"album\",\"duration_ms\",\"location\"],\"bytes\":10}"
+}
+
+priv fn path_rejection_code(raw: str, root: str) -> str needs { std.sys.Fs } {
+    let outcome: Result<str, antra.errors.AppError> = try {
+        Result.Ok { value: confining_save_path(raw, root)? }
+    } catch {
+        error => Result.Err { error: error },
+    }
+    match outcome {
+        .Ok { .. } => "",
+        .Err { error } => error.code.clone(),
+    }
+}
+
+test "confining save path accepts relative absolute and nested paths inside library root" {
+    provide { std.sys.MemFs } {
+        std.sys.Fs.make_dir_all("/library")?
+        assert confining_save_path("out.csv", "/library")? == "/library/out.csv"
+        assert confining_save_path("/library/out.csv", "/library")? == "/library/out.csv"
+        assert confining_save_path("sub/out.csv", "/library")? == "/library/sub/out.csv"
+        assert confining_save_path("/library/sub/out.csv", "/library")? == "/library/sub/out.csv"
+        assert confining_save_path("out.csv", "/library/")? == "/library/out.csv"
+    }
+}
+
+test "confining save path rejects traversal separators escapes and control bytes" {
+    provide { std.sys.MemFs } {
+        std.sys.Fs.make_dir_all("/library/sub")?
+        std.sys.Fs.make_dir_all("/outside")?
+        std.sys.Fs.symlink("/outside", "/library/escape")?
+        assert path_rejection_code("", "/library") == "unsafe_request"
+        assert path_rejection_code("   ", "/library") == "unsafe_request"
+        assert path_rejection_code("../outside.csv", "/library") == "unsafe_request"
+        assert path_rejection_code("sub/../outside.csv", "/library") == "unsafe_request"
+        assert path_rejection_code("./out.csv", "/library") == "unsafe_request"
+        assert path_rejection_code("/library/../outside.csv", "/library") == "unsafe_request"
+        assert path_rejection_code("/outside/out.csv", "/library") == "unsafe_request"
+        assert path_rejection_code("/library-evil/out.csv", "/library") == "unsafe_request"
+        assert path_rejection_code("/library", "/library") == "unsafe_request"
+        assert path_rejection_code("sub/", "/library") == "unsafe_request"
+        assert path_rejection_code("sub//out.csv", "/library") == "unsafe_request"
+        assert path_rejection_code("dir\\out.csv", "/library") == "unsafe_request"
+        assert path_rejection_code("escape/out.csv", "/library") == "unsafe_request"
+        let control: str = "out"
+        control.push_scalar(1u32)
+        control.push(".csv")
+        assert path_rejection_code(control, "/library") == "unsafe_request"
+        assert path_rejection_code("out.csv", "") == "unsafe_request"
+    }
 }

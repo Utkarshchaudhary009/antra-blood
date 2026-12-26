@@ -774,6 +774,62 @@ priv fn health_value(settings: antra.config.Settings) -> std.json.Value needs { 
     antra.jsonutil.finish(move o)
 }
 
+priv fn playlist_download_response(format: str, move content: str) -> http.Response {
+    let media_type: str = if format == "csv" || format == "txt" {
+        "text/plain"
+    } else {
+        "application/octet-stream"
+    }
+    let disposition: str = "attachment; filename=\"playlist.${format}\""
+    http.Response.text(200u16, move content)
+        .with_header("Content-Type", media_type)
+        .with_header("Content-Disposition", disposition)
+}
+
+priv fn handle_playlist_export(
+    req: http.Request,
+    settings: antra.config.Settings,
+    request_id: str,
+) -> http.Response needs { std.sys.Fs } {
+    let request: antra.playlist.PlaylistExportRequest = try {
+        antra.playlist.parse_export_request(req.body_bytes())?
+    } catch {
+        error => return error_response_with_id(error, request_id),
+    }
+    let format: str = request.format.clone()
+    let track_count: u64 = std.buf.len(request.tracks)
+    let save_path: Option<str> = request.save_path.clone()
+    match save_path {
+        .Some(raw_path) => {
+            if !settings.allow_writes {
+                return error_response_with_id(
+                    antra.errors.forbidden("write operations are disabled; set ANTRA_ALLOW_WRITES=1 to enable"),
+                    request_id,
+                )
+            }
+            let path: str = try {
+                antra.playlist.confining_save_path(raw_path, settings.library_root)?
+            } catch {
+                error => return error_response_with_id(error, request_id),
+            }
+            let content: str = antra.playlist.export_content(request)
+            let written: u64 = try {
+                antra.playlist.write_export_file(path, content)?
+            } catch {
+                error => return error_response_with_id(error, request_id),
+            }
+            http.Response.json(
+                200u16,
+                antra.playlist.export_summary(path, format, track_count, written),
+            )
+        },
+        .None => {
+            let content: str = antra.playlist.export_content(request)
+            playlist_download_response(format, move content)
+        },
+    }
+}
+
 layer AntraApp: http.App needs { std.sys.Env, std.sys.Clock, std.sys.Fs } {
     let limiter: std.sync.Shared<std.sync.Mutex<RateLimiter>> =
         std.sync.Shared.new_mutex<RateLimiter>(rate_limiter_new(120i64))
@@ -785,6 +841,7 @@ layer AntraApp: http.App needs { std.sys.Env, std.sys.Clock, std.sys.Fs } {
         b.add(.Get, "/api/v1/system/status", 4u32)?
         b.add(.Get, "/api/v1/system/config", 5u32)?
         b.add(.Get, "/api/v1/playlists/formats", 6u32)?
+        b.add(.Post, "/api/v1/playlists/export", 7u32)?
     }
 
     fn handle(mut req: http.Request) -> http.Response {
@@ -826,6 +883,7 @@ layer AntraApp: http.App needs { std.sys.Env, std.sys.Clock, std.sys.Fs } {
             5u32 => http.Response.text(200u16, antra.config.snapshot_json(settings))
                 .with_header("Content-Type", "application/json"),
             6u32 => http.Response.json(200u16, antra.playlist.formats_value()),
+            7u32 => handle_playlist_export(req, settings, request_id),
             _ => error_response_with_id(antra.errors.not_found("route not found"), request_id),
         }
         response_with_context(req, move response, request_id, cors)
@@ -836,8 +894,13 @@ priv fn app_call(
     method: http.Method,
     target: str,
     headers: str = "",
+    body: str = "",
 ) -> http.Response needs { http.App } {
-    http.call(method, target, headers)
+    http.call(method, target, headers, body)
+}
+
+priv fn export_call(request_id: str, body: str) -> http.Response needs { http.App } {
+    app_call(.Post, "/api/v1/playlists/export", "X-Request-ID: ${request_id}\r\nContent-Type: application/json\r\n", body)
 }
 
 test "router dispatch centralizes 404 and 405 envelopes with metadata" {
@@ -1099,5 +1162,107 @@ test "playlist formats route returns exact body with request id and limiter" {
         assert limited.header("Content-Type") == .Some("application/json")
         assert limited.header(REQUEST_ID_HEADER) == .Some("fmt-2")
         assert response_text(limited) == "{\"error\":{\"code\":\"rate_limited\",\"message\":\"rate limit exceeded (1/min)\",\"details\":{\"retry_after_seconds\":60}},\"request_id\":\"fmt-2\"}"
+    }
+}
+
+test "playlist export route returns exact downloads for all five formats" {
+    provide { std.sys.Env.Test, std.sys.Clock.Fixed, std.sys.MemFs, AntraApp } {
+        for format in ["csv", "m3u8", "xspf", "json", "txt"] {
+            let body: str = "{\"tracks\":[{\"title\":\"Song\",\"artists\":[\"Artist\"],\"path\":\"/music/song.flac\"}],\"format\":\"${format}\"}"
+            let resp: http.Response = export_call("exp-${format}", body)
+            assert resp.status == 200u16
+            let media: str = if format == "csv" || format == "txt" { "text/plain" } else { "application/octet-stream" }
+            assert resp.header("Content-Type") == .Some(media)
+            assert resp.header("Content-Disposition") == .Some("attachment; filename=\"playlist.${format}\"")
+            assert resp.header(REQUEST_ID_HEADER) == .Some("exp-${format}")
+            assert resp.header("Access-Control-Allow-Origin") == .Some("*")
+            let expected: str = if format == "csv" {
+                "title,artist,album,duration_ms,path\nSong,Artist,,,/music/song.flac\n"
+            } else if format == "m3u8" {
+                "#EXTM3U\n#EXTINF:-1,Artist - Song\n/music/song.flac\n"
+            } else if format == "xspf" {
+                "<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n<playlist version=\"1\" xmlns=\"http://xspf.org/ns/0/\">\n  <title>Playlist</title>\n  <trackList>\n    <track>\n      <location>/music/song.flac</location>\n      <title>Song</title>\n      <creator>Artist</creator>\n    </track>\n  </trackList>\n</playlist>\n"
+            } else if format == "json" {
+                "{\"name\":\"Playlist\",\"tracks\":[{\"title\":\"Song\",\"artist\":\"Artist\",\"album\":\"\",\"duration_ms\":null,\"location\":\"/music/song.flac\"}]}"
+            } else {
+                "Artist - Song\n"
+            }
+            assert response_text(resp) == expected
+        }
+    }
+}
+
+test "playlist export route rejects invalid payloads with exact error envelopes" {
+    provide { std.sys.Env.Test, std.sys.Clock.Fixed, std.sys.MemFs, AntraApp } {
+        let resp: http.Response = export_call("exp-bad", "{not json")
+        assert resp.status == 400u16
+        assert resp.header("Content-Type") == .Some("application/json")
+        assert resp.header(REQUEST_ID_HEADER) == .Some("exp-bad")
+        assert response_text(resp) == "{\"error\":{\"code\":\"bad_request\",\"message\":\"request body must be valid JSON\",\"details\":null},\"request_id\":\"exp-bad\"}"
+        let invalid: http.Response = export_call("exp-fmt", "{\"tracks\":[{\"title\":\"Song\"}],\"format\":\"xml\"}")
+        assert invalid.status == 400u16
+        assert response_text(invalid) == "{\"error\":{\"code\":\"bad_request\",\"message\":\"format must be one of csv, m3u8, xspf, json, txt\",\"details\":null},\"request_id\":\"exp-fmt\"}"
+    }
+}
+
+test "playlist export save_path requires writes enabled before touching files" {
+    provide { std.sys.Env.Test, std.sys.Clock.Fixed, std.sys.MemFs, AntraApp } {
+        std.sys.Env.Test.set("ANTRA_LIBRARY_ROOT", "/library")
+        std.sys.Env.Test.set("ANTRA_ALLOW_WRITES", "0")
+        std.sys.Fs.make_dir_all("/library")?
+        let resp: http.Response = export_call("exp-403", "{\"tracks\":[{\"title\":\"Song\"}],\"format\":\"csv\",\"save_path\":\"/library/out.csv\"}")
+        assert resp.status == 403u16
+        assert resp.header("Content-Type") == .Some("application/json")
+        assert resp.header(REQUEST_ID_HEADER) == .Some("exp-403")
+        assert response_text(resp) == "{\"error\":{\"code\":\"forbidden\",\"message\":\"write operations are disabled; set ANTRA_ALLOW_WRITES=1 to enable\",\"details\":null},\"request_id\":\"exp-403\"}"
+        let exists: bool = std.sys.Fs.exists("/library/out.csv")?
+        assert !exists
+    }
+}
+
+test "playlist export save_path writes only inside library root" {
+    provide { std.sys.Env.Test, std.sys.Clock.Fixed, std.sys.MemFs, AntraApp } {
+        std.sys.Env.Test.set("ANTRA_LIBRARY_ROOT", "/library")
+        std.sys.Env.Test.set("ANTRA_ALLOW_WRITES", "1")
+        std.sys.Fs.make_dir_all("/library/sub")?
+        std.sys.Fs.make_dir_all("/outside")?
+        std.sys.Fs.symlink("/outside", "/library/escape")?
+        let ok: http.Response = export_call("exp-ok", "{\"tracks\":[{\"title\":\"Song\",\"artists\":[\"Artist\"],\"path\":\"/music/song.flac\"}],\"format\":\"csv\",\"save_path\":\"sub/out.csv\"}")
+        assert ok.status == 200u16
+        assert ok.header("Content-Type") == .Some("application/json")
+        assert ok.header(REQUEST_ID_HEADER) == .Some("exp-ok")
+        let expected_content: str = "title,artist,album,duration_ms,path\nSong,Artist,,,/music/song.flac\n"
+        let written: str = std.sys.Fs.read_text("/library/sub/out.csv")?
+        assert written == expected_content
+        let expected_bytes: u64 = expected_content.len()
+        let expected_summary: str = "{\"path\":\"/library/sub/out.csv\",\"format\":\"csv\",\"track_count\":1,\"columns\":[\"title\",\"artist\",\"album\",\"duration_ms\",\"path\"],\"omitted_columns\":[],\"bytes\":${expected_bytes}}"
+        assert response_text(ok) == expected_summary
+        let traversal: http.Response = export_call("exp-traverse", "{\"tracks\":[{\"title\":\"Song\"}],\"format\":\"txt\",\"save_path\":\"../outside.csv\"}")
+        assert traversal.status == 400u16
+        assert traversal.header("Content-Type") == .Some("application/json")
+        assert response_text(traversal) == "{\"error\":{\"code\":\"unsafe_request\",\"message\":\"save_path must not contain . or .. segments\",\"details\":null},\"request_id\":\"exp-traverse\"}"
+        let symlink_escape: http.Response = export_call("exp-link", "{\"tracks\":[{\"title\":\"Song\"}],\"format\":\"txt\",\"save_path\":\"escape/out.csv\"}")
+        assert symlink_escape.status == 400u16
+        assert response_text(symlink_escape) == "{\"error\":{\"code\":\"unsafe_request\",\"message\":\"save_path must stay inside the library root\",\"details\":null},\"request_id\":\"exp-link\"}"
+        let outside_row: bool = std.sys.Fs.exists("/outside.csv")?
+        let outside_target: bool = std.sys.Fs.exists("/outside/out.csv")?
+        assert !outside_row
+        assert !outside_target
+    }
+}
+
+test "playlist export failed write leaves no temporary file behind" {
+    provide { std.sys.Env.Test, std.sys.Clock.Fixed, std.sys.MemFs, AntraApp } {
+        std.sys.Env.Test.set("ANTRA_LIBRARY_ROOT", "/library")
+        std.sys.Env.Test.set("ANTRA_ALLOW_WRITES", "1")
+        std.sys.Fs.make_dir_all("/library/blocked.csv")?
+        let resp: http.Response = export_call("exp-fail", "{\"tracks\":[{\"title\":\"Song\"}],\"format\":\"txt\",\"save_path\":\"blocked.csv\"}")
+        assert resp.status == 500u16
+        assert resp.header("Content-Type") == .Some("application/json")
+        assert response_text(resp) == "{\"error\":{\"code\":\"internal_error\",\"message\":\"failed to write playlist export\",\"details\":null},\"request_id\":\"exp-fail\"}"
+        let entries: Vec<std.sys.DirEntry> = std.sys.Fs.list("/library")?
+        assert entries.len() == 1u64
+        assert entries[0u64].name == "blocked.csv"
+        assert entries[0u64].kind is .Dir
     }
 }

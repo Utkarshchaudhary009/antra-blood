@@ -206,7 +206,7 @@ Mandatory gate for every phase PR:
   - Verify: golden-byte tests for both formats, unicode, missing optional fields, and JSON round
     trip of exported bytes.
 
-- [ ] P24: Playlist export route and file-safety rules.
+- [x] P24: Playlist export route and file-safety rules.
   - Scope: `POST /api/v1/playlists/export`: return download with correct content type and
     Content-Disposition filename for inline export; for `save_path`, enforce library-root
     confinement, filename sanitization, and `allow_writes` gate. Files: `src/playlist.blood`,
