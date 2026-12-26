@@ -200,7 +200,7 @@ Mandatory gate for every phase PR:
   - Verify: golden output parsed with a strict XML check or exact bytes for `&<>"'`, unicode, empty
     playlist, and track ordering.
 
-- [ ] P23: JSON and TXT exporters.
+- [x] P23: JSON and TXT exporters.
   - Scope: stable JSON structure for playlist payload and human-readable TXT lines; empty playlist
     behavior defined. Files: `src/playlist.blood`.
   - Verify: golden-byte tests for both formats, unicode, missing optional fields, and JSON round
