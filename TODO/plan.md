@@ -221,7 +221,7 @@ Mandatory gate for every phase PR:
   - Verify: tests for valid payload, non-JSON, wrong top-level type, empty tracks, extra fields,
     unicode, and malformed multipart cases.
 
-- [ ] P25b: Playlist import route.
+- [x] P25b: Playlist import route.
   - Scope: `POST /api/v1/playlists/import` returning normalized import response. Files:
     `src/app.blood`.
   - Verify: tests for valid payload, missing file part, non-JSON, wrong top-level type, empty
