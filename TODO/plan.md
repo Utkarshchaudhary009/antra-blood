@@ -304,7 +304,7 @@ Mandatory gate for every phase PR:
   - Verify: fixture tree tests for candidate filters, empty tree, nested dirs, size sum, sorted
     output, and confinement error.
 
-- [ ] P36: Async library write routes.
+- [x] P36: Async library write routes.
   - Scope: `POST /api/v1/library/dedupe/albums`, `/dedupe/songs`, and `/cleanup` returning 202
     JobAccepted with job id, default `dry_run=true`, requiring writes enabled for destructive
     execution. Files: `src/library.blood`, `src/jobs.blood`, `src/app.blood`.

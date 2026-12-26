@@ -957,6 +957,47 @@ priv fn handle_cleanup_candidates(
     http.Response.json(200u16, antra.library.cleanup_candidates_value(resolved, candidates))
 }
 
+priv fn handle_library_write(
+    jobs: antra.jobs.JobManager,
+    req: http.Request,
+    settings: antra.config.Settings,
+    request_id: str,
+    kind: str,
+) -> http.Response needs { std.sys.Env, std.sys.Clock, std.sys.Fs } {
+    let payload: antra.library.LibraryWriteRequest = try {
+        antra.library.parse_write_request(req.body_bytes())?
+    } catch {
+        error => return error_response_with_id(error, request_id),
+    }
+    let resolved: str = try {
+        antra.library.resolve_library_root(settings, payload.root)?
+    } catch {
+        error => return error_response_with_id(error, request_id),
+    }
+    if !payload.dry_run && !settings.allow_writes {
+        return error_response_with_id(
+            antra.errors.forbidden("write operations are disabled; set ANTRA_ALLOW_WRITES=1 to enable"),
+            request_id,
+        )
+    }
+    let job_name: str = "library.${kind}"
+    let job_id: str = match antra.jobs.begin_run(jobs, job_name) {
+        .Ok(value) => value,
+        .Err(message) => return error_response_with_id(antra.errors.internal_error(message), request_id),
+    }
+    let report: std.json.Value = if kind == "dedupe.albums" {
+        antra.library.dedupe_duplicate_albums(resolved, payload.dry_run)
+    } else if kind == "dedupe.songs" {
+        antra.library.dedupe_duplicate_songs(resolved, payload.dry_run)
+    } else {
+        antra.library.cleanup_project_junk(resolved, payload.dry_run)
+    }
+    match antra.jobs.complete_run(jobs, job_id, Result.Ok { value: report }) {
+        .Ok(job) => http.Response.json(202u16, antra.jobs.accepted_value(job)),
+        .Err(message) => error_response_with_id(antra.errors.internal_error(message), request_id),
+    }
+}
+
 priv fn handle_job_events(jobs: antra.jobs.JobManager, id: str, request_id: str) -> http.Response needs { std.sys.Fs } {
     if !antra.jobs.safe_job_id(id) {
         return error_response_with_id(antra.errors.bad_request("job_id must be 1-128 alphanumeric characters"), request_id)
@@ -991,6 +1032,9 @@ layer AntraApp: http.App needs { std.sys.Env, std.sys.Clock, std.sys.Fs } {
         b.add(.Get, "/api/v1/library/duplicates/albums", 12u32)?
         b.add(.Get, "/api/v1/library/duplicates/songs", 13u32)?
         b.add(.Get, "/api/v1/library/cleanup/candidates", 14u32)?
+        b.add(.Post, "/api/v1/library/dedupe/albums", 15u32)?
+        b.add(.Post, "/api/v1/library/dedupe/songs", 16u32)?
+        b.add(.Post, "/api/v1/library/cleanup", 17u32)?
     }
 
     fn handle(mut req: http.Request) -> http.Response {
@@ -1041,6 +1085,9 @@ layer AntraApp: http.App needs { std.sys.Env, std.sys.Clock, std.sys.Fs } {
             12u32 => handle_duplicate_albums(req, settings, request_id),
             13u32 => handle_duplicate_songs(req, settings, request_id),
             14u32 => handle_cleanup_candidates(req, settings, request_id),
+            15u32 => handle_library_write(jobs, req, settings, request_id, "dedupe.albums"),
+            16u32 => handle_library_write(jobs, req, settings, request_id, "dedupe.songs"),
+            17u32 => handle_library_write(jobs, req, settings, request_id, "cleanup"),
             _ => error_response_with_id(antra.errors.not_found("route not found"), request_id),
         }
         response_with_context(req, move response, request_id, cors)
@@ -1782,5 +1829,72 @@ test "cleanup candidates route returns sorted candidates empty root and confinem
         assert escape.status == 400u16
         assert_error_headers(escape, "cln-esc")
         assert response_text(escape).contains("\"code\":\"unsafe_request\"")
+    }
+}
+
+test "library write routes default dry_run gate writes execute jobs and reject bad roots before enqueue" {
+    provide { std.sys.Env.Test, std.sys.Clock.Fixed, std.sys.MemFs, AntraApp } {
+        std.sys.Env.Test.set("HOME", "/home/tester")
+        std.sys.Env.Test.set("ANTRA_ENGINE_PATH", "/missing-engine")
+        std.sys.Env.Test.set("ANTRA_LIBRARY_ROOT", "/wlib")
+        std.sys.Env.Test.set("ANTRA_ALLOW_WRITES", "0")
+        std.sys.Env.Test.set("ANTRA_API_RATE_LIMIT", "30")
+        std.sys.Fs.make_dir_all("/wlib/Albums/Band/Rec")?
+        std.sys.Fs.make_dir_all("/wlib/Albums/Band/Rec (2022)")?
+        std.sys.Fs.write("/wlib/Albums/Band/Rec/01 - One.mp3", std.bytes.of_str("mp3"))?
+        std.sys.Fs.write("/wlib/Albums/Band/Rec (2022)/01 - One.flac", std.bytes.of_str("flac"))?
+        std.sys.Fs.write("/wlib/Albums/Band/Rec/02 - Two.flac", std.bytes.of_str("two"))?
+        std.sys.Fs.write("/wlib/antra.log", std.bytes.of_str("abcd"))?
+
+        let bad_root: http.Response = app_call(.Post, "/api/v1/library/cleanup", "Content-Type: application/json\r\nX-Request-ID: w-bad\r\n", "{\"root\":\"../outside\",\"dry_run\":false}")
+        assert bad_root.status == 400u16
+        assert response_text(bad_root).contains("\"code\":\"unsafe_request\"")
+        assert response_text(app_call(.Get, "/api/v1/jobs", "")).contains("\"jobs\":[]")
+
+        let denied: http.Response = app_call(.Post, "/api/v1/library/cleanup", "Content-Type: application/json\r\nX-Request-ID: w-403\r\n", "{\"dry_run\":false}")
+        assert denied.status == 403u16
+        assert response_text(denied).contains("\"code\":\"forbidden\"")
+        assert std.sys.Fs.exists("/wlib/antra.log")?
+        assert response_text(app_call(.Get, "/api/v1/jobs", "")).contains("\"jobs\":[]")
+
+        let dry: http.Response = app_call(.Post, "/api/v1/library/cleanup", "Content-Type: application/json\r\nX-Request-ID: w-dry\r\n", "{}")
+        assert dry.status == 202u16
+        let dry_body: str = response_text(dry)
+        assert dry_body.contains("\"status\":\"succeeded\"")
+        assert dry_body.contains("\"poll_url\":\"/api/v1/jobs/")
+        assert std.sys.Fs.exists("/wlib/antra.log")?
+        let dry_job: std.json.Value = std.json.Value.parse(dry_body)?
+        let dry_id: str = dry_job.get("job_id")?.as_str() ?? ""
+        let dry_poll: str = response_text(app_call(.Get, "/api/v1/jobs/${dry_id}", ""))
+        assert dry_poll.contains("\"dry_run\":true")
+        assert dry_poll.contains("\"reclaimable_bytes\":4")
+
+        std.sys.Env.Test.set("ANTRA_ALLOW_WRITES", "1")
+        let clean_exec: http.Response = app_call(.Post, "/api/v1/library/cleanup", "Content-Type: application/json\r\nX-Request-ID: w-cln\r\n", "{\"dry_run\":false}")
+        assert clean_exec.status == 202u16
+        assert !std.sys.Fs.exists("/wlib/antra.log")?
+        let cln_id: str = std.json.Value.parse(response_text(clean_exec))?.get("job_id")?.as_str() ?? ""
+        let cln_poll: str = response_text(app_call(.Get, "/api/v1/jobs/${cln_id}", ""))
+        assert cln_poll.contains("\"files_removed\":1")
+        assert cln_poll.contains("\"bytes_reclaimed\":4")
+
+        let alb_exec: http.Response = app_call(.Post, "/api/v1/library/dedupe/albums", "Content-Type: application/json\r\nX-Request-ID: w-alb\r\n", "{\"dry_run\":false}")
+        assert alb_exec.status == 202u16
+        assert std.sys.Fs.exists("/wlib/Albums/Band/Rec (2022)/02 - Two.flac")?
+        assert !std.sys.Fs.exists("/wlib/Albums/Band/Rec")?
+        let alb_id: str = std.json.Value.parse(response_text(alb_exec))?.get("job_id")?.as_str() ?? ""
+        let alb_poll: str = response_text(app_call(.Get, "/api/v1/jobs/${alb_id}", ""))
+        assert alb_poll.contains("\"tracks_moved\":1")
+        assert alb_poll.contains("\"duplicate_tracks_deleted\":1")
+        assert alb_poll.contains("\"duplicate_albums_removed\":1")
+
+        std.sys.Fs.write("/wlib/Albums/Band/Rec (2022)/01 - One.mp3", std.bytes.of_str("mp3"))?
+        let sng_exec: http.Response = app_call(.Post, "/api/v1/library/dedupe/songs", "Content-Type: application/json\r\nX-Request-ID: w-sng\r\n", "{\"dry_run\":false}")
+        assert sng_exec.status == 202u16
+        assert !std.sys.Fs.exists("/wlib/Albums/Band/Rec (2022)/01 - One.mp3")?
+        assert std.sys.Fs.exists("/wlib/Albums/Band/Rec (2022)/01 - One.flac")?
+        let sng_id: str = std.json.Value.parse(response_text(sng_exec))?.get("job_id")?.as_str() ?? ""
+        let sng_poll: str = response_text(app_call(.Get, "/api/v1/jobs/${sng_id}", ""))
+        assert sng_poll.contains("\"duplicate_tracks_deleted\":1")
     }
 }

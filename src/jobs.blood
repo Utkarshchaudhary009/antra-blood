@@ -309,11 +309,10 @@ priv fn remove_local_job(manager: JobManager, id: str) {
     )
 }
 
-pub fn submit(
+pub fn begin_run(
     manager: JobManager,
     name: str,
-    work: () -> std.Result<std.json.Value, str>,
-) -> std.Result<Job, str> needs { std.sys.Clock, std.sys.Fs } {
+) -> std.Result<str, str> needs { std.sys.Clock, std.sys.Fs } {
     let created_ns: i64 = now_ns()
     let queued: Job = match create_queued(manager, name, created_ns) {
         .Some(job) => job,
@@ -333,13 +332,20 @@ pub fn submit(
                 std.sync.Semaphore.release(manager.workers, 1u64)
                 return Result.Err { error: "failed to persist job snapshot" }
             }
+            Result.Ok { value: id }
         },
         .None => {
             std.sync.Semaphore.release(manager.workers, 1u64)
-            return Result.Err { error: "job disappeared before start" }
+            Result.Err { error: "job disappeared before start" }
         },
     }
-    let outcome: std.Result<std.json.Value, str> = work()
+}
+
+pub fn complete_run(
+    manager: JobManager,
+    id: str,
+    move outcome: std.Result<std.json.Value, str>,
+) -> std.Result<Job, str> needs { std.sys.Clock, std.sys.Fs } {
     let finished_ns: i64 = now_ns()
     let updated: Option<Job> = std.sync.Shared.with_mutex<ManagerState, Option<Job>>(
         manager.state,
@@ -395,6 +401,28 @@ pub fn submit(
         },
         .None => Result.Err { error: "job state disappeared before completion" },
     }
+}
+
+pub fn submit(
+    manager: JobManager,
+    name: str,
+    work: () -> std.Result<std.json.Value, str>,
+) -> std.Result<Job, str> needs { std.sys.Clock, std.sys.Fs } {
+    let id: str = match begin_run(manager, name) {
+        .Ok(value) => value,
+        .Err(message) => return Result.Err { error: message },
+    }
+    let outcome: std.Result<std.json.Value, str> = work()
+    complete_run(manager, id, outcome)
+}
+
+pub fn accepted_value(job: Job) -> std.json.Value {
+    let o: std.json.ObjectBuilder = antra.jsonutil.obj()
+    antra.jsonutil.put_str(mut o, "job_id", job.id)
+    antra.jsonutil.put_str(mut o, "status", status_str(job.status))
+    antra.jsonutil.put_str(mut o, "poll_url", "/api/v1/jobs/${job.id}")
+    antra.jsonutil.put_str(mut o, "events_url", "/api/v1/jobs/${job.id}/events")
+    antra.jsonutil.finish(move o)
 }
 
 pub fn list_jobs(manager: JobManager) -> Vec<Job> needs { std.sys.Fs } {

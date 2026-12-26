@@ -1609,3 +1609,383 @@ test "find cleanup candidates filters safely sums dir bytes sorts deterministica
         assert payload == "{\"root\":\"/clean\",\"count\":5,\"candidates\":[{\"path\":\"/clean/.cache\",\"kind\":\"file\",\"size_bytes\":2},{\"path\":\"/clean/antra.log\",\"kind\":\"file\",\"size_bytes\":3},{\"path\":\"/clean/build\",\"kind\":\"dir\",\"size_bytes\":5},{\"path\":\"/clean/pkg/__pycache__\",\"kind\":\"dir\",\"size_bytes\":4},{\"path\":\"/clean/pkg/sub/dl.PART\",\"kind\":\"file\",\"size_bytes\":3}]}"
     }
 }
+
+pub struct LibraryWriteRequest {
+    pub root: Option<str>
+    pub dry_run: bool
+}
+
+pub fn parse_write_request(body: [u8]) -> LibraryWriteRequest fails { antra.errors.AppError } {
+    if body.len() > 65536u64 {
+        fail antra.errors.bad_request("request body exceeds 64 KiB limit")
+    }
+    let text: str = try {
+        std.text.from_utf8_slice(body)?
+    } catch {
+        std.Malformed => fail antra.errors.bad_request("request body must be valid UTF-8"),
+    }
+    if text.trim().len() == 0u64 {
+        return LibraryWriteRequest { root: .None, dry_run: true }
+    }
+    let parsed: std.json.Value = try {
+        std.json.Value.parse(text)?
+    } catch {
+        _ => fail antra.errors.bad_request("request body must be valid JSON"),
+    }
+    let root: Option<str> = .None
+    let dry_run: bool = true
+    match parsed {
+        .Object { keys, values } => {
+            for i in 0..std.buf.len(keys) {
+                let k: str = keys[i].clone()
+                if k == "root" {
+                    if values[i].is_null() {
+                        root = .None
+                    } else {
+                        match values[i].as_str() {
+                            .Some(s) => root = .Some(s.clone()),
+                            .None => fail antra.errors.bad_request("root must be a string or null"),
+                        }
+                    }
+                } else if k == "dry_run" {
+                    match values[i].as_bool() {
+                        .Some(b) => dry_run = b,
+                        .None => fail antra.errors.bad_request("dry_run must be a boolean"),
+                    }
+                }
+            }
+        },
+        _ => fail antra.errors.bad_request("request body must be a JSON object"),
+    }
+    LibraryWriteRequest { root: root, dry_run: dry_run }
+}
+
+priv fn groups_value_from_albums(groups: Vec<DuplicateAlbumGroup>) -> std.json.Value {
+    let items: buf<std.json.Value> = antra.jsonutil.arr()
+    for group in groups {
+        let dup_items: buf<std.json.Value> = antra.jsonutil.arr()
+        for path in group.duplicates {
+            antra.jsonutil.push_str(mut dup_items, path)
+        }
+        let g: std.json.ObjectBuilder = antra.jsonutil.obj()
+        antra.jsonutil.put_str(mut g, "artist", group.artist)
+        antra.jsonutil.put_str(mut g, "album", group.album)
+        antra.jsonutil.put_str(mut g, "canonical", group.canonical)
+        antra.jsonutil.put_value(mut g, "duplicates", antra.jsonutil.list(move dup_items))
+        antra.jsonutil.push_value(mut items, antra.jsonutil.finish(move g))
+    }
+    antra.jsonutil.list(move items)
+}
+
+priv fn groups_value_from_songs(groups: Vec<DuplicateSongGroup>) -> std.json.Value {
+    let items: buf<std.json.Value> = antra.jsonutil.arr()
+    for group in groups {
+        let dup_items: buf<std.json.Value> = antra.jsonutil.arr()
+        for path in group.duplicates {
+            antra.jsonutil.push_str(mut dup_items, path)
+        }
+        let g: std.json.ObjectBuilder = antra.jsonutil.obj()
+        antra.jsonutil.put_str(mut g, "identity", group.identity)
+        antra.jsonutil.put_str(mut g, "title", group.title)
+        antra.jsonutil.put_str(mut g, "artist", group.artist)
+        antra.jsonutil.put_str(mut g, "canonical", group.canonical)
+        antra.jsonutil.put_value(mut g, "duplicates", antra.jsonutil.list(move dup_items))
+        antra.jsonutil.push_value(mut items, antra.jsonutil.finish(move g))
+    }
+    antra.jsonutil.list(move items)
+}
+
+priv fn candidates_list_value(candidates: Vec<CleanupCandidate>) -> std.json.Value {
+    let items: buf<std.json.Value> = antra.jsonutil.arr()
+    for item in candidates {
+        let c: std.json.ObjectBuilder = antra.jsonutil.obj()
+        antra.jsonutil.put_str(mut c, "path", item.path)
+        antra.jsonutil.put_str(mut c, "kind", item.kind)
+        antra.jsonutil.put_u64(mut c, "size_bytes", item.size_bytes)
+        antra.jsonutil.push_value(mut items, antra.jsonutil.finish(move c))
+    }
+    antra.jsonutil.list(move items)
+}
+
+priv fn remove_file_if_real(path: str, root_resolved: str) -> bool needs { std.sys.Fs } {
+    if !is_within_root(path, root_resolved) || path == root_resolved { return false }
+    let meta: std.sys.Stat = try {
+        std.sys.Fs.lstat(path)?
+    } catch {
+        std.sys.IoError { .. } => return false,
+    }
+    if meta.kind != .File { return false }
+    try {
+        std.sys.Fs.remove(path)?
+        true
+    } catch {
+        std.sys.IoError { .. } => false,
+    }
+}
+
+priv fn remove_real_tree(target: str, root_resolved: str) -> bool needs { std.sys.Fs } {
+    if !is_within_root(target, root_resolved) || target == root_resolved { return false }
+    if !is_real_dir(target) { return false }
+    let order: Vec<str> = Vec.new<str>()
+    let stack: Vec<str> = Vec.new<str>()
+    stack.push(target.clone())
+    while stack.len() > 0u64 {
+        let dir: str = stack[stack.len() - 1u64].clone()
+        try {
+            let _ = stack.pop()?
+        } catch {
+            std.NotFound => break,
+        }
+        if !is_real_dir(dir) || !is_within_root(dir, root_resolved) { continue }
+        order.push(dir.clone())
+        for child in list_dir_sorted(dir) {
+            let child_path: str = std.path.join(dir, child.name)
+            if child.kind == .Dir && is_real_dir(child_path) {
+                stack.push(child_path)
+            } else {
+                let _ = remove_file_if_real(child_path, root_resolved)
+            }
+        }
+    }
+    let idx: u64 = order.len()
+    let all_removed: bool = true
+    while idx > 0u64 {
+        idx = idx - 1u64
+        let ok: bool = try {
+            std.sys.Fs.remove(order[idx])?
+            true
+        } catch {
+            std.sys.IoError { .. } => false,
+        }
+        if !ok { all_removed = false }
+    }
+    all_removed && !is_real_dir(target)
+}
+
+priv fn remove_empty_parents(start_dir: str, root_resolved: str) needs { std.sys.Fs } {
+    let current: str = start_dir.clone()
+    while current != root_resolved && is_within_root(current, root_resolved) {
+        if !is_real_dir(current) { break }
+        let entries: Vec<std.sys.DirEntry> = try {
+            std.sys.Fs.list(current)?
+        } catch {
+            std.sys.IoError { .. } => break,
+        }
+        if entries.len() > 0u64 { break }
+        try {
+            std.sys.Fs.remove(current)?
+        } catch {
+            std.sys.IoError { .. } => break,
+        }
+        current = try { std.path.parent(current)? } catch { std.NotFound => break }
+    }
+}
+
+priv fn remove_sidecars(audio_path: str, root_resolved: str) needs { std.sys.Fs } {
+    let dir: str = try { std.path.parent(audio_path)? } catch { std.NotFound => return }
+    let stem: str = path_stem(path_base(audio_path))
+    for ext in [".lrc", ".txt"] {
+        let sidecar: str = std.path.join(dir, "${stem}${ext}")
+        let _ = remove_file_if_real(sidecar, root_resolved)
+    }
+}
+
+priv fn delete_track_bundle(audio_path: str, root_resolved: str) -> bool needs { std.sys.Fs } {
+    let removed: bool = remove_file_if_real(audio_path, root_resolved)
+    remove_sidecars(audio_path, root_resolved)
+    let parent: str = try { std.path.parent(audio_path)? } catch { std.NotFound => return removed }
+    remove_empty_parents(parent, root_resolved)
+    removed
+}
+
+pub fn cleanup_project_junk(root_resolved: str, dry_run: bool) -> std.json.Value needs { std.sys.Fs } {
+    let candidates: Vec<CleanupCandidate> = find_cleanup_candidates(root_resolved)
+    if dry_run {
+        let total: u64 = reclaimable_bytes(candidates)
+        let o: std.json.ObjectBuilder = antra.jsonutil.obj()
+        antra.jsonutil.put_bool(mut o, "dry_run", true)
+        antra.jsonutil.put_value(mut o, "candidates", candidates_list_value(candidates))
+        antra.jsonutil.put_u64(mut o, "reclaimable_bytes", total)
+        return antra.jsonutil.finish(move o)
+    }
+    let files_removed: u64 = 0u64
+    let dirs_removed: u64 = 0u64
+    let bytes_reclaimed: u64 = 0u64
+    for item in candidates.clone() {
+        if item.kind == "dir" {
+            if remove_real_tree(item.path, root_resolved) {
+                dirs_removed = dirs_removed + 1u64
+                bytes_reclaimed = bytes_reclaimed + item.size_bytes
+            }
+        } else if remove_file_if_real(item.path, root_resolved) {
+            files_removed = files_removed + 1u64
+            bytes_reclaimed = bytes_reclaimed + item.size_bytes
+        }
+    }
+    let o: std.json.ObjectBuilder = antra.jsonutil.obj()
+    antra.jsonutil.put_bool(mut o, "dry_run", false)
+    antra.jsonutil.put_value(mut o, "candidates", candidates_list_value(candidates))
+    antra.jsonutil.put_u64(mut o, "files_removed", files_removed)
+    antra.jsonutil.put_u64(mut o, "dirs_removed", dirs_removed)
+    antra.jsonutil.put_u64(mut o, "bytes_reclaimed", bytes_reclaimed)
+    antra.jsonutil.finish(move o)
+}
+
+pub fn dedupe_duplicate_songs(root_resolved: str, dry_run: bool) -> std.json.Value needs { std.sys.Fs } {
+    let groups: Vec<DuplicateSongGroup> = find_duplicate_songs(root_resolved)
+    if dry_run {
+        let count: u64 = 0u64
+        for g in groups.clone() { count = count + g.duplicates.len() }
+        let o: std.json.ObjectBuilder = antra.jsonutil.obj()
+        antra.jsonutil.put_bool(mut o, "dry_run", true)
+        antra.jsonutil.put_value(mut o, "groups", groups_value_from_songs(groups))
+        antra.jsonutil.put_u64(mut o, "duplicate_songs", count)
+        return antra.jsonutil.finish(move o)
+    }
+    let deleted: u64 = 0u64
+    for g in groups.clone() {
+        for dup in g.duplicates {
+            if delete_track_bundle(dup, root_resolved) {
+                deleted = deleted + 1u64
+            }
+        }
+    }
+    let o: std.json.ObjectBuilder = antra.jsonutil.obj()
+    antra.jsonutil.put_bool(mut o, "dry_run", false)
+    antra.jsonutil.put_u64(mut o, "groups_found", groups.len())
+    antra.jsonutil.put_u64(mut o, "duplicate_tracks_deleted", deleted)
+    antra.jsonutil.put_u64(mut o, "playlist_entries_rewritten", 0u64)
+    antra.jsonutil.finish(move o)
+}
+
+priv fn list_album_tracks(dir: str) -> Vec<TrackEntry> needs { std.sys.Fs } {
+    let out: Vec<TrackEntry> = Vec.new<TrackEntry>()
+    for child in list_dir_sorted(dir) {
+        if child.kind == .File && is_supported_audio(child.name) {
+            out.push(read_track_entry(std.path.join(dir, child.name)))
+        }
+    }
+    out
+}
+
+priv fn resolve_move_target(canonical_dir: str, filename: str) -> str needs { std.sys.Fs } {
+    let candidate: str = std.path.join(canonical_dir, filename)
+    let exists: bool = try {
+        let _ = std.sys.Fs.lstat(candidate)?
+        true
+    } catch {
+        std.sys.IoError { .. } => false,
+    }
+    if !exists { return candidate }
+    let stem: str = path_stem(filename)
+    let ext: str = lower_ext(filename)
+    let counter: u64 = 2u64
+    while true {
+        let next: str = std.path.join(canonical_dir, "${stem} (${counter})${ext}")
+        let taken: bool = try {
+            let _ = std.sys.Fs.lstat(next)?
+            true
+        } catch {
+            std.sys.IoError { .. } => false,
+        }
+        if !taken { return next }
+        counter = counter + 1u64
+    }
+    candidate
+}
+
+priv fn move_sidecars(src_audio: str, dst_audio: str, root_resolved: str) needs { std.sys.Fs } {
+    let src_dir: str = try { std.path.parent(src_audio)? } catch { std.NotFound => return }
+    let dst_dir: str = try { std.path.parent(dst_audio)? } catch { std.NotFound => return }
+    let src_stem: str = path_stem(path_base(src_audio))
+    let dst_stem: str = path_stem(path_base(dst_audio))
+    for ext in [".lrc", ".txt"] {
+        let src: str = std.path.join(src_dir, "${src_stem}${ext}")
+        let dst: str = std.path.join(dst_dir, "${dst_stem}${ext}")
+        if is_within_root(src, root_resolved) && is_within_root(dst, root_resolved) {
+            let ok_file: bool = try {
+                let meta: std.sys.Stat = std.sys.Fs.lstat(src)?
+                meta.kind == .File
+            } catch {
+                std.sys.IoError { .. } => false,
+            }
+            if ok_file {
+                let renamed: bool = try {
+                    std.sys.Fs.rename(src, dst)?
+                    true
+                } catch {
+                    std.sys.IoError { .. } => false,
+                }
+                if !renamed { break }
+            }
+        }
+    }
+}
+
+pub fn dedupe_duplicate_albums(root_resolved: str, dry_run: bool) -> std.json.Value needs { std.sys.Fs } {
+    let groups: Vec<DuplicateAlbumGroup> = find_duplicate_albums(root_resolved)
+    if dry_run {
+        let count: u64 = 0u64
+        for g in groups.clone() { count = count + g.duplicates.len() }
+        let o: std.json.ObjectBuilder = antra.jsonutil.obj()
+        antra.jsonutil.put_bool(mut o, "dry_run", true)
+        antra.jsonutil.put_value(mut o, "groups", groups_value_from_albums(groups))
+        antra.jsonutil.put_u64(mut o, "duplicate_albums", count)
+        return antra.jsonutil.finish(move o)
+    }
+    let albums_removed: u64 = 0u64
+    let tracks_moved: u64 = 0u64
+    let tracks_deleted: u64 = 0u64
+    let kept_for_quality: u64 = 0u64
+    for g in groups.clone() {
+        let canonical_tracks: Vec<TrackEntry> = list_album_tracks(g.canonical)
+        for dup_dir in g.duplicates {
+            for track in list_album_tracks(dup_dir) {
+                let match_idx: Option<u64> = for i in 0..canonical_tracks.len() {
+                    if canonical_tracks[i].identity == track.identity { break .Some(i) }
+                } else {
+                    .None
+                }
+                match match_idx {
+                    .Some(idx) => {
+                        if track.quality_rank > canonical_tracks[idx].quality_rank {
+                            kept_for_quality = kept_for_quality + 1u64
+                        } else if delete_track_bundle(track.path, root_resolved) {
+                            tracks_deleted = tracks_deleted + 1u64
+                        }
+                    },
+                    .None => {
+                        let dst: str = resolve_move_target(g.canonical, path_base(track.path))
+                        if is_within_root(track.path, root_resolved) && is_within_root(dst, root_resolved) {
+                            let moved: bool = try {
+                                std.sys.Fs.rename(track.path, dst)?
+                                true
+                            } catch {
+                                std.sys.IoError { .. } => false,
+                            }
+                            if moved {
+                                move_sidecars(track.path, dst, root_resolved)
+                                let copied: TrackEntry = track.clone()
+                                copied.path = dst
+                                canonical_tracks.push(copied)
+                                tracks_moved = tracks_moved + 1u64
+                            }
+                        }
+                    },
+                }
+            }
+            remove_empty_parents(dup_dir, root_resolved)
+            if !is_real_dir(dup_dir) {
+                albums_removed = albums_removed + 1u64
+            }
+        }
+    }
+    let o: std.json.ObjectBuilder = antra.jsonutil.obj()
+    antra.jsonutil.put_bool(mut o, "dry_run", false)
+    antra.jsonutil.put_u64(mut o, "groups_found", groups.len())
+    antra.jsonutil.put_u64(mut o, "duplicate_albums_removed", albums_removed)
+    antra.jsonutil.put_u64(mut o, "tracks_moved", tracks_moved)
+    antra.jsonutil.put_u64(mut o, "duplicate_tracks_deleted", tracks_deleted)
+    antra.jsonutil.put_u64(mut o, "tracks_kept_for_quality", kept_for_quality)
+    antra.jsonutil.finish(move o)
+}
