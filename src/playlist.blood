@@ -360,7 +360,7 @@ pub fn csv_content(request: PlaylistExportRequest) -> str {
     csv_from_tracks(request.tracks, request.audio_extension)
 }
 
-fn m3u8_escape(value: str) -> str {
+fn single_line_escape(value: str) -> str {
     value.replace("\r", " ").replace("\n", " ")
 }
 
@@ -380,7 +380,7 @@ pub fn m3u8_from_tracks(
     match playlist_title {
         .Some(value) if value.trim().len() > 0u64 => {
             out.push("#PLAYLIST:")
-            out.push(m3u8_escape(value))
+            out.push(single_line_escape(value))
             out.push("\n")
         },
         _ => (),
@@ -391,11 +391,11 @@ pub fn m3u8_from_tracks(
         out.push("#EXTINF:")
         out.push(m3u8_duration(fields.duration_ms))
         out.push(",")
-        out.push(m3u8_escape(fields.artist))
+        out.push(single_line_escape(fields.artist))
         out.push(" - ")
-        out.push(m3u8_escape(fields.title))
+        out.push(single_line_escape(fields.title))
         out.push("\n")
-        out.push(m3u8_escape(fields.location))
+        out.push(single_line_escape(fields.location))
         out.push("\n")
     }
     out
@@ -510,6 +510,104 @@ pub fn xspf_from_tracks(
 
 pub fn xspf_content(request: PlaylistExportRequest) -> str {
     xspf_from_tracks(request.tracks, request.audio_extension, request.playlist_title)
+}
+
+pub fn json_from_tracks(
+    tracks: buf<std.json.Value>,
+    audio_extension: str,
+    playlist_title: Option<str>,
+) -> str {
+    let name: str = match non_empty(playlist_title) {
+        .Some(value) => value,
+        .None => "Playlist",
+    }
+    let items: buf<std.json.Value> = antra.jsonutil.arr()
+    for i in 0..std.buf.len(tracks) {
+        let track: std.json.Value = std.buf.get(tracks, i)
+        let fields: CommonTrackFields = track_common_fields(track, audio_extension)
+        let item: std.json.ObjectBuilder = antra.jsonutil.obj()
+        antra.jsonutil.put_str(mut item, "title", fields.title)
+        antra.jsonutil.put_str(mut item, "artist", fields.artist)
+        antra.jsonutil.put_str(mut item, "album", fields.album)
+        match fields.duration_ms {
+            .Some(value) => antra.jsonutil.put_i64(mut item, "duration_ms", value),
+            .None => antra.jsonutil.put_null(mut item, "duration_ms"),
+        }
+        antra.jsonutil.put_str(mut item, "location", fields.location)
+        antra.jsonutil.push_value(mut items, antra.jsonutil.finish(move item))
+    }
+    let root: std.json.ObjectBuilder = antra.jsonutil.obj()
+    antra.jsonutil.put_str(mut root, "name", name)
+    antra.jsonutil.put_value(mut root, "tracks", antra.jsonutil.list(move items))
+    antra.jsonutil.encode(antra.jsonutil.finish(move root))
+}
+
+pub fn json_content(request: PlaylistExportRequest) -> str {
+    json_from_tracks(request.tracks, request.audio_extension, request.playlist_title)
+}
+
+pub fn txt_from_tracks(tracks: buf<std.json.Value>, audio_extension: str) -> str {
+    let out: str = ""
+    for i in 0..std.buf.len(tracks) {
+        let track: std.json.Value = std.buf.get(tracks, i)
+        let fields: CommonTrackFields = track_common_fields(track, audio_extension)
+        out.push(single_line_escape(fields.artist))
+        out.push(" - ")
+        out.push(single_line_escape(fields.title))
+        out.push("\n")
+    }
+    out
+}
+
+pub fn txt_content(request: PlaylistExportRequest) -> str {
+    txt_from_tracks(request.tracks, request.audio_extension)
+}
+
+test "json exporter emits stable golden bytes with missing optional fields" {
+    let tracks: buf<std.json.Value> = antra.jsonutil.arr()
+    antra.jsonutil.push_value(mut tracks, std.json.Value.parse("{\"title\":\"Song\",\"artists\":[\"Artist\"],\"album\":\"Album\",\"duration_ms\":1234,\"path\":\"/music/song.flac\"}")?)
+    antra.jsonutil.push_value(mut tracks, std.json.Value.parse("{\"title\":\"Second\",\"artists\":[]}")?)
+    let expected: str = "{\"name\":\"Mix\",\"tracks\":[{\"title\":\"Song\",\"artist\":\"Artist\",\"album\":\"Album\",\"duration_ms\":1234,\"location\":\"/music/song.flac\"},{\"title\":\"Second\",\"artist\":\"Unknown Artist\",\"album\":\"\",\"duration_ms\":null,\"location\":\"Unknown Artist/Second.flac\"}]}"
+    assert json_from_tracks(tracks, ".flac", .Some("Mix")) == expected
+    let empty: buf<std.json.Value> = std.buf.new<std.json.Value>()
+    assert json_from_tracks(empty, ".flac", .None) == "{\"name\":\"Playlist\",\"tracks\":[]}"
+}
+
+test "json exporter preserves unicode and round trips through the JSON parser" {
+    let request: PlaylistExportRequest = parse_export_request(b"{\"tracks\":[{\"title\":\"Caf\\u00e9 \\ud83d\\ude00\",\"artist_string\":\"Bj\\u00f6rk\",\"path\":\"/m\\u00fasica/caf\\u00e9.flac\"},{\"title\":\"Second\",\"artists\":[\"B\"],\"album\":\"Record\"}],\"format\":\"json\",\"playlist_title\":\"Mix \\u4e13\\u8f91\",\"audio_extension\":\"mp3\"}")?
+    let encoded: str = json_content(request)
+    let parsed: std.json.Value = std.json.Value.parse(encoded)?
+    assert (parsed.get("name")?.as_str() ?? "") == "Mix 专辑"
+    let items: std.json.Value = parsed.get("tracks")?
+    assert items.len() == 2u64
+    let first: std.json.Value = items.at(0u64)?
+    assert (first.get("title")?.as_str() ?? "") == "Café 😀"
+    assert (first.get("artist")?.as_str() ?? "") == "Björk"
+    assert (first.get("album")?.as_str() ?? "") == ""
+    assert first.get("duration_ms")?.is_null()
+    assert (first.get("location")?.as_str() ?? "") == "/música/café.flac"
+    let second: std.json.Value = items.at(1u64)?
+    assert (second.get("album")?.as_str() ?? "") == "Record"
+    assert (second.get("location")?.as_str() ?? "") == "B/Record/Second.mp3"
+}
+
+test "txt exporter emits human-readable golden lines with unicode and fallbacks" {
+    let tracks: buf<std.json.Value> = antra.jsonutil.arr()
+    antra.jsonutil.push_value(mut tracks, std.json.Value.parse("{\"title\":\"First\",\"artists\":[\"A\"],\"path\":\"/a.flac\"}")?)
+    antra.jsonutil.push_value(mut tracks, std.json.Value.parse("{\"title\":\"Second\",\"artists\":[]}")?)
+    antra.jsonutil.push_value(mut tracks, std.json.Value.parse("{\"title\":\"Caf\\u00e9 \\ud83d\\ude00\",\"artist_string\":\"Bj\\u00f6rk\"}")?)
+    let expected: str = "A - First\nUnknown Artist - Second\nBjörk - Café 😀\n"
+    assert txt_from_tracks(tracks, ".flac") == expected
+    let empty: buf<std.json.Value> = std.buf.new<std.json.Value>()
+    assert txt_from_tracks(empty, ".flac") == ""
+}
+
+test "txt exporter flattens line breaks and txt_content follows request extension" {
+    let tracks: buf<std.json.Value> = antra.jsonutil.arr()
+    antra.jsonutil.push_value(mut tracks, std.json.Value.parse("{\"title\":\"Line1\\r\\nLine2\",\"artist_string\":\"Art\\nBreak\",\"path\":\"/a.flac\"}")?)
+    assert txt_from_tracks(tracks, ".flac") == "Art Break - Line1  Line2\n"
+    let request: PlaylistExportRequest = parse_export_request(b"{\"tracks\":[{\"title\":\"First\",\"artists\":[\"A\"]},{\"title\":\"Second\",\"artists\":[\"B\"],\"album\":\"Record\"}],\"format\":\"txt\",\"audio_extension\":\"mp3\"}")?
+    assert txt_content(request) == "A - First\nB - Second\n"
 }
 
 test "xspf exporter emits golden XML with escaped metadata and ordered tracks" {
