@@ -194,7 +194,7 @@ Mandatory gate for every phase PR:
   - Verify: golden-byte tests for local paths, remote URLs, missing duration defaults, and special
     characters in metadata.
 
-- [ ] P22: XSPF exporter.
+- [x] P22: XSPF exporter.
   - Scope: valid XML document with namespace, title, track list, location, title/creator fields, and
     XML escaping. Files: `src/playlist.blood`.
   - Verify: golden output parsed with a strict XML check or exact bytes for `&<>"'`, unicode, empty
