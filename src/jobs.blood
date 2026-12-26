@@ -809,22 +809,33 @@ priv fn load_snapshots(dir: str) -> Vec<Job> needs { std.sys.Fs } {
 priv fn prune_store(dir: str, keep: u64) -> bool needs { std.sys.Fs } {
     let cap: u64 = if keep == 0u64 { 1u64 } else { keep }
     let jobs: Vec<Job> = load_snapshots(dir)
-    if jobs.len() <= cap {
+    let total: u64 = jobs.len()
+    if total <= cap {
         return true
     }
-    let remove_count: u64 = jobs.len() - cap
     let removed_all: bool = true
-    for i in 0..remove_count {
-        let path: str = match snapshot_path(dir, jobs[i].id.clone()) {
+    for i in 0..jobs.len() {
+        if total <= cap {
+            break
+        }
+        if !status_is_terminal(jobs[i].status) {
+            continue
+        }
+        let path: str = match snapshot_path(dir, jobs[i].id) {
             .Ok(value) => value,
             .Err(_) => {
                 removed_all = false
                 continue
             },
         }
-        if !try_remove(path) {
+        if try_remove(path) {
+            total = total - 1u64
+        } else {
             removed_all = false
         }
+    }
+    if total > cap {
+        removed_all = false
     }
     removed_all
 }
@@ -1562,6 +1573,74 @@ test "disabled jobs directory leaves no files" {
         let entries: Vec<std.sys.DirEntry> = list_entries("/")
         assert entries.len() == 0u64
         release_manager(move manager)
+    }
+}
+
+test "shared pruning keeps running snapshots and evicts oldest terminal snapshots" {
+    provide { std.sys.Clock.Fixed, std.sys.MemFs } {
+        let _ready: bool = ensure_store_dir("/prune")
+        let running: Job = Job {
+            id: "runningjob1",
+            name: "running",
+            status: .Running,
+            created_at_ns: 1000000000i64,
+            started_at_ns: .Some(1100000000i64),
+            finished_at_ns: .None,
+            result: std.json.Value.Null,
+            error: .None,
+            events: Vec.new<JobEvent>(),
+        }
+        let oldest: Job = Job {
+            id: "oldestterm1",
+            name: "oldest",
+            status: .Succeeded,
+            created_at_ns: 2000000000i64,
+            started_at_ns: .Some(2100000000i64),
+            finished_at_ns: .Some(2200000000i64),
+            result: std.json.Value.from_i64(1i64),
+            error: .None,
+            events: Vec.new<JobEvent>(),
+        }
+        let newer: Job = Job {
+            id: "newerterm1",
+            name: "newer",
+            status: .Failed,
+            created_at_ns: 3000000000i64,
+            started_at_ns: .Some(3100000000i64),
+            finished_at_ns: .Some(3200000000i64),
+            result: std.json.Value.Null,
+            error: .Some("failed"),
+            events: Vec.new<JobEvent>(),
+        }
+        assert write_snapshot("/prune", running)
+        assert write_snapshot("/prune", oldest)
+        assert write_snapshot("/prune", newer)
+        assert prune_store("/prune", 2u64)
+        assert file_exists(snapshot_file_path("/prune", "runningjob1"))
+        assert !file_exists(snapshot_file_path("/prune", "oldestterm1"))
+        assert file_exists(snapshot_file_path("/prune", "newerterm1"))
+        let listed: Vec<Job> = load_snapshots("/prune")
+        assert listed.len() == 2u64
+        assert listed[0u64].id == "runningjob1"
+        assert listed[1u64].id == "newerterm1"
+
+        let second_running: Job = Job {
+            id: "secondrun1",
+            name: "second",
+            status: .Running,
+            created_at_ns: 4000000000i64,
+            started_at_ns: .Some(4100000000i64),
+            finished_at_ns: .None,
+            result: std.json.Value.Null,
+            error: .None,
+            events: Vec.new<JobEvent>(),
+        }
+        assert write_snapshot("/prune", second_running)
+        assert !prune_store("/prune", 1u64)
+        assert file_exists(snapshot_file_path("/prune", "runningjob1"))
+        assert file_exists(snapshot_file_path("/prune", "secondrun1"))
+        assert !file_exists(snapshot_file_path("/prune", "newerterm1"))
+        assert load_snapshots("/prune").len() == 2u64
     }
 }
 
