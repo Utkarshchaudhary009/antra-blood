@@ -829,6 +829,96 @@ priv fn handle_job_get(jobs: antra.jobs.JobManager, id: str, request_id: str) ->
     }
 }
 
+priv fn hex_val(b: u8) -> Option<u8> {
+    if b >= 48u8 && b <= 57u8 { return .Some(b - 48u8) }
+    if b >= 65u8 && b <= 70u8 { return .Some(b - 55u8) }
+    if b >= 97u8 && b <= 102u8 { return .Some(b - 87u8) }
+    .None
+}
+
+priv fn decode_query_component(raw: [u8]) -> str fails { antra.errors.AppError } {
+    let out: Vec<u8> = Vec.new<u8>()
+    let i: u64 = 0u64
+    while i < raw.len() {
+        let b: u8 = raw[i]
+        if b == 43u8 {
+            out.push(32u8)
+            i = i + 1u64
+        } else if b == 37u8 {
+            if i + 2u64 >= raw.len() {
+                fail antra.errors.bad_request("malformed percent-encoding in query parameter")
+            }
+            let hi: u8 = match hex_val(raw[i + 1u64]) {
+                .Some(v) => v,
+                .None => fail antra.errors.bad_request("malformed percent-encoding in query parameter"),
+            }
+            let lo: u8 = match hex_val(raw[i + 2u64]) {
+                .Some(v) => v,
+                .None => fail antra.errors.bad_request("malformed percent-encoding in query parameter"),
+            }
+            out.push(hi * 16u8 + lo)
+            i = i + 3u64
+        } else {
+            out.push(b)
+            i = i + 1u64
+        }
+    }
+    try {
+        std.text.from_utf8(out)?
+    } catch {
+        std.Malformed => fail antra.errors.bad_request("query parameter must be valid UTF-8"),
+    }
+}
+
+priv fn query_param(raw_query: [u8], wanted: str) -> Option<str> fails { antra.errors.AppError } {
+    if raw_query.len() == 0u64 { return .None }
+    let out: Option<str> = .None
+    let start: u64 = 0u64
+    while start <= raw_query.len() {
+        let end: u64 = start
+        while end < raw_query.len() && raw_query[end] != 38u8 {
+            end = end + 1u64
+        }
+        if end > start {
+            let eq: u64 = start
+            while eq < end && raw_query[eq] != 61u8 {
+                eq = eq + 1u64
+            }
+            let key: str = decode_query_component(raw_query[start..eq])?
+            if key == wanted {
+                let value: str = if eq < end {
+                    decode_query_component(raw_query[eq + 1u64..end])?
+                } else {
+                    ""
+                }
+                out = .Some(value)
+            }
+        }
+        if end == raw_query.len() { break }
+        start = end + 1u64
+    }
+    out
+}
+
+priv fn handle_duplicate_albums(
+    req: http.Request,
+    settings: antra.config.Settings,
+    request_id: str,
+) -> http.Response needs { std.sys.Env, std.sys.Fs } {
+    let requested: Option<str> = try {
+        query_param(req.query(), "root")?
+    } catch {
+        error => return error_response_with_id(error, request_id),
+    }
+    let resolved: str = try {
+        antra.library.resolve_library_root(settings, requested)?
+    } catch {
+        error => return error_response_with_id(error, request_id),
+    }
+    let groups: Vec<antra.library.DuplicateAlbumGroup> = antra.library.find_duplicate_albums(resolved)
+    http.Response.json(200u16, antra.library.duplicate_albums_value(resolved, groups))
+}
+
 priv fn handle_job_events(jobs: antra.jobs.JobManager, id: str, request_id: str) -> http.Response needs { std.sys.Fs } {
     if !antra.jobs.safe_job_id(id) {
         return error_response_with_id(antra.errors.bad_request("job_id must be 1-128 alphanumeric characters"), request_id)
@@ -860,6 +950,7 @@ layer AntraApp: http.App needs { std.sys.Env, std.sys.Clock, std.sys.Fs } {
         b.add(.Get, "/api/v1/jobs", 9u32)?
         b.add(.Get, "/api/v1/jobs/{job_id}", 10u32)?
         b.add(.Get, "/api/v1/jobs/{job_id}/events", 11u32)?
+        b.add(.Get, "/api/v1/library/duplicates/albums", 12u32)?
     }
 
     fn handle(mut req: http.Request) -> http.Response {
@@ -907,6 +998,7 @@ layer AntraApp: http.App needs { std.sys.Env, std.sys.Clock, std.sys.Fs } {
             9u32 => http.Response.json(200u16, antra.jobs.list_value(jobs, std.time.wall_ns())),
             10u32 => handle_job_get(jobs, req.param(0u64) ?? "", request_id),
             11u32 => handle_job_events(jobs, req.param(0u64) ?? "", request_id),
+            12u32 => handle_duplicate_albums(req, settings, request_id),
             _ => error_response_with_id(antra.errors.not_found("route not found"), request_id),
         }
         response_with_context(req, move response, request_id, cors)
@@ -1522,5 +1614,60 @@ test "job events route streams sse frames for a completed job and envelopes miss
         assert active_resp.header("Content-Type") == .Some("text/event-stream")
         let active_expected: str = "data: {\"job_id\":\"activejob1\",\"type\":\"queued\",\"status\":\"queued\",\"at_ns\":1000000000}\n\ndata: {\"job_id\":\"activejob1\",\"type\":\"started\",\"status\":\"running\",\"at_ns\":1200000000}\n\n"
         assert response_text(active_resp) == active_expected
+    }
+}
+
+test "duplicate albums route returns deterministic groups empty root and confinement errors" {
+    provide { std.sys.Env.Test, std.sys.Clock.Fixed, std.sys.MemFs, AntraApp } {
+        std.sys.Env.Test.set("HOME", "/home/tester")
+        std.sys.Env.Test.set("ANTRA_ENGINE_PATH", "/missing-engine")
+        std.sys.Env.Test.set("ANTRA_LIBRARY_ROOT", "/lib")
+        std.sys.Env.Test.set("ANTRA_API_RATE_LIMIT", "10")
+        std.sys.Fs.make_dir_all("/lib/Albums/Band/Echo")?
+        std.sys.Fs.make_dir_all("/lib/Albums/Band/Echo (2022)")?
+        std.sys.Fs.make_dir_all("/lib/Albums/Band/Echo Copy/Echo")?
+        std.sys.Fs.make_dir_all("/lib/empty")?
+        std.sys.Fs.make_dir_all("/lib-evil")?
+        std.sys.Fs.write("/lib/Albums/Band/Echo/01 - One.flac", std.bytes.of_str("12345"))?
+        std.sys.Fs.write("/lib/Albums/Band/Echo (2022)/01 - One.flac", std.bytes.of_str("12345"))?
+        std.sys.Fs.write("/lib/Albums/Band/Echo (2022)/02 - Two.flac", std.bytes.of_str("6789"))?
+        std.sys.Fs.write("/lib/Albums/Band/Echo Copy/Echo/01 - One.flac", std.bytes.of_str("123"))?
+        std.sys.Fs.make_dir_all("/lib/Albums/Other/Nested/Same")?
+        std.sys.Fs.make_dir_all("/lib/Albums/Other/Same")?
+        std.sys.Fs.write("/lib/Albums/Other/Nested/Same/01 - Track.mp3", std.bytes.of_str("a"))?
+        std.sys.Fs.write("/lib/Albums/Other/Same/01 - Track.mp3", std.bytes.of_str("a"))?
+
+        let first: http.Response = app_call(.Get, "/api/v1/library/duplicates/albums", "X-Request-ID: alb-1\r\n")
+        assert first.status == 200u16
+        assert first.header("Content-Type") == .Some("application/json")
+        assert first.header(REQUEST_ID_HEADER) == .Some("alb-1")
+        let expected: str = "{\"root\":\"/lib\",\"count\":1,\"groups\":[{\"artist\":\"Band\",\"album\":\"Echo\",\"canonical\":\"/lib/Albums/Band/Echo (2022)\",\"duplicates\":[\"/lib/Albums/Band/Echo\"]}]}"
+        assert response_text(first) == expected
+
+        let second: http.Response = app_call(.Get, "/api/v1/library/duplicates/albums", "X-Request-ID: alb-2\r\n")
+        assert second.status == 200u16
+        assert response_text(second) == expected
+
+        let empty: http.Response = app_call(.Get, "/api/v1/library/duplicates/albums?root=empty", "X-Request-ID: alb-empty\r\n")
+        assert empty.status == 200u16
+        assert response_text(empty) == "{\"root\":\"/lib/empty\",\"count\":0,\"groups\":[]}"
+
+        let escape: http.Response = app_call(.Get, "/api/v1/library/duplicates/albums?root=..%2Flib-evil", "X-Request-ID: alb-esc\r\n")
+        assert escape.status == 400u16
+        assert_error_headers(escape, "alb-esc")
+        assert response_text(escape).contains("\"code\":\"unsafe_request\"")
+
+        let empty_param: http.Response = app_call(.Get, "/api/v1/library/duplicates/albums?root=", "X-Request-ID: alb-blank\r\n")
+        assert empty_param.status == 400u16
+        assert response_text(empty_param).contains("\"code\":\"unsafe_request\"")
+
+        let bad_pct: http.Response = app_call(.Get, "/api/v1/library/duplicates/albums?root=%ZZ", "X-Request-ID: alb-pct\r\n")
+        assert bad_pct.status == 400u16
+        assert !response_text(bad_pct).contains("\"root\"")
+
+        let bad_utf8: http.Response = app_call(.Get, "/api/v1/library/duplicates/albums?root=%FF", "X-Request-ID: alb-utf8\r\n")
+        assert bad_utf8.status == 400u16
+        assert_error_headers(bad_utf8, "alb-utf8")
+        assert response_text(bad_utf8).contains("\"code\":\"bad_request\"")
     }
 }
