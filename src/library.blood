@@ -280,6 +280,7 @@ pub struct DuplicateAlbumGroup {
 }
 
 priv struct AlbumEntry {
+    group_key: str
     path: str
     artist: str
     album: str
@@ -449,11 +450,23 @@ priv fn cmp_dir_entry(a: std.sys.DirEntry, b: std.sys.DirEntry) -> std.Ordering 
     cmp_lower_then_exact(a.name, b.name)
 }
 
-priv fn vec_contains_str(xs: Vec<str>, target: str) -> bool {
-    for item in xs {
-        if item == target { return true }
+priv fn cmp_entry_by_group(a: AlbumEntry, b: AlbumEntry) -> std.Ordering {
+    let key_ord: std.Ordering = std.text.cmp(a.group_key, b.group_key)
+    if key_ord != .Equal { return key_ord }
+    cmp_album_entry(a, b)
+}
+
+priv fn count_unique_sorted(keys: Vec<str>) -> u64 {
+    if keys.len() == 0u64 { return 0u64 }
+    let sorted: Vec<str> = keys.clone()
+    sorted.sort_by(std.text.cmp)
+    let count: u64 = 1u64
+    for i in 1..sorted.len() {
+        if sorted[i] != sorted[i - 1u64] {
+            count = count + 1u64
+        }
     }
-    false
+    count
 }
 
 priv fn list_dir_sorted(dir: str) -> Vec<std.sys.DirEntry> needs { std.sys.Fs } {
@@ -466,36 +479,42 @@ priv fn list_dir_sorted(dir: str) -> Vec<std.sys.DirEntry> needs { std.sys.Fs } 
     entries
 }
 
-priv fn collect_album_entries(dir: str, depth: u32, mut out: Vec<AlbumEntry>) needs { std.sys.Fs } {
-    if depth >= 64u32 { return }
-    let children: Vec<std.sys.DirEntry> = list_dir_sorted(dir)
-    for child in children {
-        if child.kind != .Dir { continue }
-        let child_path: str = std.path.join(dir, child.name)
-        let grand: Vec<std.sys.DirEntry> = list_dir_sorted(child_path)
-        let seen_ids: Vec<str> = Vec.new<str>()
-        let audio_count: u64 = 0u64
-        for item in grand {
-            if item.kind != .File || !is_supported_audio(item.name) { continue }
-            audio_count = audio_count + 1u64
-            let title: str = filename_title(item.name)
-            let artist_part: str = path_parent_name(child_path)
-            let album_part: str = strip_year_suffix(child.name)
-            let key: str = "${normalize_key(title)}|${normalize_key(artist_part)}|${normalize_key(album_part)}"
-            if !vec_contains_str(seen_ids, key) {
-                seen_ids.push(key)
+priv fn collect_album_entries(albums_root: str, mut out: Vec<AlbumEntry>) needs { std.sys.Fs } {
+    let stack: Vec<str> = Vec.new<str>()
+    stack.push(albums_root.clone())
+    while stack.len() > 0u64 {
+        let dir: str = stack[stack.len() - 1u64].clone()
+        try {
+            let _ = stack.pop()?
+        } catch {
+            std.NotFound => break,
+        }
+        let children: Vec<std.sys.DirEntry> = list_dir_sorted(dir)
+        let track_keys: Vec<str> = Vec.new<str>()
+        let is_subdir: bool = dir != albums_root
+        let dir_name: str = path_base(dir)
+        let artist_part: str = path_parent_name(dir)
+        let album_part: str = strip_year_suffix(dir_name)
+        let norm_artist: str = normalize_key(artist_part)
+        let norm_album: str = normalize_key(album_part)
+        for child in children {
+            if child.kind == .Dir {
+                stack.push(std.path.join(dir, child.name))
+            } else if is_subdir && child.kind == .File && is_supported_audio(child.name) {
+                let title: str = filename_title(child.name)
+                track_keys.push("${normalize_key(title)}|${norm_artist}|${norm_album}")
             }
         }
-        if audio_count > 0u64 {
+        if is_subdir && track_keys.len() > 0u64 {
             out.push(AlbumEntry {
-                path: child_path.clone(),
-                artist: path_parent_name(child_path),
-                album: strip_year_suffix(child.name),
-                unique_tracks: seen_ids.len(),
-                depth_parts: path_parts_count(child_path),
+                group_key: album_group_key(artist_part, album_part),
+                path: dir.clone(),
+                artist: artist_part,
+                album: album_part,
+                unique_tracks: count_unique_sorted(track_keys),
+                depth_parts: path_parts_count(dir),
             })
         }
-        collect_album_entries(child_path, depth + 1u32, mut out)
     }
 }
 
@@ -524,49 +543,30 @@ pub fn find_duplicate_albums(root_resolved: str) -> Vec<DuplicateAlbumGroup> nee
         return Vec.new<DuplicateAlbumGroup>()
     }
     let entries: Vec<AlbumEntry> = Vec.new<AlbumEntry>()
-    collect_album_entries(resolved_albums, 0u32, mut entries)
-    let bucket_keys: Vec<str> = Vec.new<str>()
-    let buckets: Vec<Vec<AlbumEntry>> = Vec.new<Vec<AlbumEntry>>()
-    for entry in entries {
-        let key: str = album_group_key(entry.artist, entry.album)
-        let found: Option<u64> = .None
-        for i in 0..bucket_keys.len() {
-            if bucket_keys[i] == key {
-                found = .Some(i)
-                break
-            }
-        }
-        match found {
-            .Some(idx) => {
-                let bucket: Vec<AlbumEntry> = buckets[idx].clone()
-                bucket.push(entry.clone())
-                buckets[idx] = bucket
-            },
-            .None => {
-                let bucket: Vec<AlbumEntry> = Vec.new<AlbumEntry>()
-                bucket.push(entry.clone())
-                bucket_keys.push(key)
-                buckets.push(bucket)
-            },
-        }
-    }
+    collect_album_entries(resolved_albums, mut entries)
+    entries.sort_by(cmp_entry_by_group)
     let groups: Vec<DuplicateAlbumGroup> = Vec.new<DuplicateAlbumGroup>()
-    for bucket in buckets {
-        if bucket.len() < 2u64 { continue }
-        let sorted: Vec<AlbumEntry> = bucket.clone()
-        sorted.sort_by(cmp_album_entry)
-        let canonical: AlbumEntry = sorted[0u64].clone()
-        let dups: Vec<str> = Vec.new<str>()
-        for i in 1..sorted.len() {
-            dups.push(sorted[i].path.clone())
+    let start: u64 = 0u64
+    while start < entries.len() {
+        let end: u64 = start + 1u64
+        while end < entries.len() && entries[end].group_key == entries[start].group_key {
+            end = end + 1u64
         }
-        dups.sort_by(cmp_lower_then_exact)
-        groups.push(DuplicateAlbumGroup {
-            artist: canonical.artist.clone(),
-            album: canonical.album.clone(),
-            canonical: canonical.path.clone(),
-            duplicates: dups,
-        })
+        if end - start >= 2u64 {
+            let canonical: AlbumEntry = entries[start].clone()
+            let dups: Vec<str> = Vec.new<str>()
+            for i in (start + 1u64)..end {
+                dups.push(entries[i].path.clone())
+            }
+            dups.sort_by(cmp_lower_then_exact)
+            groups.push(DuplicateAlbumGroup {
+                artist: canonical.artist.clone(),
+                album: canonical.album.clone(),
+                canonical: canonical.path.clone(),
+                duplicates: dups,
+            })
+        }
+        start = end
     }
     groups.sort_by(cmp_album_group)
     groups
