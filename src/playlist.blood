@@ -752,6 +752,13 @@ pub fn multipart_file(content_type: Option<str>, body: [u8]) -> Vec<u8> fails { 
         if next >= body.len {
             fail antra.errors.bad_request("multipart body is malformed")
         }
+        let after: u64 = next + marker.len()
+        let is_final: bool = after + 2u64 <= body.len && body[after] == 45u8 && body[after + 1u64] == 45u8
+        if !is_final {
+            if after + 2u64 > body.len || body[after] != 13u8 || body[after + 1u64] != 10u8 {
+                fail antra.errors.bad_request("multipart body is malformed")
+            }
+        }
         if disposition_name(headers) == .Some("file") {
             let content: [u8] = body[content_start..next]
             let out: Vec<u8> = Vec.new()
@@ -760,12 +767,8 @@ pub fn multipart_file(content_type: Option<str>, body: [u8]) -> Vec<u8> fails { 
             }
             return out
         }
-        let after: u64 = next + marker.len()
-        if after + 2u64 <= body.len && body[after] == 45u8 && body[after + 1u64] == 45u8 {
+        if is_final {
             break
-        }
-        if after + 2u64 > body.len || body[after] != 13u8 || body[after + 1u64] != 10u8 {
-            fail antra.errors.bad_request("multipart body is malformed")
         }
         pos = after + 2u64
     }
@@ -919,6 +922,8 @@ test "multipart file parser rejects missing boundary malformed body and missing 
     assert multipart_rejection_code(.Some("multipart/form-data; boundary=abc"), b"nope") == "bad_request"
     let no_file: str = "--abc\r\nContent-Disposition: form-data; name=\"other\"\r\n\r\nx\r\n--abc--\r\n"
     assert multipart_rejection_code(.Some("multipart/form-data; boundary=abc"), std.bytes.of_str(no_file).view_of()) == "bad_request"
+    let truncated: str = "--abc\r\nContent-Disposition: form-data; name=\"file\"\r\n\r\n{}\r\n--abc"
+    assert multipart_rejection_code(.Some("multipart/form-data; boundary=abc"), std.bytes.of_str(truncated).view_of()) == "bad_request"
 }
 priv fn import_encoded(content: [u8]) -> str fails { antra.errors.AppError } {
     antra.jsonutil.encode(import_playlist_json(content)?)
