@@ -1933,13 +1933,14 @@ test "file inspect route returns exact summary and rejects invalid requests" {
         std.sys.Fs.make_dir_all("/lib/Album")?
         std.sys.Fs.write("/lib/Album/One.mp3", std.bytes.of_str("not an id3"))?
         std.sys.Fs.write("/lib/Album/One.lrc", std.bytes.of_str("synced"))?
+        std.sys.Fs.write("/lib/Album/One.txt", std.bytes.of_str("plain"))?
         std.sys.Fs.write("/lib/Album/Notes.txt", std.bytes.of_str("plain"))?
 
         let ok: http.Response = app_call(.Post, "/api/v1/files/inspect", "Content-Type: application/json\r\nX-Request-ID: fi-ok\r\n", "{\"path\":\"Album/One.mp3\"}")
         assert ok.status == 200u16
         assert ok.header("Content-Type") == .Some("application/json")
         assert ok.header(REQUEST_ID_HEADER) == .Some("fi-ok")
-        let expected: str = "{\"path\":\"/lib/Album/One.mp3\",\"exists\":true,\"ext\":\".mp3\",\"embedded_artwork\":false,\"embedded_lyrics\":false,\"synced_lyrics\":false,\"sidecar_lrc\":true,\"sidecar_txt\":false,\"album\":null,\"title\":null,\"artist\":null,\"taggable_format\":true}"
+        let expected: str = "{\"path\":\"/lib/Album/One.mp3\",\"exists\":true,\"ext\":\".mp3\",\"embedded_artwork\":false,\"embedded_lyrics\":false,\"synced_lyrics\":false,\"sidecar_lrc\":true,\"sidecar_txt\":true,\"album\":null,\"title\":null,\"artist\":null,\"taggable_format\":true}"
         assert response_text(ok) == expected
 
         let absolute: http.Response = app_call(.Post, "/api/v1/files/inspect", "Content-Type: application/json\r\nX-Request-ID: fi-abs\r\n", "{\"path\":\"/lib/Album/One.mp3\"}")
@@ -1955,5 +1956,10 @@ test "file inspect route returns exact summary and rejects invalid requests" {
         assert non_audio.status == 400u16
         assert_error_headers(non_audio, "fi-txt")
         assert response_text(non_audio) == "{\"error\":{\"code\":\"bad_request\",\"message\":\"path must point to a supported audio file\",\"details\":null},\"request_id\":\"fi-txt\"}"
+
+        let missing: http.Response = app_call(.Post, "/api/v1/files/inspect", "Content-Type: application/json\r\nX-Request-ID: fi-404\r\n", "{\"path\":\"Album/Missing.mp3\"}")
+        assert missing.status == 404u16
+        assert_error_headers(missing, "fi-404")
+        assert response_text(missing) == "{\"error\":{\"code\":\"not_found\",\"message\":\"file not found: /lib/Album/Missing.mp3\",\"details\":null},\"request_id\":\"fi-404\"}"
     }
 }

@@ -2131,6 +2131,61 @@ pub fn parse_inspect_request(body: [u8]) -> str fails { antra.errors.AppError } 
     }
 }
 
+priv fn resolve_missing_inspect_path(
+    candidate_raw: str,
+    root_resolved: str,
+) -> str needs { std.sys.Fs } fails { antra.errors.AppError } {
+    let suffix: Vec<str> = Vec.new<str>()
+    let cur: str = candidate_raw.clone()
+    while true {
+        let resolved: Option<str> = try {
+            .Some(std.sys.Fs.resolve(cur)?)
+        } catch {
+            std.sys.IoError { .. } => .None,
+        }
+        match resolved {
+            .Some(existing) => {
+                if !is_within_root(existing, root_resolved) {
+                    fail antra.errors.unsafe_request("path must stay inside the library root")
+                }
+                let rebuilt: str = existing
+                let i: u64 = suffix.len()
+                while i > 0u64 {
+                    i = i - 1u64
+                    rebuilt = std.path.join(rebuilt, suffix[i])
+                }
+                let link_kind: Option<std.sys.FileKind> = try {
+                    .Some(std.sys.Fs.lstat(rebuilt)?.kind)
+                } catch {
+                    std.sys.IoError { .. } => .None,
+                }
+                match link_kind {
+                    .Some(kind) => {
+                        if kind == .Symlink {
+                            fail antra.errors.unsafe_request("path cannot be resolved inside library root")
+                        }
+                    },
+                    .None => (),
+                }
+                return rebuilt
+            },
+            .None => {
+                let parent: str = try {
+                    std.path.parent(cur)?
+                } catch {
+                    std.NotFound => fail antra.errors.unsafe_request("path cannot be resolved inside library root"),
+                }
+                if parent == cur {
+                    fail antra.errors.unsafe_request("path cannot be resolved inside library root")
+                }
+                suffix.push(path_base(cur))
+                cur = parent
+            },
+        }
+    }
+    ""
+}
+
 priv fn resolve_inspect_path(
     root_resolved: str,
     raw: str,
@@ -2141,15 +2196,20 @@ priv fn resolve_inspect_path(
     } else {
         std.path.join(root_resolved, expanded)
     }
-    let candidate_resolved: str = try {
-        std.sys.Fs.resolve(candidate_raw)?
+    let candidate_resolved: Option<str> = try {
+        .Some(std.sys.Fs.resolve(candidate_raw)?)
     } catch {
-        std.sys.IoError { .. } => fail antra.errors.unsafe_request("path cannot be resolved inside library root"),
+        std.sys.IoError { .. } => .None,
     }
-    if !is_within_root(candidate_resolved, root_resolved) {
-        fail antra.errors.unsafe_request("path must stay inside the library root")
+    match candidate_resolved {
+        .Some(value) => {
+            if !is_within_root(value, root_resolved) {
+                fail antra.errors.unsafe_request("path must stay inside the library root")
+            }
+            value
+        },
+        .None => resolve_missing_inspect_path(candidate_raw, root_resolved)?,
     }
-    candidate_resolved
 }
 
 priv fn file_exists(path: str) -> bool needs { std.sys.Fs } {
@@ -2265,9 +2325,10 @@ test "inspect file reports sidecars and exact summary keys for present and absen
         std.sys.Fs.make_dir_all("/lib/Album")?
         std.sys.Fs.write("/lib/Album/One.mp3", std.bytes.of_str("not an id3"))?
         std.sys.Fs.write("/lib/Album/One.lrc", std.bytes.of_str("synced"))?
+        std.sys.Fs.write("/lib/Album/One.txt", std.bytes.of_str("plain"))?
 
         let with_lrc: str = antra.jsonutil.encode(inspect_value(inspect_file("/lib", "Album/One.mp3")?))
-        let expected_lrc: str = "{\"path\":\"/lib/Album/One.mp3\",\"exists\":true,\"ext\":\".mp3\",\"embedded_artwork\":false,\"embedded_lyrics\":false,\"synced_lyrics\":false,\"sidecar_lrc\":true,\"sidecar_txt\":false,\"album\":null,\"title\":null,\"artist\":null,\"taggable_format\":true}"
+        let expected_lrc: str = "{\"path\":\"/lib/Album/One.mp3\",\"exists\":true,\"ext\":\".mp3\",\"embedded_artwork\":false,\"embedded_lyrics\":false,\"synced_lyrics\":false,\"sidecar_lrc\":true,\"sidecar_txt\":true,\"album\":null,\"title\":null,\"artist\":null,\"taggable_format\":true}"
         assert with_lrc == expected_lrc
 
         std.sys.Fs.write("/lib/Album/Two.flac", std.bytes.of_str("not a flac"))?
