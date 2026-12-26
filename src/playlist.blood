@@ -429,6 +429,49 @@ fn xml_escape(value: str) -> str {
         .replace("'", "&apos;")
 }
 
+fn uri_encode_location(value: str) -> str {
+    let out: str = ""
+    let hex: str = "0123456789ABCDEF"
+    for i in 0..value.len() {
+        let b: u8 = value.byte(i)
+        let allowed: bool = (b >= 'A' && b <= 'Z')
+            || (b >= 'a' && b <= 'z')
+            || (b >= '0' && b <= '9')
+            || b == '-'
+            || b == '.'
+            || b == '_'
+            || b == '~'
+            || b == ':'
+            || b == '/'
+            || b == '?'
+            || b == '#'
+            || b == '['
+            || b == ']'
+            || b == '@'
+            || b == '!'
+            || b == '$'
+            || b == '&'
+            || b == '\''
+            || b == '('
+            || b == ')'
+            || b == '*'
+            || b == '+'
+            || b == ','
+            || b == ';'
+            || b == '='
+        if allowed {
+            out.push(value[i..i + 1u64])
+        } else {
+            let hi: u64 = b.to_u64() / 16u64
+            let lo: u64 = b.to_u64() % 16u64
+            out.push("%")
+            out.push(hex[hi..hi + 1u64])
+            out.push(hex[lo..lo + 1u64])
+        }
+    }
+    out
+}
+
 pub fn xspf_from_tracks(
     tracks: buf<std.json.Value>,
     audio_extension: str,
@@ -445,7 +488,7 @@ pub fn xspf_from_tracks(
         let track: std.json.Value = std.buf.get(tracks, i)
         let fields: CommonTrackFields = track_common_fields(track, audio_extension)
         out.push("    <track>\n      <location>")
-        out.push(xml_escape(fields.location))
+        out.push(xml_escape(uri_encode_location(fields.location)))
         out.push("</location>\n      <title>")
         out.push(xml_escape(fields.title))
         out.push("</title>\n      <creator>")
@@ -487,8 +530,15 @@ test "xspf exporter emits a valid empty playlist with default title" {
 test "xspf exporter preserves unicode and strips invalid XML control characters" {
     let tracks: buf<std.json.Value> = antra.jsonutil.arr()
     antra.jsonutil.push_value(mut tracks, std.json.Value.parse("{\"title\":\"Caf\\u00e9\\u0001 \\ud83d\\ude00\",\"artist_string\":\"Bj\\u00f6rk\",\"album\":\"\\u4e13\\u8f91\",\"duration_ms\":-1,\"path\":\"/m\\u00fasica/caf\\u00e9.flac\"}")?)
-    let expected: str = "<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n<playlist version=\"1\" xmlns=\"http://xspf.org/ns/0/\">\n  <title>专辑</title>\n  <trackList>\n    <track>\n      <location>/música/café.flac</location>\n      <title>Café 😀</title>\n      <creator>Björk</creator>\n    </track>\n  </trackList>\n</playlist>\n"
+    let expected: str = "<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n<playlist version=\"1\" xmlns=\"http://xspf.org/ns/0/\">\n  <title>专辑</title>\n  <trackList>\n    <track>\n      <location>/m%C3%BAsica/caf%C3%A9.flac</location>\n      <title>Café 😀</title>\n      <creator>Björk</creator>\n    </track>\n  </trackList>\n</playlist>\n"
     assert xspf_from_tracks(tracks, ".flac", .Some("专辑")) == expected
+}
+
+test "xspf exporter percent-encodes spaces unicode and reserved location bytes" {
+    let tracks: buf<std.json.Value> = antra.jsonutil.arr()
+    antra.jsonutil.push_value(mut tracks, std.json.Value.parse("{\"title\":\"Spaced\",\"artist_string\":\"A\",\"path\":\"/music/a b&c%\\u00e9\\n.flac\"}")?)
+    let expected: str = "<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n<playlist version=\"1\" xmlns=\"http://xspf.org/ns/0/\">\n  <title>Playlist</title>\n  <trackList>\n    <track>\n      <location>/music/a%20b&amp;c%25%C3%A9%0A.flac</location>\n      <title>Spaced</title>\n      <creator>A</creator>\n    </track>\n  </trackList>\n</playlist>\n"
+    assert xspf_from_tracks(tracks, ".flac", .None) == expected
 }
 
 test "xspf_content uses request extension defaults missing optional fields and preserves order" {
