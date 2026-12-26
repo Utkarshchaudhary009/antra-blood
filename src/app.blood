@@ -1501,5 +1501,26 @@ test "job events route streams sse frames for a completed job and envelopes miss
         assert malformed.status == 400u16
         assert_error_headers(malformed, "events-bad")
         assert response_text(malformed).contains("\"code\":\"bad_request\"")
+
+        let running_events: Vec<antra.jobs.JobEvent> = Vec.new<antra.jobs.JobEvent>()
+        running_events.push(antra.jobs.JobEvent { kind: "queued", status: .Queued, at_ns: 1000000000i64 })
+        running_events.push(antra.jobs.JobEvent { kind: "started", status: .Running, at_ns: 1200000000i64 })
+        let running: antra.jobs.Job = antra.jobs.Job {
+            id: "activejob1",
+            name: "scan",
+            status: .Running,
+            created_at_ns: 1000000000i64,
+            started_at_ns: .Some(1200000000i64),
+            finished_at_ns: .None,
+            result: std.json.Value.Null,
+            error: .None,
+            events: running_events,
+        }
+        std.sys.Fs.write("/jobevents/activejob1.json", std.bytes.of_str(antra.jobs.snapshot_json(running)))?
+        let active_resp: http.Response = app_call(.Get, "/api/v1/jobs/activejob1/events", "X-Request-ID: events-active\r\n")
+        assert active_resp.status == 200u16
+        assert active_resp.header("Content-Type") == .Some("text/event-stream")
+        let active_expected: str = "data: {\"job_id\":\"activejob1\",\"type\":\"queued\",\"status\":\"queued\",\"at_ns\":1000000000}\n\ndata: {\"job_id\":\"activejob1\",\"type\":\"started\",\"status\":\"running\",\"at_ns\":1200000000}\n\n"
+        assert response_text(active_resp) == active_expected
     }
 }
