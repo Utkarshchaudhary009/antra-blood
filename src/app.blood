@@ -813,6 +813,12 @@ priv fn handle_playlist_export(
     }
 }
 
+priv fn handle_playlist_import(req: http.Request, request_id: str) -> http.Response {
+    let file: Vec<u8> = try { antra.playlist.multipart_file(req.header("Content-Type"), req.body_bytes())? } catch { error => return error_response_with_id(error, request_id) }
+    let parsed: std.json.Value = try { antra.playlist.import_playlist_json(file.view_of())? } catch { error => return error_response_with_id(error, request_id) }
+    http.Response.json(200u16, parsed)
+}
+
 layer AntraApp: http.App needs { std.sys.Env, std.sys.Clock, std.sys.Fs } {
     let limiter: std.sync.Shared<std.sync.Mutex<RateLimiter>> =
         std.sync.Shared.new_mutex<RateLimiter>(rate_limiter_new(120i64))
@@ -825,6 +831,7 @@ layer AntraApp: http.App needs { std.sys.Env, std.sys.Clock, std.sys.Fs } {
         b.add(.Get, "/api/v1/system/config", 5u32)?
         b.add(.Get, "/api/v1/playlists/formats", 6u32)?
         b.add(.Post, "/api/v1/playlists/export", 7u32)?
+        b.add(.Post, "/api/v1/playlists/import", 8u32)?
     }
 
     fn handle(mut req: http.Request) -> http.Response {
@@ -867,6 +874,7 @@ layer AntraApp: http.App needs { std.sys.Env, std.sys.Clock, std.sys.Fs } {
                 .with_header("Content-Type", "application/json"),
             6u32 => http.Response.json(200u16, antra.playlist.formats_value()),
             7u32 => handle_playlist_export(req, settings, request_id),
+            8u32 => handle_playlist_import(req, request_id),
             _ => error_response_with_id(antra.errors.not_found("route not found"), request_id),
         }
         response_with_context(req, move response, request_id, cors)
@@ -884,6 +892,12 @@ priv fn app_call(
 
 priv fn export_call(request_id: str, body: str) -> http.Response needs { http.App } {
     app_call(.Post, "/api/v1/playlists/export", "X-Request-ID: ${request_id}\r\nContent-Type: application/json\r\n", body)
+}
+priv fn import_call(request_id: str, content_type: str, body: str) -> http.Response needs { http.App } {
+    app_call(.Post, "/api/v1/playlists/import", "X-Request-ID: ${request_id}\r\nContent-Type: ${content_type}\r\n", body)
+}
+priv fn multipart_body(content: str) -> str {
+    "--b\r\nContent-Disposition: form-data; name=\"file\"; filename=\"mix.json\"\r\nContent-Type: application/json\r\n\r\n${content}\r\n--b--\r\n"
 }
 priv fn assert_error_headers(resp: http.Response, request_id: str) {
     assert resp.header("Content-Type") == .Some("application/json") && resp.header(REQUEST_ID_HEADER) == .Some(request_id.clone())
@@ -1245,5 +1259,58 @@ test "playlist export failed write leaves no temporary file behind" {
         assert entries.len() == 1u64
         assert entries[0u64].name == "blocked.csv"
         assert entries[0u64].kind is .Dir
+    }
+}
+
+test "playlist import route returns normalized JSON for multipart upload" {
+    provide { std.sys.Env.Test, std.sys.Clock.Fixed, std.sys.MemFs, AntraApp } {
+        let payload: str = "{\"name\":\"Mix\",\"extra\":true,\"tracks\":[{\"title\":\"Café 😀\",\"artists\":[\"Björk\"],\"album\":\"Album\",\"duration_ms\":1234,\"location\":\"ignored\"}]}"
+        let resp: http.Response = import_call("imp-ok", "multipart/form-data; boundary=b", multipart_body(payload))
+        assert resp.status == 200u16
+        assert resp.header("Content-Type") == .Some("application/json")
+        assert resp.header(REQUEST_ID_HEADER) == .Some("imp-ok")
+        assert resp.header("Access-Control-Allow-Origin") == .Some("*")
+        assert response_text(resp) == "{\"name\":\"Mix\",\"track_count\":1,\"tracks\":[{\"title\":\"Café 😀\",\"artists\":[\"Björk\"],\"album\":\"Album\",\"artist_string\":null,\"isrc\":null,\"duration_ms\":1234,\"track_number\":null,\"disc_number\":null,\"release_date\":null,\"genres\":[],\"composer\":null,\"spotify_url\":null}]}"
+        let empty: http.Response = import_call("imp-empty", "multipart/form-data; boundary=\"b\"", multipart_body("{\"tracks\":[]}"))
+        assert empty.status == 200u16
+        assert response_text(empty) == "{\"name\":\"Playlist\",\"track_count\":0,\"tracks\":[]}"
+    }
+}
+
+test "playlist import route rejects malformed multipart requests with exact envelopes" {
+    provide { std.sys.Env.Test, std.sys.Clock.Fixed, std.sys.MemFs, AntraApp } {
+        let missing_type: http.Response = import_call("imp-ct", "application/json", "{}")
+        assert missing_type.status == 400u16
+        assert_error_headers(missing_type, "imp-ct")
+        assert response_text(missing_type) == "{\"error\":{\"code\":\"bad_request\",\"message\":\"request must be multipart/form-data\",\"details\":null},\"request_id\":\"imp-ct\"}"
+        let no_boundary: http.Response = import_call("imp-b", "multipart/form-data", "{}")
+        assert no_boundary.status == 400u16
+        assert_error_headers(no_boundary, "imp-b")
+        assert response_text(no_boundary) == "{\"error\":{\"code\":\"bad_request\",\"message\":\"multipart boundary is required\",\"details\":null},\"request_id\":\"imp-b\"}"
+        let no_file: http.Response = import_call("imp-file", "multipart/form-data; boundary=b", "--b\r\nContent-Disposition: form-data; name=\"other\"\r\n\r\nx\r\n--b--\r\n")
+        assert no_file.status == 400u16
+        assert_error_headers(no_file, "imp-file")
+        assert response_text(no_file) == "{\"error\":{\"code\":\"bad_request\",\"message\":\"multipart form must include a file part named file\",\"details\":null},\"request_id\":\"imp-file\"}"
+        let malformed: http.Response = import_call("imp-mal", "multipart/form-data; boundary=b", "not multipart")
+        assert malformed.status == 400u16
+        assert_error_headers(malformed, "imp-mal")
+        assert response_text(malformed) == "{\"error\":{\"code\":\"bad_request\",\"message\":\"multipart body is malformed\",\"details\":null},\"request_id\":\"imp-mal\"}"
+    }
+}
+
+test "playlist import route rejects invalid playlist payloads with exact envelopes" {
+    provide { std.sys.Env.Test, std.sys.Clock.Fixed, std.sys.MemFs, AntraApp } {
+        let non_json: http.Response = import_call("imp-json", "multipart/form-data; boundary=b", multipart_body("not json"))
+        assert non_json.status == 400u16
+        assert_error_headers(non_json, "imp-json")
+        assert response_text(non_json) == "{\"error\":{\"code\":\"bad_request\",\"message\":\"playlist file must be valid JSON\",\"details\":null},\"request_id\":\"imp-json\"}"
+        let wrong_type: http.Response = import_call("imp-type", "multipart/form-data; boundary=b", multipart_body("[]"))
+        assert wrong_type.status == 400u16
+        assert_error_headers(wrong_type, "imp-type")
+        assert response_text(wrong_type) == "{\"error\":{\"code\":\"bad_request\",\"message\":\"playlist file must be a JSON object\",\"details\":null},\"request_id\":\"imp-type\"}"
+        let bad_field: http.Response = import_call("imp-field", "multipart/form-data; boundary=b", multipart_body("{\"tracks\":[{\"title\":\"Song\",\"artists\":7}]}"))
+        assert bad_field.status == 400u16
+        assert_error_headers(bad_field, "imp-field")
+        assert response_text(bad_field) == "{\"error\":{\"code\":\"bad_request\",\"message\":\"track artists must be a string or list of strings\",\"details\":null},\"request_id\":\"imp-field\"}"
     }
 }
