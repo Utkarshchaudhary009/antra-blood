@@ -361,16 +361,7 @@ pub fn csv_content(request: PlaylistExportRequest) -> str {
 }
 
 fn m3u8_escape(value: str) -> str {
-    let out: str = ""
-    for i in 0..value.len() {
-        let b: u8 = value.byte(i)
-        if b == '\r' || b == '\n' {
-            out.push(" ")
-        } else {
-            out.push(value[i..i + 1u64])
-        }
-    }
-    out
+    value.replace("\r", " ").replace("\n", " ")
 }
 
 fn m3u8_duration(duration_ms: Option<i64>) -> str {
@@ -437,6 +428,13 @@ test "m3u8 exporter escapes line breaks in metadata and location" {
     antra.jsonutil.push_value(mut tracks, std.json.Value.parse("{\"title\":\"Line1\\nLine2\",\"artists\":[\"Art\\r\\nBreak\"],\"duration_ms\":5000,\"path\":\"/music/a\\nb.flac\"}")?)
     let expected: str = "#EXTM3U\n#PLAYLIST:Title  One Two\n#EXTINF:5,Art  Break - Line1 Line2\n/music/a b.flac\n"
     assert m3u8_from_tracks(tracks, ".flac", .Some("Title\r\nOne\rTwo")) == expected
+}
+
+test "m3u8 exporter preserves unicode metadata and locations" {
+    let tracks: buf<std.json.Value> = antra.jsonutil.arr()
+    antra.jsonutil.push_value(mut tracks, std.json.Value.parse("{\"title\":\"Caf\\u00e9 \\ud83d\\ude00\",\"artist_string\":\"Bj\\u00f6rk\",\"duration_ms\":42000,\"path\":\"/m\\u00fasica/caf\\u00e9.flac\"}")?)
+    let expected: str = "#EXTM3U\n#PLAYLIST:专辑\n#EXTINF:42,Björk - Café 😀\n/música/café.flac\n"
+    assert m3u8_from_tracks(tracks, ".flac", .Some("专辑")) == expected
 }
 
 test "m3u8_content uses request extension title and order and handles empty tracks" {
