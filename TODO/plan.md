@@ -281,11 +281,12 @@ Mandatory gate for every phase PR:
   - Verify: table tests for default root, subdir, absolute escape, `..` traversal, prefix-sibling
     confusion (e.g. `/music-evil`), symlink pointing outside root, and empty string.
 
-- [ ] P33: Duplicate album scan.
+- [x] P33: Duplicate album scan.
   - Scope: `GET /api/v1/library/duplicates/albums` deterministic grouping/report JSON for duplicate
     album folders under confined root. Files: `src/library.blood`, `src/app.blood`.
-  - Verify: fixture tree test asserts exact group count, sorted paths and sizes, repeated request
-    stability, empty root behavior, and root confinement error.
+  - Verify: fixture tree test asserts exact group count, sorted paths matching Antra v2.0.0
+    `{artist, album, canonical, duplicates}` (sizes live on `/library/cleanup/candidates`),
+    repeated request stability, empty root behavior, and root confinement error.
 
 - [ ] P34: Duplicate song scan.
   - Scope: `GET /api/v1/library/duplicates/songs` deterministic duplicate audio report (keyed by

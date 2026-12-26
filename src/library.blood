@@ -271,3 +271,373 @@ test "is within root handles root slash and sibling prefixes" {
     assert !is_within_root("/music/../outside", "/music")
     assert !is_within_root("music/sub", "music")
 }
+
+pub struct DuplicateAlbumGroup {
+    pub artist: str
+    pub album: str
+    pub canonical: str
+    pub duplicates: Vec<str>
+}
+
+priv struct AlbumEntry {
+    group_key: str
+    path: str
+    artist: str
+    album: str
+    unique_tracks: u64
+    depth_parts: u64
+}
+
+priv fn is_ascii_digit(b: u8) -> bool {
+    b >= 48u8 && b <= 57u8
+}
+
+priv fn is_ascii_alnum(b: u8) -> bool {
+    is_ascii_digit(b) || (b >= 65u8 && b <= 90u8) || (b >= 97u8 && b <= 122u8)
+}
+
+priv fn lower_ext(path: str) -> str {
+    let ext: str = try { std.path.extension(path)? } catch { std.NotFound => return "" }
+    ".${std.text.ascii_lower_str(ext)}"
+}
+
+priv fn is_supported_audio(name: str) -> bool {
+    let ext: str = lower_ext(name)
+    ext == ".flac" || ext == ".mp3" || ext == ".aac" || ext == ".m4a" || ext == ".mp4" || ext == ".opus"
+}
+
+priv fn path_stem(name: str) -> str {
+    let ext: str = try { std.path.extension(name)? } catch { std.NotFound => return name.clone() }
+    let cut: u64 = ext.len() + 1u64
+    if cut >= name.len() { return name.clone() }
+    name[0u64..name.len() - cut].clone()
+}
+
+priv fn path_base(path: str) -> str {
+    try { std.path.file_name(path)? } catch { std.NotFound => path.clone() }
+}
+
+priv fn path_parent_name(path: str) -> str {
+    let parent: str = try { std.path.parent(path)? } catch { std.NotFound => return "" }
+    path_base(parent)
+}
+
+priv fn path_parts_count(path: str) -> u64 {
+    let count: u64 = 0u64
+    for part in path.split("/") {
+        if part.len() > 0u64 { count = count + 1u64 }
+    }
+    count
+}
+
+priv fn is_ws(b: u8) -> bool {
+    b == 32u8 || b == 9u8 || b == 10u8 || b == 13u8
+}
+
+priv fn year_suffix_start(name: str) -> Option<u64> {
+    let end: u64 = name.len()
+    while end > 0u64 && is_ws(name.byte(end - 1u64)) {
+        end = end - 1u64
+    }
+    if end < 6u64 || name.byte(end - 1u64) != 41u8 { return .None }
+    let d_end: u64 = end - 1u64
+    if !is_ascii_digit(name.byte(d_end - 1u64))
+        || !is_ascii_digit(name.byte(d_end - 2u64))
+        || !is_ascii_digit(name.byte(d_end - 3u64))
+        || !is_ascii_digit(name.byte(d_end - 4u64))
+        || name.byte(d_end - 5u64) != 40u8 {
+        return .None
+    }
+    let start: u64 = d_end - 5u64
+    while start > 0u64 && is_ws(name.byte(start - 1u64)) {
+        start = start - 1u64
+    }
+    .Some(start)
+}
+
+priv fn has_year_suffix(name: str) -> bool {
+    year_suffix_start(name) is .Some(_)
+}
+
+priv fn strip_year_suffix(name: str) -> str {
+    match year_suffix_start(name) {
+        .Some(start) => {
+            let trimmed: str = name[0u64..start].trim().clone()
+            if trimmed.len() == 0u64 { name.clone() } else { trimmed }
+        },
+        .None => name.clone(),
+    }
+}
+
+priv fn filename_title(name: str) -> str {
+    let stem: str = path_stem(name)
+    let i: u64 = 0u64
+    while i < stem.len() && is_ascii_digit(stem.byte(i)) {
+        i = i + 1u64
+    }
+    if i == 0u64 { return stem }
+    let j: u64 = i
+    while j < stem.len() && is_ws(stem.byte(j)) {
+        j = j + 1u64
+    }
+    if j < stem.len() && stem.byte(j) == 45u8 {
+        j = j + 1u64
+        while j < stem.len() && is_ws(stem.byte(j)) {
+            j = j + 1u64
+        }
+        let rest: str = stem[j..stem.len()].trim().clone()
+        if rest.len() > 0u64 { return rest }
+    }
+    stem
+}
+
+priv fn normalize_key(value: str) -> str {
+    let out: Vec<u8> = Vec.new<u8>()
+    let prev_space: bool = true
+    for i in 0..value.len() {
+        let b: u8 = value.byte(i)
+        if is_ascii_alnum(b) {
+            out.push(std.text.ascii_lower(b))
+            prev_space = false
+        } else if b >= 128u8 {
+            out.push(b)
+            prev_space = false
+        } else if !prev_space {
+            out.push(32u8)
+            prev_space = true
+        }
+    }
+    let end: u64 = if out.len() > 0u64 && out[out.len() - 1u64] == 32u8 {
+        out.len() - 1u64
+    } else {
+        out.len()
+    }
+    try { std.text.from_utf8_slice(out.view_of()[0u64..end])? } catch { std.Malformed => value.trim().clone() }
+}
+
+priv fn cmp_lower_then_exact(a: str, b: str) -> std.Ordering {
+    let la: str = std.text.ascii_lower_str(a)
+    let lb: str = std.text.ascii_lower_str(b)
+    let primary: std.Ordering = std.text.cmp(la, lb)
+    if primary != .Equal { return primary }
+    std.text.cmp(a, b)
+}
+
+priv fn cmp_album_entry(a: AlbumEntry, b: AlbumEntry) -> std.Ordering {
+    let ay: bool = has_year_suffix(path_base(a.path))
+    let by: bool = has_year_suffix(path_base(b.path))
+    if ay != by {
+        return if ay { .Less } else { .Greater }
+    }
+    if a.unique_tracks != b.unique_tracks {
+        return if a.unique_tracks > b.unique_tracks { .Less } else { .Greater }
+    }
+    if a.depth_parts != b.depth_parts {
+        return if a.depth_parts < b.depth_parts { .Less } else { .Greater }
+    }
+    cmp_lower_then_exact(a.path, b.path)
+}
+
+priv fn cmp_album_group(a: DuplicateAlbumGroup, b: DuplicateAlbumGroup) -> std.Ordering {
+    let artist_ord: std.Ordering = cmp_lower_then_exact(a.artist, b.artist)
+    if artist_ord != .Equal { return artist_ord }
+    let album_ord: std.Ordering = cmp_lower_then_exact(a.album, b.album)
+    if album_ord != .Equal { return album_ord }
+    cmp_lower_then_exact(a.canonical, b.canonical)
+}
+
+priv fn cmp_dir_entry(a: std.sys.DirEntry, b: std.sys.DirEntry) -> std.Ordering {
+    cmp_lower_then_exact(a.name, b.name)
+}
+
+priv fn cmp_entry_by_group(a: AlbumEntry, b: AlbumEntry) -> std.Ordering {
+    let key_ord: std.Ordering = std.text.cmp(a.group_key, b.group_key)
+    if key_ord != .Equal { return key_ord }
+    cmp_album_entry(a, b)
+}
+
+priv fn count_unique_sorted(keys: Vec<str>) -> u64 {
+    if keys.len() == 0u64 { return 0u64 }
+    let sorted: Vec<str> = keys.clone()
+    sorted.sort_by(std.text.cmp)
+    let count: u64 = 1u64
+    for i in 1..sorted.len() {
+        if sorted[i] != sorted[i - 1u64] {
+            count = count + 1u64
+        }
+    }
+    count
+}
+
+priv fn list_dir_sorted(dir: str) -> Vec<std.sys.DirEntry> needs { std.sys.Fs } {
+    let entries: Vec<std.sys.DirEntry> = try {
+        std.sys.Fs.list(dir)?
+    } catch {
+        std.sys.IoError { .. } => return Vec.new<std.sys.DirEntry>(),
+    }
+    entries.sort_by(cmp_dir_entry)
+    entries
+}
+
+priv fn collect_album_entries(albums_root: str, mut out: Vec<AlbumEntry>) needs { std.sys.Fs } {
+    let stack: Vec<str> = Vec.new<str>()
+    stack.push(albums_root.clone())
+    while stack.len() > 0u64 {
+        let dir: str = stack[stack.len() - 1u64].clone()
+        try {
+            let _ = stack.pop()?
+        } catch {
+            std.NotFound => break,
+        }
+        let children: Vec<std.sys.DirEntry> = list_dir_sorted(dir)
+        let track_keys: Vec<str> = Vec.new<str>()
+        let is_subdir: bool = dir != albums_root
+        let dir_name: str = path_base(dir)
+        let artist_part: str = path_parent_name(dir)
+        let album_part: str = strip_year_suffix(dir_name)
+        let norm_artist: str = normalize_key(artist_part)
+        let norm_album: str = normalize_key(album_part)
+        for child in children {
+            if child.kind == .Dir {
+                stack.push(std.path.join(dir, child.name))
+            } else if is_subdir && child.kind == .File && is_supported_audio(child.name) {
+                let title: str = filename_title(child.name)
+                track_keys.push("${normalize_key(title)}|${norm_artist}|${norm_album}")
+            }
+        }
+        if is_subdir && track_keys.len() > 0u64 {
+            out.push(AlbumEntry {
+                group_key: album_group_key(artist_part, album_part),
+                path: dir.clone(),
+                artist: artist_part,
+                album: album_part,
+                unique_tracks: count_unique_sorted(track_keys),
+                depth_parts: path_parts_count(dir),
+            })
+        }
+    }
+}
+
+priv fn album_group_key(artist: str, album: str) -> str {
+    "${normalize_key(artist)}::${normalize_key(strip_year_suffix(album))}"
+}
+
+pub fn find_duplicate_albums(root_resolved: str) -> Vec<DuplicateAlbumGroup> needs { std.sys.Fs } {
+    let has_albums_dir: bool = false
+    for entry in list_dir_sorted(root_resolved) {
+        if entry.name == "Albums" && entry.kind == .Dir {
+            has_albums_dir = true
+            break
+        }
+    }
+    if !has_albums_dir {
+        return Vec.new<DuplicateAlbumGroup>()
+    }
+    let albums_root: str = std.path.join(root_resolved, "Albums")
+    let resolved_albums: str = try {
+        std.sys.Fs.resolve(albums_root)?
+    } catch {
+        std.sys.IoError { .. } => return Vec.new<DuplicateAlbumGroup>(),
+    }
+    if !is_within_root(resolved_albums, root_resolved) {
+        return Vec.new<DuplicateAlbumGroup>()
+    }
+    let entries: Vec<AlbumEntry> = Vec.new<AlbumEntry>()
+    collect_album_entries(resolved_albums, mut entries)
+    entries.sort_by(cmp_entry_by_group)
+    let groups: Vec<DuplicateAlbumGroup> = Vec.new<DuplicateAlbumGroup>()
+    let start: u64 = 0u64
+    while start < entries.len() {
+        let end: u64 = start + 1u64
+        while end < entries.len() && entries[end].group_key == entries[start].group_key {
+            end = end + 1u64
+        }
+        if end - start >= 2u64 {
+            let canonical: AlbumEntry = entries[start].clone()
+            let dups: Vec<str> = Vec.new<str>()
+            for i in (start + 1u64)..end {
+                dups.push(entries[i].path.clone())
+            }
+            dups.sort_by(cmp_lower_then_exact)
+            groups.push(DuplicateAlbumGroup {
+                artist: canonical.artist.clone(),
+                album: canonical.album.clone(),
+                canonical: canonical.path.clone(),
+                duplicates: dups,
+            })
+        }
+        start = end
+    }
+    groups.sort_by(cmp_album_group)
+    groups
+}
+
+pub fn duplicate_albums_value(root_resolved: str, groups: Vec<DuplicateAlbumGroup>) -> std.json.Value {
+    let items: buf<std.json.Value> = antra.jsonutil.arr()
+    for group in groups {
+        let dup_items: buf<std.json.Value> = antra.jsonutil.arr()
+        for path in group.duplicates {
+            antra.jsonutil.push_str(mut dup_items, path)
+        }
+        let g: std.json.ObjectBuilder = antra.jsonutil.obj()
+        antra.jsonutil.put_str(mut g, "artist", group.artist)
+        antra.jsonutil.put_str(mut g, "album", group.album)
+        antra.jsonutil.put_str(mut g, "canonical", group.canonical)
+        antra.jsonutil.put_value(mut g, "duplicates", antra.jsonutil.list(move dup_items))
+        antra.jsonutil.push_value(mut items, antra.jsonutil.finish(move g))
+    }
+    let out: std.json.ObjectBuilder = antra.jsonutil.obj()
+    antra.jsonutil.put_str(mut out, "root", root_resolved)
+    antra.jsonutil.put_u64(mut out, "count", std.buf.len(items))
+    antra.jsonutil.put_value(mut out, "groups", antra.jsonutil.list(move items))
+    antra.jsonutil.finish(move out)
+}
+
+test "find duplicate albums picks canonical folder sorts deterministically and ignores empty roots" {
+    provide { std.sys.MemFs } {
+        std.sys.Fs.make_dir_all("/music/Albums/Alpha/Record")?
+        std.sys.Fs.make_dir_all("/music/Albums/Alpha/Record (2020)")?
+        std.sys.Fs.make_dir_all("/music/Albums/Alpha/Record (2021)")?
+        std.sys.Fs.make_dir_all("/music/Albums/Beta/Unique")?
+        std.sys.Fs.make_dir_all("/music/Albums/Empty")?
+        std.sys.Fs.write("/music/Albums/Alpha/Record/01 - One.flac", std.bytes.of_str("aaa"))?
+        std.sys.Fs.write("/music/Albums/Alpha/Record (2020)/01 - One.flac", std.bytes.of_str("aaa"))?
+        std.sys.Fs.write("/music/Albums/Alpha/Record (2020)/02 - Two.flac", std.bytes.of_str("bbbb"))?
+        std.sys.Fs.write("/music/Albums/Alpha/Record (2021)/01 - One.flac", std.bytes.of_str("aa"))?
+        std.sys.Fs.write("/music/Albums/Beta/Unique/01 - Solo.mp3", std.bytes.of_str("c"))?
+        std.sys.Fs.make_dir_all("/music/Albums/Alpha/Record/sub-dup")?
+        std.sys.Fs.symlink("/outside", "/music/Albums/Alpha/SymlinkAlbum")?
+        let groups: Vec<DuplicateAlbumGroup> = find_duplicate_albums("/music")
+        assert groups.len() == 1u64
+        let g: DuplicateAlbumGroup = groups[0u64].clone()
+        assert g.artist == "Alpha"
+        assert g.album == "Record"
+        assert g.canonical == "/music/Albums/Alpha/Record (2020)"
+        assert g.duplicates.len() == 2u64
+        assert g.duplicates[0u64] == "/music/Albums/Alpha/Record"
+        assert g.duplicates[1u64] == "/music/Albums/Alpha/Record (2021)"
+
+        std.sys.Fs.make_dir_all("/empty")?
+        assert find_duplicate_albums("/empty").len() == 0u64
+        std.sys.Fs.make_dir_all("/outside/Albums/Band/Dup")?
+        std.sys.Fs.make_dir_all("/outside/Albums/Band/Dup (2020)")?
+        std.sys.Fs.write("/outside/Albums/Band/Dup/01 - A.flac", std.bytes.of_str("a"))?
+        std.sys.Fs.write("/outside/Albums/Band/Dup (2020)/01 - A.flac", std.bytes.of_str("a"))?
+        std.sys.Fs.make_dir_all("/symroot")?
+        std.sys.Fs.symlink("/outside/Albums", "/symroot/Albums")?
+        assert find_duplicate_albums("/symroot").len() == 0u64
+        let payload: str = antra.jsonutil.encode(duplicate_albums_value("/music", groups))
+        assert payload == "{\"root\":\"/music\",\"count\":1,\"groups\":[{\"artist\":\"Alpha\",\"album\":\"Record\",\"canonical\":\"/music/Albums/Alpha/Record (2020)\",\"duplicates\":[\"/music/Albums/Alpha/Record\",\"/music/Albums/Alpha/Record (2021)\"]}]}"
+    }
+}
+
+test "normalize key preserves non-ascii bytes and filename title strips track prefixes" {
+    assert normalize_key("  Hello, World!  ") == "hello world"
+    assert normalize_key("Привет 2") != normalize_key("Пока 2")
+    assert filename_title("01 - Opening Track.flac") == "Opening Track"
+    assert filename_title("42-Fast.mp3") == "Fast"
+    assert filename_title("Solo.opus") == "Solo"
+    assert strip_year_suffix("Album (2021)") == "Album"
+    assert has_year_suffix("Album (2021)")
+    assert !has_year_suffix("Album (21)")
+}
