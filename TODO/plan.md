@@ -241,7 +241,7 @@ Mandatory gate for every phase PR:
   - Verify: tests for success/failure result recording, keep limit eviction, order preservation,
     safe id charset, and concurrent submissions not losing jobs.
 
-- [ ] P28: Job snapshot persistence.
+- [x] P28: Job snapshot persistence.
   - Scope: optional jobs directory writes snapshots atomically via temp file + replace; load
     snapshots for cross-worker reads; ignore corrupt files and reject unsafe ids; eviction is one
     shared `keep` policy derived from the persisted creation order (not per-worker state), so the
