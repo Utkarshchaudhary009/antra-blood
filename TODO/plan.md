@@ -304,10 +304,12 @@ Mandatory gate for every phase PR:
   - Verify: fixture tree tests for candidate filters, empty tree, nested dirs, size sum, sorted
     output, and confinement error.
 
-- [x] P36: Async library write routes.
+- [x] P36: Library write job routes.
   - Scope: `POST /api/v1/library/dedupe/albums`, `/dedupe/songs`, and `/cleanup` returning 202
     JobAccepted with job id, default `dry_run=true`, requiring writes enabled for destructive
-    execution. Files: `src/library.blood`, `src/jobs.blood`, `src/app.blood`.
+    execution. Executes synchronously in-process per P27 because Blood 0.0.22 has no detached
+    thread/closure spawn API (`std.thread`); completed jobs are immediately pollable at `poll_url`
+    and `events_url`. Files: `src/library.blood`, `src/jobs.blood`, `src/app.blood`.
   - Verify: tests for dry-run default (no files touched), writes disabled non-dry-run returns 403,
     writes enabled executes and job finishes with report, invalid root rejected before enqueue.
 

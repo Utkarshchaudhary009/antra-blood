@@ -1707,16 +1707,35 @@ priv fn candidates_list_value(candidates: Vec<CleanupCandidate>) -> std.json.Val
     antra.jsonutil.list(move items)
 }
 
+priv fn confined_target_path(path: str, root_resolved: str) -> Option<str> needs { std.sys.Fs } {
+    if !is_within_root(path, root_resolved) || path == root_resolved { return .None }
+    let parent: str = try { std.path.parent(path)? } catch { std.NotFound => return .None }
+    let base: str = path_base(path)
+    if base.len() == 0u64 || base == "." || base == ".." { return .None }
+    let resolved_parent: str = try {
+        std.sys.Fs.resolve(parent)?
+    } catch {
+        std.sys.IoError { .. } => return .None,
+    }
+    if !is_within_root(resolved_parent, root_resolved) { return .None }
+    let rebuilt: str = std.path.join(resolved_parent, base)
+    if !is_within_root(rebuilt, root_resolved) || rebuilt == root_resolved { return .None }
+    .Some(rebuilt)
+}
+
 priv fn remove_file_if_real(path: str, root_resolved: str) -> bool needs { std.sys.Fs } {
-    if !is_within_root(path, root_resolved) || path == root_resolved { return false }
+    let target: str = match confined_target_path(path, root_resolved) {
+        .Some(p) => p,
+        .None => return false,
+    }
     let meta: std.sys.Stat = try {
-        std.sys.Fs.lstat(path)?
+        std.sys.Fs.lstat(target)?
     } catch {
         std.sys.IoError { .. } => return false,
     }
     if meta.kind != .File { return false }
     try {
-        std.sys.Fs.remove(path)?
+        std.sys.Fs.remove(target)?
         true
     } catch {
         std.sys.IoError { .. } => false,
@@ -1724,19 +1743,26 @@ priv fn remove_file_if_real(path: str, root_resolved: str) -> bool needs { std.s
 }
 
 priv fn remove_real_tree(target: str, root_resolved: str) -> bool needs { std.sys.Fs } {
-    if !is_within_root(target, root_resolved) || target == root_resolved { return false }
-    if !is_real_dir(target) { return false }
+    let root_target: str = match confined_target_path(target, root_resolved) {
+        .Some(p) => p,
+        .None => return false,
+    }
+    if !is_real_dir(root_target) { return false }
     let order: Vec<str> = Vec.new<str>()
     let stack: Vec<str> = Vec.new<str>()
-    stack.push(target.clone())
+    stack.push(root_target.clone())
     while stack.len() > 0u64 {
-        let dir: str = stack[stack.len() - 1u64].clone()
+        let raw_dir: str = stack[stack.len() - 1u64].clone()
         try {
             let _ = stack.pop()?
         } catch {
             std.NotFound => break,
         }
-        if !is_real_dir(dir) || !is_within_root(dir, root_resolved) { continue }
+        let dir: str = match confined_target_path(raw_dir, root_resolved) {
+            .Some(p) => p,
+            .None => continue,
+        }
+        if !is_real_dir(dir) { continue }
         order.push(dir.clone())
         for child in list_dir_sorted(dir) {
             let child_path: str = std.path.join(dir, child.name)
@@ -1751,33 +1777,48 @@ priv fn remove_real_tree(target: str, root_resolved: str) -> bool needs { std.sy
     let all_removed: bool = true
     while idx > 0u64 {
         idx = idx - 1u64
+        let dir_target: str = match confined_target_path(order[idx], root_resolved) {
+            .Some(p) => p,
+            .None => {
+                all_removed = false
+                continue
+            },
+        }
+        if !is_real_dir(dir_target) {
+            all_removed = false
+            continue
+        }
         let ok: bool = try {
-            std.sys.Fs.remove(order[idx])?
+            std.sys.Fs.remove(dir_target)?
             true
         } catch {
             std.sys.IoError { .. } => false,
         }
         if !ok { all_removed = false }
     }
-    all_removed && !is_real_dir(target)
+    all_removed && !is_real_dir(root_target)
 }
 
 priv fn remove_empty_parents(start_dir: str, root_resolved: str) needs { std.sys.Fs } {
     let current: str = start_dir.clone()
     while current != root_resolved && is_within_root(current, root_resolved) {
-        if !is_real_dir(current) { break }
+        let dir: str = match confined_target_path(current, root_resolved) {
+            .Some(p) => p,
+            .None => break,
+        }
+        if !is_real_dir(dir) { break }
         let entries: Vec<std.sys.DirEntry> = try {
-            std.sys.Fs.list(current)?
+            std.sys.Fs.list(dir)?
         } catch {
             std.sys.IoError { .. } => break,
         }
         if entries.len() > 0u64 { break }
         try {
-            std.sys.Fs.remove(current)?
+            std.sys.Fs.remove(dir)?
         } catch {
             std.sys.IoError { .. } => break,
         }
-        current = try { std.path.parent(current)? } catch { std.NotFound => break }
+        current = try { std.path.parent(dir)? } catch { std.NotFound => break }
     }
 }
 
@@ -1791,11 +1832,13 @@ priv fn remove_sidecars(audio_path: str, root_resolved: str) needs { std.sys.Fs 
 }
 
 priv fn delete_track_bundle(audio_path: str, root_resolved: str) -> bool needs { std.sys.Fs } {
-    let removed: bool = remove_file_if_real(audio_path, root_resolved)
+    if !remove_file_if_real(audio_path, root_resolved) {
+        return false
+    }
     remove_sidecars(audio_path, root_resolved)
-    let parent: str = try { std.path.parent(audio_path)? } catch { std.NotFound => return removed }
+    let parent: str = try { std.path.parent(audio_path)? } catch { std.NotFound => return true }
     remove_empty_parents(parent, root_resolved)
-    removed
+    true
 }
 
 pub fn cleanup_project_junk(root_resolved: str, dry_run: bool) -> std.json.Value needs { std.sys.Fs } {
@@ -1900,24 +1943,28 @@ priv fn move_sidecars(src_audio: str, dst_audio: str, root_resolved: str) needs 
     let src_stem: str = path_stem(path_base(src_audio))
     let dst_stem: str = path_stem(path_base(dst_audio))
     for ext in [".lrc", ".txt"] {
-        let src: str = std.path.join(src_dir, "${src_stem}${ext}")
-        let dst: str = std.path.join(dst_dir, "${dst_stem}${ext}")
-        if is_within_root(src, root_resolved) && is_within_root(dst, root_resolved) {
-            let ok_file: bool = try {
-                let meta: std.sys.Stat = std.sys.Fs.lstat(src)?
-                meta.kind == .File
+        let src: str = match confined_target_path(std.path.join(src_dir, "${src_stem}${ext}"), root_resolved) {
+            .Some(p) => p,
+            .None => continue,
+        }
+        let dst: str = match confined_target_path(std.path.join(dst_dir, "${dst_stem}${ext}"), root_resolved) {
+            .Some(p) => p,
+            .None => continue,
+        }
+        let ok_file: bool = try {
+            let meta: std.sys.Stat = std.sys.Fs.lstat(src)?
+            meta.kind == .File
+        } catch {
+            std.sys.IoError { .. } => false,
+        }
+        if ok_file {
+            let renamed: bool = try {
+                std.sys.Fs.rename(src, dst)?
+                true
             } catch {
                 std.sys.IoError { .. } => false,
             }
-            if ok_file {
-                let renamed: bool = try {
-                    std.sys.Fs.rename(src, dst)?
-                    true
-                } catch {
-                    std.sys.IoError { .. } => false,
-                }
-                if !renamed { break }
-            }
+            if !renamed { break }
         }
     }
 }
@@ -1955,21 +2002,26 @@ pub fn dedupe_duplicate_albums(root_resolved: str, dry_run: bool) -> std.json.Va
                         }
                     },
                     .None => {
-                        let dst: str = resolve_move_target(g.canonical, path_base(track.path))
-                        if is_within_root(track.path, root_resolved) && is_within_root(dst, root_resolved) {
-                            let moved: bool = try {
-                                std.sys.Fs.rename(track.path, dst)?
-                                true
-                            } catch {
-                                std.sys.IoError { .. } => false,
-                            }
-                            if moved {
-                                move_sidecars(track.path, dst, root_resolved)
-                                let copied: TrackEntry = track.clone()
-                                copied.path = dst
-                                canonical_tracks.push(copied)
-                                tracks_moved = tracks_moved + 1u64
-                            }
+                        let raw_dst: str = resolve_move_target(g.canonical, path_base(track.path))
+                        let src_opt: Option<str> = confined_target_path(track.path, root_resolved)
+                        let dst_opt: Option<str> = confined_target_path(raw_dst, root_resolved)
+                        match (src_opt, dst_opt) {
+                            (.Some(src), .Some(dst)) => {
+                                let moved: bool = try {
+                                    std.sys.Fs.rename(src, dst)?
+                                    true
+                                } catch {
+                                    std.sys.IoError { .. } => false,
+                                }
+                                if moved {
+                                    move_sidecars(src, dst, root_resolved)
+                                    let copied: TrackEntry = track.clone()
+                                    copied.path = dst
+                                    canonical_tracks.push(copied)
+                                    tracks_moved = tracks_moved + 1u64
+                                }
+                            },
+                            _ => (),
                         }
                     },
                 }
@@ -1988,4 +2040,19 @@ pub fn dedupe_duplicate_albums(root_resolved: str, dry_run: bool) -> std.json.Va
     antra.jsonutil.put_u64(mut o, "duplicate_tracks_deleted", tracks_deleted)
     antra.jsonutil.put_u64(mut o, "tracks_kept_for_quality", kept_for_quality)
     antra.jsonutil.finish(move o)
+}
+
+test "delete track bundle keeps sidecars when audio missing and refuses symlinked parent escape" {
+    provide { std.sys.MemFs } {
+        std.sys.Fs.make_dir_all("/safe/dir")?
+        std.sys.Fs.make_dir_all("/outside")?
+        std.sys.Fs.write("/safe/dir/missing.lrc", std.bytes.of_str("lyrics"))?
+        assert !delete_track_bundle("/safe/dir/missing.mp3", "/safe")
+        assert std.sys.Fs.exists("/safe/dir/missing.lrc")?
+
+        std.sys.Fs.write("/outside/victim.mp3", std.bytes.of_str("keep"))?
+        std.sys.Fs.symlink("/outside", "/safe/escape")?
+        assert !remove_file_if_real("/safe/escape/victim.mp3", "/safe")
+        assert std.sys.Fs.exists("/outside/victim.mp3")?
+    }
 }
