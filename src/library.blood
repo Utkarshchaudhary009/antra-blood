@@ -1957,14 +1957,20 @@ priv fn move_sidecars(src_audio: str, dst_audio: str, root_resolved: str) needs 
         } catch {
             std.sys.IoError { .. } => false,
         }
-        if ok_file {
+        let dst_exists: bool = try {
+            let _ = std.sys.Fs.lstat(dst)?
+            true
+        } catch {
+            std.sys.IoError { .. } => false,
+        }
+        if ok_file && !dst_exists {
             let renamed: bool = try {
                 std.sys.Fs.rename(src, dst)?
                 true
             } catch {
                 std.sys.IoError { .. } => false,
             }
-            if !renamed { break }
+            if !renamed { continue }
         }
     }
 }
@@ -2054,5 +2060,13 @@ test "delete track bundle keeps sidecars when audio missing and refuses symlinke
         std.sys.Fs.symlink("/outside", "/safe/escape")?
         assert !remove_file_if_real("/safe/escape/victim.mp3", "/safe")
         assert std.sys.Fs.exists("/outside/victim.mp3")?
+
+        std.sys.Fs.make_dir_all("/safe/src")?
+        std.sys.Fs.make_dir_all("/safe/dst")?
+        std.sys.Fs.write("/safe/src/t.lrc", std.bytes.of_str("new"))?
+        std.sys.Fs.write("/safe/dst/t.lrc", std.bytes.of_str("existing"))?
+        move_sidecars("/safe/src/t.mp3", "/safe/dst/t.mp3", "/safe")
+        assert std.sys.Fs.read_text("/safe/dst/t.lrc")? == "existing"
+        assert std.sys.Fs.read_text("/safe/src/t.lrc")? == "new"
     }
 }
