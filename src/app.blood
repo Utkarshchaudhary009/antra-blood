@@ -998,6 +998,125 @@ priv fn handle_library_write(
     }
 }
 
+@derive(Copy, Eq)
+priv enum FileFeatureKind {
+    Analyze,
+    Lyrics,
+    Tag,
+}
+
+priv fn validate_file_feature_request(body: [u8], kind: FileFeatureKind) fails { antra.errors.AppError } {
+    if body.len() > 65536u64 {
+        fail antra.errors.bad_request("request body exceeds 64 KiB limit")
+    }
+    let text: str = try {
+        std.text.from_utf8_slice(body)?
+    } catch {
+        std.Malformed => fail antra.errors.bad_request("request body must be valid UTF-8"),
+    }
+    if text.trim().len() == 0u64 {
+        fail antra.errors.bad_request("request body must be valid JSON")
+    }
+    let parsed: std.json.Value = try {
+        std.json.Value.parse(text)?
+    } catch {
+        _ => fail antra.errors.bad_request("request body must be valid JSON"),
+    }
+    let path: Option<str> = .None
+    let has_track: bool = false
+    match parsed {
+        .Object { keys, values } => {
+            for i in 0..std.buf.len(keys) {
+                let key: str = keys[i].clone()
+                if key == "path" && kind != .Lyrics {
+                    match values[i].as_str() {
+                        .Some(value) => path = .Some(value.clone()),
+                        .None => fail antra.errors.bad_request("path must be a string"),
+                    }
+                } else if key == "track" && kind != .Analyze {
+                    if !values[i].is_object() {
+                        fail antra.errors.bad_request("track must be an object")
+                    }
+                    has_track = true
+                } else if key == "spectrogram" && kind == .Analyze {
+                    if values[i].as_bool() is .None {
+                        fail antra.errors.bad_request("spectrogram must be a boolean")
+                    }
+                } else if key == "spectrogram_size" && kind == .Analyze {
+                    if values[i].as_str() is .None {
+                        fail antra.errors.bad_request("spectrogram_size must be a string")
+                    }
+                } else if key == "provenance" && kind == .Tag {
+                    if values[i].as_bool() is .None {
+                        fail antra.errors.bad_request("provenance must be a boolean")
+                    }
+                }
+            }
+        },
+        _ => fail antra.errors.bad_request("request body must be a JSON object"),
+    }
+    if kind != .Lyrics {
+        match path {
+            .Some(value) => {
+                if value.trim().len() == 0u64 {
+                    fail antra.errors.bad_request("path is required")
+                }
+            },
+            .None => fail antra.errors.bad_request("path is required"),
+        }
+    }
+    if kind != .Analyze && !has_track {
+        fail antra.errors.bad_request("track is required")
+    }
+}
+
+priv fn file_feature_unavailable(request_id: str, key: str) -> http.Response {
+    error_response_with_id(
+        antra.errors.feature_unavailable(antra.features.unavailable_reason(key)),
+        request_id,
+    )
+}
+
+priv fn handle_file_analyze(req: http.Request, request_id: str) -> http.Response {
+    let _: bool = try {
+        validate_file_feature_request(req.body_bytes(), .Analyze)?
+        true
+    } catch {
+        error => return error_response_with_id(error, request_id),
+    }
+    file_feature_unavailable(request_id, "files")
+}
+
+priv fn handle_file_lyrics(req: http.Request, request_id: str) -> http.Response {
+    let _: bool = try {
+        validate_file_feature_request(req.body_bytes(), .Lyrics)?
+        true
+    } catch {
+        error => return error_response_with_id(error, request_id),
+    }
+    file_feature_unavailable(request_id, "lyrics")
+}
+
+priv fn handle_file_tag(
+    req: http.Request,
+    settings: antra.config.Settings,
+    request_id: str,
+) -> http.Response {
+    let _: bool = try {
+        validate_file_feature_request(req.body_bytes(), .Tag)?
+        true
+    } catch {
+        error => return error_response_with_id(error, request_id),
+    }
+    if !settings.allow_writes {
+        return error_response_with_id(
+            antra.errors.forbidden("write operations are disabled; set ANTRA_ALLOW_WRITES=1 to enable"),
+            request_id,
+        )
+    }
+    file_feature_unavailable(request_id, "tagger")
+}
+
 priv fn handle_file_inspect(
     req: http.Request,
     settings: antra.config.Settings,
@@ -1059,6 +1178,9 @@ layer AntraApp: http.App needs { std.sys.Env, std.sys.Clock, std.sys.Fs } {
         b.add(.Post, "/api/v1/library/dedupe/songs", 16u32)?
         b.add(.Post, "/api/v1/library/cleanup", 17u32)?
         b.add(.Post, "/api/v1/files/inspect", 18u32)?
+        b.add(.Post, "/api/v1/files/analyze", 19u32)?
+        b.add(.Post, "/api/v1/files/lyrics", 20u32)?
+        b.add(.Post, "/api/v1/files/tag", 21u32)?
     }
 
     fn handle(mut req: http.Request) -> http.Response {
@@ -1113,6 +1235,9 @@ layer AntraApp: http.App needs { std.sys.Env, std.sys.Clock, std.sys.Fs } {
             16u32 => handle_library_write(jobs, req, settings, request_id, "dedupe.songs"),
             17u32 => handle_library_write(jobs, req, settings, request_id, "cleanup"),
             18u32 => handle_file_inspect(req, settings, request_id),
+            19u32 => handle_file_analyze(req, request_id),
+            20u32 => handle_file_lyrics(req, request_id),
+            21u32 => handle_file_tag(req, settings, request_id),
             _ => error_response_with_id(antra.errors.not_found("route not found"), request_id),
         }
         response_with_context(req, move response, request_id, cors)
@@ -1980,5 +2105,105 @@ test "file inspect route returns exact summary and rejects invalid requests" {
         let directory: http.Response = app_call(.Post, "/api/v1/files/inspect", "Content-Type: application/json\r\nX-Request-ID: fi-dir\r\n", "{\"path\":\"Album\"}")
         assert directory.status == 400u16
         assert response_text(directory) == "{\"error\":{\"code\":\"bad_request\",\"message\":\"path must point to a regular file\",\"details\":null},\"request_id\":\"fi-dir\"}"
+    }
+}
+
+priv struct FileBodyErrorCase {
+    target: str
+    body: str
+    request_id: str
+    message: str
+}
+
+test "unported analyze and lyrics routes validate bodies and return 503" {
+    provide { std.sys.Env.Test, std.sys.Clock.Fixed, std.sys.MemFs, AntraApp } {
+        std.sys.Env.Test.set("HOME", "/home/tester")
+        std.sys.Env.Test.set("ANTRA_ENGINE_PATH", "/missing-engine")
+        std.sys.Env.Test.set("ANTRA_LIBRARY_ROOT", "/lib")
+        std.sys.Env.Test.set("ANTRA_API_RATE_LIMIT", "30")
+        let files_reason: str = "only POST /api/v1/files/inspect is ported; analyze, lyrics and tagging are not"
+        let unported: str = "feature is not yet ported to the Blood-native engine"
+
+        let analyze: http.Response = app_call(.Post, "/api/v1/files/analyze", "Content-Type: application/json\r\nX-Request-ID: fa-ok\r\n", "{\"path\":\"/lib/Missing.flac\"}")
+        assert analyze.status == 503u16
+        assert_error_headers(analyze, "fa-ok")
+        assert response_text(analyze) == "{\"error\":{\"code\":\"feature_unavailable\",\"message\":\"${files_reason}\",\"details\":null},\"request_id\":\"fa-ok\"}"
+
+        let analyze_full: http.Response = app_call(.Post, "/api/v1/files/analyze", "Content-Type: application/json\r\nX-Request-ID: fa-full\r\n", "{\"path\":\"song.flac\",\"spectrogram\":false,\"spectrogram_size\":\"640x200\",\"ignored\":1}")
+        assert analyze_full.status == 503u16
+        assert response_text(analyze_full) == "{\"error\":{\"code\":\"feature_unavailable\",\"message\":\"${files_reason}\",\"details\":null},\"request_id\":\"fa-full\"}"
+
+        let lyrics: http.Response = app_call(.Post, "/api/v1/files/lyrics", "Content-Type: application/json\r\nX-Request-ID: fl-ok\r\n", "{\"track\":{\"title\":\"Song\",\"artists\":[\"Artist\"]}}")
+        assert lyrics.status == 503u16
+        assert_error_headers(lyrics, "fl-ok")
+        assert response_text(lyrics) == "{\"error\":{\"code\":\"feature_unavailable\",\"message\":\"${unported}\",\"details\":null},\"request_id\":\"fl-ok\"}"
+
+        let cases: [FileBodyErrorCase; 12] = [
+            FileBodyErrorCase { target: "/api/v1/files/analyze", body: "{}", request_id: "fa-empty", message: "path is required" },
+            FileBodyErrorCase { target: "/api/v1/files/analyze", body: "{\"path\":\"   \"}", request_id: "fa-blank", message: "path is required" },
+            FileBodyErrorCase { target: "/api/v1/files/analyze", body: "{\"path\":4}", request_id: "fa-type", message: "path must be a string" },
+            FileBodyErrorCase { target: "/api/v1/files/analyze", body: "{\"path\":\"a.flac\",\"spectrogram\":\"yes\"}", request_id: "fa-spec", message: "spectrogram must be a boolean" },
+            FileBodyErrorCase { target: "/api/v1/files/analyze", body: "{\"path\":\"a.flac\",\"spectrogram_size\":5}", request_id: "fa-size", message: "spectrogram_size must be a string" },
+            FileBodyErrorCase { target: "/api/v1/files/analyze", body: "[]", request_id: "fa-array", message: "request body must be a JSON object" },
+            FileBodyErrorCase { target: "/api/v1/files/analyze", body: "not json", request_id: "fa-json", message: "request body must be valid JSON" },
+            FileBodyErrorCase { target: "/api/v1/files/analyze", body: "   ", request_id: "fa-blank-body", message: "request body must be valid JSON" },
+            FileBodyErrorCase { target: "/api/v1/files/lyrics", body: "{}", request_id: "fl-empty", message: "track is required" },
+            FileBodyErrorCase { target: "/api/v1/files/lyrics", body: "{\"track\":\"Song\"}", request_id: "fl-str", message: "track must be an object" },
+            FileBodyErrorCase { target: "/api/v1/files/lyrics", body: "{\"track\":null}", request_id: "fl-null", message: "track must be an object" },
+            FileBodyErrorCase { target: "/api/v1/files/lyrics", body: "{\"track\":[]}", request_id: "fl-array", message: "track must be an object" },
+        ]
+        for c in cases {
+            let resp: http.Response = app_call(.Post, c.target, "Content-Type: application/json\r\nX-Request-ID: ${c.request_id}\r\n", c.body)
+            assert resp.status == 400u16
+            assert_error_headers(resp, c.request_id)
+            assert response_text(resp) == "{\"error\":{\"code\":\"bad_request\",\"message\":\"${c.message}\",\"details\":null},\"request_id\":\"${c.request_id}\"}"
+        }
+
+        let padding: str = std.text.repeat("a", 70000u64)
+        let huge: http.Response = app_call(.Post, "/api/v1/files/analyze", "Content-Type: application/json\r\nX-Request-ID: fa-huge\r\n", "{\"path\":\"${padding}\"}")
+        assert huge.status == 400u16
+        assert response_text(huge) == "{\"error\":{\"code\":\"bad_request\",\"message\":\"request body exceeds 64 KiB limit\",\"details\":null},\"request_id\":\"fa-huge\"}"
+    }
+}
+
+test "tag stub validates requests and gates disabled writes before feature unavailability" {
+    provide { std.sys.Env.Test, std.sys.Clock.Fixed, std.sys.MemFs, AntraApp } {
+        std.sys.Env.Test.set("HOME", "/home/tester")
+        std.sys.Env.Test.set("ANTRA_ENGINE_PATH", "/missing-engine")
+        std.sys.Env.Test.set("ANTRA_LIBRARY_ROOT", "/lib")
+        std.sys.Env.Test.set("ANTRA_API_RATE_LIMIT", "30")
+        let unported: str = "feature is not yet ported to the Blood-native engine"
+        let body: str = "{\"path\":\"/lib/Missing.flac\",\"track\":{\"title\":\"Song\",\"artists\":[\"Artist\"]}}"
+
+        let denied: http.Response = app_call(.Post, "/api/v1/files/tag", "Content-Type: application/json\r\nX-Request-ID: ft-denied\r\n", body)
+        assert denied.status == 403u16
+        assert_error_headers(denied, "ft-denied")
+        assert response_text(denied) == "{\"error\":{\"code\":\"forbidden\",\"message\":\"write operations are disabled; set ANTRA_ALLOW_WRITES=1 to enable\",\"details\":null},\"request_id\":\"ft-denied\"}"
+
+        let empty: http.Response = app_call(.Post, "/api/v1/files/tag", "Content-Type: application/json\r\nX-Request-ID: ft-empty\r\n", "{}")
+        assert empty.status == 400u16
+        assert response_text(empty) == "{\"error\":{\"code\":\"bad_request\",\"message\":\"path is required\",\"details\":null},\"request_id\":\"ft-empty\"}"
+
+        let no_track: http.Response = app_call(.Post, "/api/v1/files/tag", "Content-Type: application/json\r\nX-Request-ID: ft-track\r\n", "{\"path\":\"a.flac\"}")
+        assert no_track.status == 400u16
+        assert response_text(no_track) == "{\"error\":{\"code\":\"bad_request\",\"message\":\"track is required\",\"details\":null},\"request_id\":\"ft-track\"}"
+
+        let bad_track: http.Response = app_call(.Post, "/api/v1/files/tag", "Content-Type: application/json\r\nX-Request-ID: ft-object\r\n", "{\"path\":\"a.flac\",\"track\":7}")
+        assert bad_track.status == 400u16
+        assert response_text(bad_track) == "{\"error\":{\"code\":\"bad_request\",\"message\":\"track must be an object\",\"details\":null},\"request_id\":\"ft-object\"}"
+
+        let bad_prov: http.Response = app_call(.Post, "/api/v1/files/tag", "Content-Type: application/json\r\nX-Request-ID: ft-prov\r\n", "{\"path\":\"a.flac\",\"track\":{},\"provenance\":\"yes\"}")
+        assert bad_prov.status == 400u16
+        assert response_text(bad_prov) == "{\"error\":{\"code\":\"bad_request\",\"message\":\"provenance must be a boolean\",\"details\":null},\"request_id\":\"ft-prov\"}"
+
+        std.sys.Env.Test.set("ANTRA_ALLOW_WRITES", "1")
+        let enabled: http.Response = app_call(.Post, "/api/v1/files/tag", "Content-Type: application/json\r\nX-Request-ID: ft-enabled\r\n", body)
+        assert enabled.status == 503u16
+        assert_error_headers(enabled, "ft-enabled")
+        assert response_text(enabled) == "{\"error\":{\"code\":\"feature_unavailable\",\"message\":\"${unported}\",\"details\":null},\"request_id\":\"ft-enabled\"}"
+
+        let with_prov: http.Response = app_call(.Post, "/api/v1/files/tag", "Content-Type: application/json\r\nX-Request-ID: ft-provenance\r\n", "{\"path\":\"a.flac\",\"track\":{},\"provenance\":true,\"ignored\":true}")
+        assert with_prov.status == 503u16
+        assert response_text(with_prov) == "{\"error\":{\"code\":\"feature_unavailable\",\"message\":\"${unported}\",\"details\":null},\"request_id\":\"ft-provenance\"}"
     }
 }
