@@ -1,0 +1,344 @@
+namespace antra.tunnel
+
+pub struct TunnelConfig {
+    pub api_base: str
+    pub slot: str
+    pub tunnel_update_token: str
+    pub github_token: str
+    pub github_repository: str
+    pub workflow: str
+    pub ref_name: str
+    pub run_id: str
+    pub local_port: u16
+    pub cloudflared_path: str
+    pub cloudflared_log: str
+    pub url_file: str
+    pub start_attempts: u64
+    pub url_poll_attempts: u64
+    pub url_poll_interval_secs: u64
+    pub backoff_base_secs: u64
+    pub local_poll_attempts: u64
+    pub local_poll_interval_secs: u64
+    pub verify_attempts: u64
+    pub verify_interval_secs: u64
+    pub keepalive_iterations: u64
+    pub keepalive_interval_secs: u64
+    pub dead_threshold: u64
+    pub publish_max_retries: u64
+    pub request_timeout_secs: u64
+}
+
+priv fn strip_trailing_slashes(raw: str) -> str {
+    let out: str = raw.clone()
+    while out.len() > 0u64 && out.ends_with("/") {
+        out = out[..out.len() - 1u64].clone()
+    }
+    out
+}
+
+priv fn env_trimmed(name: str) -> str needs { std.sys.Env } {
+    match std.sys.Env.var(name) {
+        .Some(raw) => raw.trim(),
+        .None => "",
+    }
+}
+
+priv fn env_trimmed_or(name: str, fallback: str) -> str needs { std.sys.Env } {
+    let value: str = env_trimmed(name)
+    if value.len() == 0u64 { fallback.clone() } else { value }
+}
+
+priv fn env_url(name: str, fallback: str) -> str needs { std.sys.Env } {
+    let value: str = strip_trailing_slashes(env_trimmed(name))
+    if value.len() == 0u64 { fallback.clone() } else { value }
+}
+
+priv fn parse_bounded_u64(raw: str, fallback: u64, min_val: u64, max_val: u64) -> u64 {
+    let text: str = raw.trim()
+    if text.len() == 0u64 { return fallback }
+    let value: u64 = 0u64
+    for i in 0..text.len() {
+        let b: u8 = text.byte(i)
+        if b < 48u8 || b > 57u8 { return fallback }
+        let digit: u64 = (b - 48u8).to_u64()
+        if value > (max_val - digit) / 10u64 {
+            return fallback
+        }
+        value = value * 10u64 + digit
+    }
+    if value < min_val || value > max_val {
+        return fallback
+    }
+    value
+}
+
+priv fn env_bounded_u64(name: str, fallback: u64, min_val: u64, max_val: u64) -> u64 needs { std.sys.Env } {
+    match std.sys.Env.var(name) {
+        .Some(raw) => parse_bounded_u64(raw, fallback, min_val, max_val),
+        .None => fallback,
+    }
+}
+
+priv fn env_port() -> u16 needs { std.sys.Env } {
+    for name in ["LOCAL_PORT", "PORT", "ANTRA_API_PORT"] {
+        match std.sys.Env.var(name) {
+            .Some(raw) => match antra.main.parse_port(raw) {
+                .Some(port) => return port,
+                .None => (),
+            },
+            .None => (),
+        }
+    }
+    8080u16
+}
+
+priv fn env_github_token() -> str needs { std.sys.Env } {
+    let primary: str = env_trimmed("GH_TOKEN")
+    if primary.len() > 0u64 { return primary }
+    env_trimmed("GITHUB_TOKEN")
+}
+
+pub fn load_config() -> TunnelConfig needs { std.sys.Env } {
+    TunnelConfig {
+        api_base: env_url("API_BASE", "https://tubelens-neon.vercel.app"),
+        slot: env_trimmed_or("TUNNEL_SLOT", "afterlife"),
+        tunnel_update_token: env_trimmed("TUNNEL_UPDATE_TOKEN"),
+        github_token: env_github_token(),
+        github_repository: env_trimmed("GITHUB_REPOSITORY"),
+        workflow: env_trimmed_or("TUNNEL_WORKFLOW", "afterlife-tunnel.yml"),
+        ref_name: env_trimmed_or("TUNNEL_REF", "main"),
+        run_id: env_trimmed("GITHUB_RUN_ID"),
+        local_port: env_port(),
+        cloudflared_path: env_trimmed_or("CLOUDFLARED_BIN", "cloudflared"),
+        cloudflared_log: env_trimmed_or("CLOUDFLARED_LOG", "/tmp/cloudflared.log"),
+        url_file: env_trimmed_or("TUNNEL_URL_FILE", "tunnel-url.txt"),
+        start_attempts: env_bounded_u64("TUNNEL_START_ATTEMPTS", 6u64, 1u64, 20u64),
+        url_poll_attempts: env_bounded_u64("TUNNEL_URL_POLL_ATTEMPTS", 45u64, 1u64, 300u64),
+        url_poll_interval_secs: env_bounded_u64("TUNNEL_URL_POLL_INTERVAL_S", 2u64, 1u64, 60u64),
+        backoff_base_secs: env_bounded_u64("TUNNEL_BACKOFF_BASE_S", 30u64, 1u64, 300u64),
+        local_poll_attempts: env_bounded_u64("TUNNEL_LOCAL_POLL_ATTEMPTS", 60u64, 1u64, 300u64),
+        local_poll_interval_secs: env_bounded_u64("TUNNEL_LOCAL_POLL_INTERVAL_S", 2u64, 1u64, 60u64),
+        verify_attempts: env_bounded_u64("TUNNEL_VERIFY_ATTEMPTS", 20u64, 1u64, 120u64),
+        verify_interval_secs: env_bounded_u64("TUNNEL_VERIFY_INTERVAL_S", 5u64, 1u64, 60u64),
+        keepalive_iterations: env_bounded_u64("TUNNEL_KEEPALIVE_ITERATIONS", 10u64, 1u64, 100u64),
+        keepalive_interval_secs: env_bounded_u64("TUNNEL_KEEPALIVE_INTERVAL_S", 1770u64, 1u64, 7200u64),
+        dead_threshold: env_bounded_u64("TUNNEL_DEAD_THRESHOLD", 3u64, 1u64, 20u64),
+        publish_max_retries: env_bounded_u64("TUNNEL_PUBLISH_MAX_RETRIES", 3u64, 1u64, 10u64),
+        request_timeout_secs: env_bounded_u64("TUNNEL_REQUEST_TIMEOUT_S", 30u64, 1u64, 300u64),
+    }
+}
+
+priv fn secret_label(value: str) -> str {
+    if value.len() > 0u64 { "[redacted]" } else { "(unset)" }
+}
+
+pub fn debug_summary(cfg: TunnelConfig) -> str {
+    let update_tok: str = secret_label(cfg.tunnel_update_token)
+    let gh_tok: str = secret_label(cfg.github_token)
+    "TunnelConfig(api_base=${cfg.api_base}, slot=${cfg.slot}, tunnel_update_token=${update_tok}, github_token=${gh_tok}, github_repository=${cfg.github_repository}, workflow=${cfg.workflow}, ref=${cfg.ref_name}, run_id=${cfg.run_id}, local_port=${cfg.local_port}, cloudflared_path=${cfg.cloudflared_path}, cloudflared_log=${cfg.cloudflared_log}, url_file=${cfg.url_file}, start_attempts=${cfg.start_attempts}, url_poll_attempts=${cfg.url_poll_attempts}, url_poll_interval_secs=${cfg.url_poll_interval_secs}, backoff_base_secs=${cfg.backoff_base_secs}, local_poll_attempts=${cfg.local_poll_attempts}, local_poll_interval_secs=${cfg.local_poll_interval_secs}, verify_attempts=${cfg.verify_attempts}, verify_interval_secs=${cfg.verify_interval_secs}, keepalive_iterations=${cfg.keepalive_iterations}, keepalive_interval_secs=${cfg.keepalive_interval_secs}, dead_threshold=${cfg.dead_threshold}, publish_max_retries=${cfg.publish_max_retries}, request_timeout_secs=${cfg.request_timeout_secs})"
+}
+
+priv fn replace_all(text: str, needle: str, replacement: str) -> str {
+    if needle.len() == 0u64 || !text.contains(needle) {
+        return text.clone()
+    }
+    let out: str = ""
+    let i: u64 = 0u64
+    let run_start: u64 = 0u64
+    let nlen: u64 = needle.len()
+    while i < text.len() {
+        if i + nlen <= text.len() && text[i..i + nlen] == needle {
+            if i > run_start {
+                out.push(text[run_start..i])
+            }
+            out.push(replacement)
+            i += nlen
+            run_start = i
+        } else {
+            i += 1u64
+        }
+    }
+    if run_start < text.len() {
+        out.push(text[run_start..text.len()])
+    }
+    out
+}
+
+pub fn redact_secrets(text: str, cfg: TunnelConfig) -> str {
+    let out: str = replace_all(text, cfg.tunnel_update_token, "[redacted]")
+    replace_all(out, cfg.github_token, "[redacted]")
+}
+
+priv fn clear_tunnel_env() needs { std.sys.Env.TestControl } {
+    for name in [
+        "API_BASE",
+        "TUNNEL_SLOT",
+        "TUNNEL_UPDATE_TOKEN",
+        "GH_TOKEN",
+        "GITHUB_TOKEN",
+        "GITHUB_REPOSITORY",
+        "TUNNEL_WORKFLOW",
+        "TUNNEL_REF",
+        "GITHUB_RUN_ID",
+        "LOCAL_PORT",
+        "PORT",
+        "ANTRA_API_PORT",
+        "CLOUDFLARED_BIN",
+        "CLOUDFLARED_LOG",
+        "TUNNEL_URL_FILE",
+        "TUNNEL_START_ATTEMPTS",
+        "TUNNEL_URL_POLL_ATTEMPTS",
+        "TUNNEL_URL_POLL_INTERVAL_S",
+        "TUNNEL_BACKOFF_BASE_S",
+        "TUNNEL_LOCAL_POLL_ATTEMPTS",
+        "TUNNEL_LOCAL_POLL_INTERVAL_S",
+        "TUNNEL_VERIFY_ATTEMPTS",
+        "TUNNEL_VERIFY_INTERVAL_S",
+        "TUNNEL_KEEPALIVE_ITERATIONS",
+        "TUNNEL_KEEPALIVE_INTERVAL_S",
+        "TUNNEL_DEAD_THRESHOLD",
+        "TUNNEL_PUBLISH_MAX_RETRIES",
+        "TUNNEL_REQUEST_TIMEOUT_S",
+    ] {
+        std.sys.Env.Test.unset(name)
+    }
+}
+
+test "tunnel config defaults match afterlife-tunnel workflow" {
+    provide { std.sys.Env.Test } {
+        clear_tunnel_env()
+        let cfg: TunnelConfig = load_config()
+        assert cfg.api_base == "https://tubelens-neon.vercel.app"
+        assert cfg.slot == "afterlife"
+        assert cfg.tunnel_update_token == ""
+        assert cfg.github_token == ""
+        assert cfg.github_repository == ""
+        assert cfg.workflow == "afterlife-tunnel.yml"
+        assert cfg.ref_name == "main"
+        assert cfg.run_id == ""
+        assert cfg.local_port == 8080u16
+        assert cfg.cloudflared_path == "cloudflared"
+        assert cfg.cloudflared_log == "/tmp/cloudflared.log"
+        assert cfg.url_file == "tunnel-url.txt"
+        assert cfg.start_attempts == 6u64
+        assert cfg.url_poll_attempts == 45u64
+        assert cfg.url_poll_interval_secs == 2u64
+        assert cfg.backoff_base_secs == 30u64
+        assert cfg.local_poll_attempts == 60u64
+        assert cfg.local_poll_interval_secs == 2u64
+        assert cfg.verify_attempts == 20u64
+        assert cfg.verify_interval_secs == 5u64
+        assert cfg.keepalive_iterations == 10u64
+        assert cfg.keepalive_interval_secs == 1770u64
+        assert cfg.dead_threshold == 3u64
+        assert cfg.publish_max_retries == 3u64
+        assert cfg.request_timeout_secs == 30u64
+    }
+}
+
+test "tunnel config reads env overrides and strips trailing slashes" {
+    provide { std.sys.Env.Test } {
+        clear_tunnel_env()
+        std.sys.Env.Test.set("API_BASE", "  https://api.example.test///  ")
+        std.sys.Env.Test.set("TUNNEL_SLOT", "  staging  ")
+        std.sys.Env.Test.set("TUNNEL_UPDATE_TOKEN", "  tok-update-46  ")
+        std.sys.Env.Test.set("GITHUB_TOKEN", "  tok-gh-fallback  ")
+        std.sys.Env.Test.set("GITHUB_REPOSITORY", "owner/repo")
+        std.sys.Env.Test.set("TUNNEL_WORKFLOW", "custom.yml")
+        std.sys.Env.Test.set("TUNNEL_REF", "release")
+        std.sys.Env.Test.set("GITHUB_RUN_ID", "123456")
+        std.sys.Env.Test.set("LOCAL_PORT", "9090")
+        std.sys.Env.Test.set("CLOUDFLARED_BIN", "/usr/local/bin/cloudflared")
+        std.sys.Env.Test.set("CLOUDFLARED_LOG", "/var/log/cf.log")
+        std.sys.Env.Test.set("TUNNEL_URL_FILE", "/tmp/url.txt")
+        std.sys.Env.Test.set("TUNNEL_START_ATTEMPTS", "4")
+        std.sys.Env.Test.set("TUNNEL_KEEPALIVE_ITERATIONS", "5")
+        std.sys.Env.Test.set("TUNNEL_KEEPALIVE_INTERVAL_S", "60")
+        std.sys.Env.Test.set("TUNNEL_DEAD_THRESHOLD", "2")
+        std.sys.Env.Test.set("TUNNEL_PUBLISH_MAX_RETRIES", "4")
+        std.sys.Env.Test.set("TUNNEL_REQUEST_TIMEOUT_S", "15")
+
+        let cfg: TunnelConfig = load_config()
+        assert cfg.api_base == "https://api.example.test"
+        assert cfg.slot == "staging"
+        assert cfg.tunnel_update_token == "tok-update-46"
+        assert cfg.github_token == "tok-gh-fallback"
+        assert cfg.github_repository == "owner/repo"
+        assert cfg.workflow == "custom.yml"
+        assert cfg.ref_name == "release"
+        assert cfg.run_id == "123456"
+        assert cfg.local_port == 9090u16
+        assert cfg.cloudflared_path == "/usr/local/bin/cloudflared"
+        assert cfg.cloudflared_log == "/var/log/cf.log"
+        assert cfg.url_file == "/tmp/url.txt"
+        assert cfg.start_attempts == 4u64
+        assert cfg.keepalive_iterations == 5u64
+        assert cfg.keepalive_interval_secs == 60u64
+        assert cfg.dead_threshold == 2u64
+        assert cfg.publish_max_retries == 4u64
+        assert cfg.request_timeout_secs == 15u64
+
+        std.sys.Env.Test.set("GH_TOKEN", "  tok-gh-primary  ")
+        assert load_config().github_token == "tok-gh-primary"
+    }
+}
+
+test "tunnel config invalid and out-of-bounds numerics fall back to defaults" {
+    provide { std.sys.Env.Test } {
+        clear_tunnel_env()
+        std.sys.Env.Test.set("LOCAL_PORT", "0")
+        std.sys.Env.Test.set("PORT", "9012")
+        std.sys.Env.Test.set("TUNNEL_START_ATTEMPTS", "0")
+        std.sys.Env.Test.set("TUNNEL_URL_POLL_ATTEMPTS", "999")
+        std.sys.Env.Test.set("TUNNEL_URL_POLL_INTERVAL_S", "abc")
+        std.sys.Env.Test.set("TUNNEL_BACKOFF_BASE_S", "-5")
+        std.sys.Env.Test.set("TUNNEL_KEEPALIVE_ITERATIONS", "101")
+        std.sys.Env.Test.set("TUNNEL_KEEPALIVE_INTERVAL_S", "   ")
+        std.sys.Env.Test.set("TUNNEL_DEAD_THRESHOLD", "999999999999999999999999")
+        std.sys.Env.Test.set("TUNNEL_PUBLISH_MAX_RETRIES", "0")
+        std.sys.Env.Test.set("TUNNEL_REQUEST_TIMEOUT_S", "301")
+        std.sys.Env.Test.set("API_BASE", "///")
+
+        let cfg: TunnelConfig = load_config()
+        assert cfg.api_base == "https://tubelens-neon.vercel.app"
+        assert cfg.local_port == 9012u16
+        assert cfg.start_attempts == 6u64
+        assert cfg.url_poll_attempts == 45u64
+        assert cfg.url_poll_interval_secs == 2u64
+        assert cfg.backoff_base_secs == 30u64
+        assert cfg.keepalive_iterations == 10u64
+        assert cfg.keepalive_interval_secs == 1770u64
+        assert cfg.dead_threshold == 3u64
+        assert cfg.publish_max_retries == 3u64
+        assert cfg.request_timeout_secs == 30u64
+
+        std.sys.Env.Test.set("PORT", "70000")
+        std.sys.Env.Test.set("ANTRA_API_PORT", "8085")
+        assert load_config().local_port == 8085u16
+    }
+}
+
+test "tunnel config debug summary and redaction never leak tokens" {
+    provide { std.sys.Env.Test } {
+        clear_tunnel_env()
+        let empty_summary: str = debug_summary(load_config())
+        assert empty_summary.contains("tunnel_update_token=(unset)")
+        assert empty_summary.contains("github_token=(unset)")
+
+        let update_secret: str = "SENTINEL-TUNNEL-TOKEN-46"
+        let gh_secret: str = "SENTINEL-GH-TOKEN-46"
+        std.sys.Env.Test.set("TUNNEL_UPDATE_TOKEN", update_secret)
+        std.sys.Env.Test.set("GH_TOKEN", gh_secret)
+        let cfg: TunnelConfig = load_config()
+        let summary: str = debug_summary(cfg)
+        assert summary.contains("tunnel_update_token=[redacted]")
+        assert summary.contains("github_token=[redacted]")
+        assert !summary.contains(update_secret)
+        assert !summary.contains(gh_secret)
+
+        let raw_err: str = "Authorization: Bearer ${update_secret}; gh=${gh_secret}"
+        let cleaned: str = redact_secrets(raw_err, cfg)
+        assert cleaned == "Authorization: Bearer [redacted]; gh=[redacted]"
+        assert !cleaned.contains("SENTINEL")
+    }
+}
