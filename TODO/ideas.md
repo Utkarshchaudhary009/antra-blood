@@ -2,10 +2,8 @@
 
 Ideas parked here until promoted into `TODO/plan.md`.
 
-- Port Antra's catalog search (`/api/v1/search`, `/api/v1/artists/search`) to Blood HTTP clients against Apple's public search API; Spotify needs OAuth credentials.
 - Port discography/discovery/availability resolvers once mirror adapters are understood.
 - Port FLAC/MP3 tag inspection and tagging (`/files/inspect`, `/files/tag`) in native Blood with `pkg/flac`/ID3 parsing.
-- Port direct source-stream relay (`/track/download?stream=true`) with range forwarding and per-source allowlists.
 - Port lyrics providers (Musixmatch/Genius/Apple/Deezer mirrors) with provider failover.
 - Port `pkg/audio`/`pkg/flac` based spectrogram/loudness analysis.
 - Add per-client-IP rate limiting once the server exposes the peer address to App handlers.
