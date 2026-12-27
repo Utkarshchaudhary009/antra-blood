@@ -389,7 +389,7 @@ Mandatory gate for every phase PR:
 
 ### M7 — Tunnel workflow
 
-- [ ] P46: Tunnel config parsing.
+- [x] P46: Tunnel config parsing.
   - Scope: env-driven tunnel settings (API base, slot, token, GitHub token/repo/workflow/ref,
     local port, cloudflared path, log/url files, attempt/poll/backoff/keepalive timing) with safe
     defaults matching the workflow. Files: `src/tunnel.blood`.
