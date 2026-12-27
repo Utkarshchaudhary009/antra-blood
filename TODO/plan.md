@@ -352,7 +352,7 @@ Mandatory gate for every phase PR:
 
 ### M6 — Feature status and ported-later stubs
 
-- [ ] P41: Feature registry table.
+- [x] P41: Feature registry table.
   - Scope: exact 12 feature keys and labels from Antra `_FEATURE_MODULES`, native set (`playlist`,
     `library`, `cleanup`), and unavailable reason logic. Files: `src/features.blood`.
   - Verify: unit tests assert exact key set/order, native predicates per key, and reason strings
