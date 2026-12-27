@@ -165,8 +165,13 @@ priv fn replace_all(text: str, needle: str, replacement: str) -> str {
 }
 
 pub fn redact_secrets(text: str, cfg: TunnelConfig) -> str {
-    let out: str = replace_all(text, cfg.tunnel_update_token, "[redacted]")
-    replace_all(out, cfg.github_token, "[redacted]")
+    if cfg.github_token.len() > cfg.tunnel_update_token.len() {
+        let out: str = replace_all(text, cfg.github_token, "[redacted]")
+        replace_all(out, cfg.tunnel_update_token, "[redacted]")
+    } else {
+        let out: str = replace_all(text, cfg.tunnel_update_token, "[redacted]")
+        replace_all(out, cfg.github_token, "[redacted]")
+    }
 }
 
 priv fn clear_tunnel_env() needs { std.sys.Env.TestControl } {
@@ -340,5 +345,19 @@ test "tunnel config debug summary and redaction never leak tokens" {
         let cleaned: str = redact_secrets(raw_err, cfg)
         assert cleaned == "Authorization: Bearer [redacted]; gh=[redacted]"
         assert !cleaned.contains("SENTINEL")
+
+        std.sys.Env.Test.set("TUNNEL_UPDATE_TOKEN", "SENTINEL-TOK")
+        std.sys.Env.Test.set("GH_TOKEN", "SENTINEL-TOK-SUFFIX")
+        let overlap_cfg: TunnelConfig = load_config()
+        let overlap_cleaned: str = redact_secrets("u=SENTINEL-TOK g=SENTINEL-TOK-SUFFIX", overlap_cfg)
+        assert overlap_cleaned == "u=[redacted] g=[redacted]"
+        assert !overlap_cleaned.contains("SUFFIX")
+
+        std.sys.Env.Test.set("TUNNEL_UPDATE_TOKEN", "SENTINEL-TOK-LONG")
+        std.sys.Env.Test.set("GH_TOKEN", "SENTINEL-TOK")
+        let rev_cfg: TunnelConfig = load_config()
+        let rev_cleaned: str = redact_secrets("u=SENTINEL-TOK-LONG g=SENTINEL-TOK", rev_cfg)
+        assert rev_cleaned == "u=[redacted] g=[redacted]"
+        assert !rev_cleaned.contains("LONG")
     }
 }
