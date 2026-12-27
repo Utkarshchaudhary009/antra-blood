@@ -371,7 +371,7 @@ Mandatory gate for every phase PR:
   - Verify: tests for each route's exact envelope and reason, rate-limit application, request id,
     and no outbound network call.
 
-- [ ] P44: Metadata, download, and suggest stubs.
+- [x] P44: Metadata, download, and suggest stubs.
   - Scope: 503 `feature_unavailable` stubs for `GET /api/v1/track/metadata`, `/api/v1/artwork`,
     `/api/v1/track/download`, `/api/v1/availability`, and `GET/POST /api/v1/suggest`. Files:
     `src/app.blood`, `src/features.blood`.

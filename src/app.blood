@@ -1077,6 +1077,280 @@ priv fn feature_unavailable_response(request_id: str, key: str) -> http.Response
     )
 }
 
+priv fn required_query_raw(req: http.Request, name: str, message: str) -> str fails { antra.errors.AppError } {
+    match query_param(req.query(), name)? {
+        .Some(value) => value,
+        .None => fail antra.errors.bad_request(message),
+    }
+}
+
+priv fn required_query_trimmed(req: http.Request, name: str, message: str) -> str fails { antra.errors.AppError } {
+    let raw: str = required_query_raw(req, name, message)?
+    let trimmed: str = raw.trim().clone()
+    if trimmed.len() == 0u64 {
+        fail antra.errors.bad_request(message)
+    }
+    trimmed
+}
+
+priv fn validate_optional_bool_query(req: http.Request, name: str) -> bool fails { antra.errors.AppError } {
+    match query_param(req.query(), name)? {
+        .None => (),
+        .Some(raw) => {
+            let value: str = std.text.lower(raw.trim())
+            if value != "true" && value != "false" && value != "1" && value != "0"
+                && value != "yes" && value != "no" && value != "on" && value != "off" {
+                fail antra.errors.bad_request("${name} must be a boolean")
+            }
+        },
+    }
+    true
+}
+
+priv fn validate_artwork_size_query(req: http.Request) -> bool fails { antra.errors.AppError } {
+    match query_param(req.query(), "size")? {
+        .None => (),
+        .Some(raw) => {
+            let value: i64 = try {
+                std.text.parse_i64(raw.trim())?
+            } catch {
+                _ => fail antra.errors.bad_request("size must be an integer between 16 and 3000"),
+            }
+            if value < 16i64 || value > 3000i64 {
+                fail antra.errors.bad_request("size must be an integer between 16 and 3000")
+            }
+        },
+    }
+    true
+}
+
+priv fn download_format_supported(raw: str) -> bool {
+    let value: str = raw.trim()
+    value == "source" || value == "flac" || value == "alac" || value == "m4a" || value == "aac"
+        || value == "mp3" || value == "lossless-16" || value == "lossless-24"
+        || value == "alac-16" || value == "alac-24"
+}
+
+priv fn has_http_url_scheme(url: str) -> bool {
+    let value: str = std.text.lower(url.trim())
+    value.starts_with("http://") || value.starts_with("https://")
+}
+
+priv fn artwork_url_host(url: str) -> str {
+    let lower: str = std.text.lower(url.trim())
+    let rest: str = if lower.starts_with("https://") {
+        lower[8u64..lower.len()].clone()
+    } else if lower.starts_with("http://") {
+        lower[7u64..lower.len()].clone()
+    } else {
+        return ""
+    }
+    let end: u64 = 0u64
+    let done: bool = false
+    while end < rest.len() && !done {
+        let b: u8 = rest.byte(end)
+        if b == 47u8 || b == 63u8 || b == 35u8 {
+            done = true
+        } else {
+            end = end + 1u64
+        }
+    }
+    let authority: str = rest[0u64..end].clone()
+    let at: u64 = 0u64
+    let seen_at: bool = false
+    for i in 0..authority.len() {
+        if authority.byte(i) == 64u8 {
+            at = i
+            seen_at = true
+        }
+    }
+    let host_port: str = if seen_at {
+        authority[at + 1u64..authority.len()].clone()
+    } else {
+        authority
+    }
+    if host_port.starts_with("[") {
+        for i in 1..host_port.len() {
+            if host_port.byte(i) == 93u8 {
+                return host_port[1u64..i].clone()
+            }
+        }
+        return host_port
+    }
+    let colon: u64 = 0u64
+    let seen_colon: bool = false
+    for i in 0..host_port.len() {
+        if host_port.byte(i) == 58u8 && !seen_colon {
+            colon = i
+            seen_colon = true
+        }
+    }
+    if seen_colon {
+        return host_port[0u64..colon].clone()
+    }
+    host_port
+}
+
+priv fn artwork_host_allowed(host: str, allowed_hosts: Vec<str>) -> bool {
+    if host.len() == 0u64 {
+        return false
+    }
+    for entry in allowed_hosts {
+        let candidate: str = std.text.lower(entry.trim())
+        if candidate.len() > 0u64 {
+            if host == candidate || host.ends_with(".${candidate}") {
+                return true
+            }
+        }
+    }
+    false
+}
+
+priv fn validate_track_metadata_query(req: http.Request) -> bool fails { antra.errors.AppError } {
+    let _url: str = required_query_trimmed(req, "url", "url is required")?
+    let _: bool = validate_optional_bool_query(req, "fetch_lyrics")?
+    let _: bool = validate_optional_bool_query(req, "enrich_album_data")?
+    true
+}
+
+priv fn validate_artwork_query(
+    req: http.Request,
+    settings: antra.config.Settings,
+) -> bool fails { antra.errors.AppError } {
+    let url: str = required_query_trimmed(req, "url", "url is required")?
+    let _: bool = validate_artwork_size_query(req)?
+    if !has_http_url_scheme(url) {
+        fail antra.errors.unsafe_request("artwork url must be http(s)")
+    }
+    let host: str = artwork_url_host(url)
+    if !artwork_host_allowed(host, settings.artwork_hosts) {
+        fail antra.errors.unsafe_request("artwork host '${host}' is not allowlisted")
+    }
+    true
+}
+
+priv fn validate_track_download_query(req: http.Request) -> bool fails { antra.errors.AppError } {
+    let _url: str = required_query_trimmed(req, "url", "url is required")?
+    let _: bool = validate_optional_bool_query(req, "fetch_lyrics")?
+    let _: bool = validate_optional_bool_query(req, "enrich_album_data")?
+    let _: bool = validate_optional_bool_query(req, "stream")?
+    match query_param(req.query(), "format")? {
+        .None => (),
+        .Some(raw) => {
+            if !download_format_supported(raw) {
+                fail antra.errors.bad_request("format is not supported")
+            }
+        },
+    }
+    true
+}
+
+priv fn validate_availability_query(req: http.Request) -> bool fails { antra.errors.AppError } {
+    let _url: str = required_query_trimmed(req, "url", "url is required")?
+    true
+}
+
+priv fn validate_suggest_get_query(req: http.Request) -> bool fails { antra.errors.AppError } {
+    let artist_raw: str = required_query_raw(req, "artist", "artist and song must not be blank")?
+    let song_raw: str = required_query_raw(req, "song", "artist and song must not be blank")?
+    if artist_raw.len() > 200u64 || song_raw.len() > 200u64 {
+        fail antra.errors.bad_request("artist and song must be at most 200 characters")
+    }
+    if artist_raw.trim().len() == 0u64 || song_raw.trim().len() == 0u64 {
+        fail antra.errors.bad_request("artist and song must not be blank")
+    }
+    true
+}
+
+priv fn validate_suggest_post(body: [u8]) -> bool fails { antra.errors.AppError } {
+    if body.len() > 65536u64 {
+        fail antra.errors.bad_request("request body exceeds 64 KiB limit")
+    }
+    let text: str = try {
+        std.text.from_utf8_slice(body)?
+    } catch {
+        std.Malformed => fail antra.errors.bad_request("request body must be valid UTF-8"),
+    }
+    if text.trim().len() == 0u64 {
+        fail antra.errors.bad_request("request body must be valid JSON")
+    }
+    let parsed: std.json.Value = try {
+        std.json.Value.parse(text)?
+    } catch {
+        _ => fail antra.errors.bad_request("request body must be valid JSON"),
+    }
+    match parsed.as_str() {
+        .Some(value) => {
+            if value.len() > 2000u64 {
+                fail antra.errors.bad_request("input must be at most 2000 characters")
+            }
+            if value.trim().len() == 0u64 {
+                fail antra.errors.bad_request("input must not be blank")
+            }
+        },
+        .None => fail antra.errors.bad_request("input must be a string"),
+    }
+    true
+}
+
+priv fn handle_track_metadata(req: http.Request, request_id: str) -> http.Response {
+    let _: bool = try {
+        validate_track_metadata_query(req)?
+    } catch {
+        error => return error_response_with_id(error, request_id),
+    }
+    feature_unavailable_response(request_id, "metadata")
+}
+
+priv fn handle_artwork(
+    req: http.Request,
+    settings: antra.config.Settings,
+    request_id: str,
+) -> http.Response {
+    let _: bool = try {
+        validate_artwork_query(req, settings)?
+    } catch {
+        error => return error_response_with_id(error, request_id),
+    }
+    feature_unavailable_response(request_id, "metadata")
+}
+
+priv fn handle_track_download(req: http.Request, request_id: str) -> http.Response {
+    let _: bool = try {
+        validate_track_download_query(req)?
+    } catch {
+        error => return error_response_with_id(error, request_id),
+    }
+    feature_unavailable_response(request_id, "metadata")
+}
+
+priv fn handle_availability(req: http.Request, request_id: str) -> http.Response {
+    let _: bool = try {
+        validate_availability_query(req)?
+    } catch {
+        error => return error_response_with_id(error, request_id),
+    }
+    feature_unavailable_response(request_id, "availability")
+}
+
+priv fn handle_suggest_get(req: http.Request, request_id: str) -> http.Response {
+    let _: bool = try {
+        validate_suggest_get_query(req)?
+    } catch {
+        error => return error_response_with_id(error, request_id),
+    }
+    feature_unavailable_response(request_id, "search")
+}
+
+priv fn handle_suggest_post(req: http.Request, request_id: str) -> http.Response {
+    let _: bool = try {
+        validate_suggest_post(req.body_bytes())?
+    } catch {
+        error => return error_response_with_id(error, request_id),
+    }
+    feature_unavailable_response(request_id, "search")
+}
+
 priv fn handle_file_analyze(req: http.Request, request_id: str) -> http.Response {
     let _: bool = try {
         validate_file_feature_request(req.body_bytes(), .Analyze)?
@@ -1186,6 +1460,12 @@ layer AntraApp: http.App needs { std.sys.Env, std.sys.Clock, std.sys.Fs } {
         b.add(.Get, "/api/v1/discography", 24u32)?
         b.add(.Get, "/api/v1/discovery", 25u32)?
         b.add(.Get, "/api/v1/discovery/genres", 26u32)?
+        b.add(.Get, "/api/v1/track/metadata", 27u32)?
+        b.add(.Get, "/api/v1/artwork", 28u32)?
+        b.add(.Get, "/api/v1/track/download", 29u32)?
+        b.add(.Get, "/api/v1/availability", 30u32)?
+        b.add(.Get, "/api/v1/suggest", 31u32)?
+        b.add(.Post, "/api/v1/suggest", 32u32)?
     }
 
     fn handle(mut req: http.Request) -> http.Response {
@@ -1246,6 +1526,12 @@ layer AntraApp: http.App needs { std.sys.Env, std.sys.Clock, std.sys.Fs } {
             22u32 | 23u32 => feature_unavailable_response(request_id, "search"),
             24u32 => feature_unavailable_response(request_id, "discography"),
             25u32 | 26u32 => feature_unavailable_response(request_id, "discovery"),
+            27u32 => handle_track_metadata(req, request_id),
+            28u32 => handle_artwork(req, settings, request_id),
+            29u32 => handle_track_download(req, request_id),
+            30u32 => handle_availability(req, request_id),
+            31u32 => handle_suggest_get(req, request_id),
+            32u32 => handle_suggest_post(req, request_id),
             _ => error_response_with_id(antra.errors.not_found("route not found"), request_id),
         }
         response_with_context(req, move response, request_id, cors)
@@ -2380,5 +2666,208 @@ test "library and file routes reject confinement escapes and null or empty roots
         }
         assert std.sys.Fs.read_text("/lib/keep/keep.mp3")? == "inside"
         assert std.sys.Fs.read_text("/outside/secret.mp3")? == "outside"
+    }
+}
+
+priv struct StubRouteCase {
+    target: str
+    request_id: str
+}
+
+priv struct StubErrorCase {
+    target: str
+    request_id: str
+    code: str
+    message: str
+}
+
+test "metadata download and availability stubs validate inputs before feature unavailability" {
+    provide { std.sys.Env.Test, std.sys.Clock.Fixed, std.sys.MemFs, AntraApp } {
+        std.sys.Env.Test.set("ANTRA_ENGINE_PATH", "/missing-engine")
+        std.sys.Env.Test.set("ANTRA_API_RATE_LIMIT", "100")
+        let reason: str = "feature is not yet ported to the Blood-native engine"
+        let success: [StubRouteCase; 4] = [
+            StubRouteCase { target: "/api/v1/track/metadata?url=https%3A%2F%2Fexample.com%2Ftrack&fetch_lyrics=true&enrich_album_data=0", request_id: "p44-meta" },
+            StubRouteCase { target: "/api/v1/track/download?url=http%3A%2F%2F127.0.0.1%3A9%2Ftrack", request_id: "p44-dl" },
+            StubRouteCase { target: "/api/v1/track/download?url=https%3A%2F%2Fexample.com%2Ftrack&format=flac&stream=yes", request_id: "p44-dl-flac" },
+            StubRouteCase { target: "/api/v1/availability?url=https%3A%2F%2Fexample.com%2Falbum", request_id: "p44-avail" },
+        ]
+        for c in success {
+            let resp: http.Response = app_call(.Get, c.target, "X-Request-ID: ${c.request_id}\r\n")
+            assert resp.status == 503u16
+            assert_error_headers(resp, c.request_id)
+            let body: str = response_text(resp)
+            assert body == "{\"error\":{\"code\":\"feature_unavailable\",\"message\":\"${reason}\",\"details\":null},\"request_id\":\"${c.request_id}\"}"
+            assert !body.contains("127.0.0.1")
+        }
+
+        let errors: [StubErrorCase; 10] = [
+            StubErrorCase { target: "/api/v1/track/metadata", request_id: "p44-missing", code: "bad_request", message: "url is required" },
+            StubErrorCase { target: "/api/v1/track/metadata?url=%20%20", request_id: "p44-blank", code: "bad_request", message: "url is required" },
+            StubErrorCase { target: "/api/v1/track/metadata?url=https%3A%2F%2Fexample.com&fetch_lyrics=maybe", request_id: "p44-lyrics-bool", code: "bad_request", message: "fetch_lyrics must be a boolean" },
+            StubErrorCase { target: "/api/v1/track/metadata?url=https%3A%2F%2Fexample.com&enrich_album_data=", request_id: "p44-album-bool", code: "bad_request", message: "enrich_album_data must be a boolean" },
+            StubErrorCase { target: "/api/v1/track/download", request_id: "p44-dl-missing", code: "bad_request", message: "url is required" },
+            StubErrorCase { target: "/api/v1/track/download?url=https%3A%2F%2Fexample.com&stream=maybe", request_id: "p44-stream-bool", code: "bad_request", message: "stream must be a boolean" },
+            StubErrorCase { target: "/api/v1/track/download?url=https%3A%2F%2Fexample.com&format=wav", request_id: "p44-format", code: "bad_request", message: "format is not supported" },
+            StubErrorCase { target: "/api/v1/track/download?url=https%3A%2F%2Fexample.com&format=", request_id: "p44-format-empty", code: "bad_request", message: "format is not supported" },
+            StubErrorCase { target: "/api/v1/availability", request_id: "p44-avail-missing", code: "bad_request", message: "url is required" },
+            StubErrorCase { target: "/api/v1/availability?url=%20", request_id: "p44-avail-blank", code: "bad_request", message: "url is required" },
+        ]
+        for c in errors {
+            let resp: http.Response = app_call(.Get, c.target, "X-Request-ID: ${c.request_id}\r\n")
+            assert resp.status == 400u16
+            assert_error_headers(resp, c.request_id)
+            assert response_text(resp) == "{\"error\":{\"code\":\"${c.code}\",\"message\":\"${c.message}\",\"details\":null},\"request_id\":\"${c.request_id}\"}"
+        }
+        let bad_pct: http.Response = app_call(.Get, "/api/v1/track/metadata?url=%ZZ", "X-Request-ID: p44-bad-query\r\n")
+        assert bad_pct.status == 400u16
+        assert !response_text(bad_pct).contains("\"url\"")
+        let bad_utf8: http.Response = app_call(.Get, "/api/v1/track/metadata?url=%FF", "X-Request-ID: p44-bad-utf8\r\n")
+        assert bad_utf8.status == 400u16
+        assert_error_headers(bad_utf8, "p44-bad-utf8")
+        assert response_text(bad_utf8) == "{\"error\":{\"code\":\"bad_request\",\"message\":\"query parameter must be valid UTF-8\",\"details\":null},\"request_id\":\"p44-bad-utf8\"}"
+    }
+}
+
+test "artwork stub enforces scheme and host allowlist before feature unavailability" {
+    provide { std.sys.Env.Test, std.sys.Clock.Fixed, std.sys.MemFs, AntraApp } {
+        std.sys.Env.Test.set("ANTRA_ENGINE_PATH", "/missing-engine")
+        std.sys.Env.Test.set("ANTRA_API_RATE_LIMIT", "100")
+        let reason: str = "feature is not yet ported to the Blood-native engine"
+        let success: [StubRouteCase; 3] = [
+            StubRouteCase { target: "/api/v1/artwork?url=https%3A%2F%2Fis1-ssl.mzstatic.com%2Fimage%2F300x300bb.jpg&size=300", request_id: "p44-art-ok" },
+            StubRouteCase { target: "/api/v1/artwork?url=http%3A%2F%2Fcdn.scdn.co%2Fa.jpg", request_id: "p44-art-sub" },
+            StubRouteCase { target: "/api/v1/artwork?url=https%3A%2F%2Fuser%40mzstatic.com%3A443%2Fa.jpg", request_id: "p44-art-userinfo" },
+        ]
+        for c in success {
+            let resp: http.Response = app_call(.Get, c.target, "X-Request-ID: ${c.request_id}\r\n")
+            assert resp.status == 503u16
+            assert_error_headers(resp, c.request_id)
+            assert response_text(resp) == "{\"error\":{\"code\":\"feature_unavailable\",\"message\":\"${reason}\",\"details\":null},\"request_id\":\"${c.request_id}\"}"
+        }
+
+        let errors: [StubErrorCase; 15] = [
+            StubErrorCase { target: "/api/v1/artwork", request_id: "p44-art-missing", code: "bad_request", message: "url is required" },
+            StubErrorCase { target: "/api/v1/artwork?url=%20", request_id: "p44-art-blank", code: "bad_request", message: "url is required" },
+            StubErrorCase { target: "/api/v1/artwork?url=https%3A%2F%2Fmzstatic.com%2Fa.jpg&size=15", request_id: "p44-art-low", code: "bad_request", message: "size must be an integer between 16 and 3000" },
+            StubErrorCase { target: "/api/v1/artwork?url=https%3A%2F%2Fmzstatic.com%2Fa.jpg&size=3001", request_id: "p44-art-high", code: "bad_request", message: "size must be an integer between 16 and 3000" },
+            StubErrorCase { target: "/api/v1/artwork?url=https%3A%2F%2Fmzstatic.com%2Fa.jpg&size=abc", request_id: "p44-art-size", code: "bad_request", message: "size must be an integer between 16 and 3000" },
+            StubErrorCase { target: "/api/v1/artwork?url=ftp%3A%2F%2Fmzstatic.com%2Fa.jpg&size=15", request_id: "p44-art-order", code: "bad_request", message: "size must be an integer between 16 and 3000" },
+            StubErrorCase { target: "/api/v1/artwork?url=ftp%3A%2F%2Fmzstatic.com%2Fa.jpg", request_id: "p44-art-ftp", code: "unsafe_request", message: "artwork url must be http(s)" },
+            StubErrorCase { target: "/api/v1/artwork?url=file%3A%2F%2F%2Fetc%2Fpasswd", request_id: "p44-art-file", code: "unsafe_request", message: "artwork url must be http(s)" },
+            StubErrorCase { target: "/api/v1/artwork?url=mzstatic.com%2Fa.jpg", request_id: "p44-art-noscheme", code: "unsafe_request", message: "artwork url must be http(s)" },
+            StubErrorCase { target: "/api/v1/artwork?url=https%3A%2F%2Fevil.example%2Fa.jpg", request_id: "p44-art-host", code: "unsafe_request", message: "artwork host 'evil.example' is not allowlisted" },
+            StubErrorCase { target: "/api/v1/artwork?url=https%3A%2F%2Fmzstatic.com.evil.example%2Fa.jpg", request_id: "p44-art-suffix", code: "unsafe_request", message: "artwork host 'mzstatic.com.evil.example' is not allowlisted" },
+            StubErrorCase { target: "/api/v1/artwork?url=https%3A%2F%2Fmzstatic.com%40evil.example%2Fa.jpg", request_id: "p44-art-userinfo-bad", code: "unsafe_request", message: "artwork host 'evil.example' is not allowlisted" },
+            StubErrorCase { target: "/api/v1/artwork?url=http%3A%2F%2F127.0.0.1%3A8080%2Fa.jpg", request_id: "p44-art-loopback", code: "unsafe_request", message: "artwork host '127.0.0.1' is not allowlisted" },
+            StubErrorCase { target: "/api/v1/artwork?url=http%3A%2F%2F%5B%3A%3A1%5D%2Fa.jpg", request_id: "p44-art-ipv6", code: "unsafe_request", message: "artwork host '::1' is not allowlisted" },
+            StubErrorCase { target: "/api/v1/artwork?url=https%3A%2F%2Fmzstatic.com.%2Fa.jpg", request_id: "p44-art-dot", code: "unsafe_request", message: "artwork host 'mzstatic.com.' is not allowlisted" },
+        ]
+        for c in errors {
+            let resp: http.Response = app_call(.Get, c.target, "X-Request-ID: ${c.request_id}\r\n")
+            assert resp.status == 400u16
+            assert_error_headers(resp, c.request_id)
+            assert response_text(resp) == "{\"error\":{\"code\":\"${c.code}\",\"message\":\"${c.message}\",\"details\":null},\"request_id\":\"${c.request_id}\"}"
+        }
+
+        std.sys.Env.Test.set("ANTRA_API_ARTWORK_HOSTS", "cdn.example")
+        let custom: http.Response = app_call(.Get, "/api/v1/artwork?url=https%3A%2F%2Fcdn.example%2Fa.jpg", "X-Request-ID: p44-art-custom\r\n")
+        assert custom.status == 503u16
+        let blocked: http.Response = app_call(.Get, "/api/v1/artwork?url=https%3A%2F%2Fmzstatic.com%2Fa.jpg", "X-Request-ID: p44-art-blocked\r\n")
+        assert blocked.status == 400u16
+        assert response_text(blocked) == "{\"error\":{\"code\":\"unsafe_request\",\"message\":\"artwork host 'mzstatic.com' is not allowlisted\",\"details\":null},\"request_id\":\"p44-art-blocked\"}"
+    }
+}
+
+test "suggest GET and POST stubs validate inputs before feature unavailability" {
+    provide { std.sys.Env.Test, std.sys.Clock.Fixed, std.sys.MemFs, AntraApp } {
+        std.sys.Env.Test.set("ANTRA_ENGINE_PATH", "/missing-engine")
+        std.sys.Env.Test.set("ANTRA_API_RATE_LIMIT", "100")
+        let reason: str = "feature is not yet ported to the Blood-native engine"
+        let success_get: [StubRouteCase; 2] = [
+            StubRouteCase { target: "/api/v1/suggest?artist=Radiohead&song=Creep", request_id: "p44-sg-ok" },
+            StubRouteCase { target: "/api/v1/suggest?artist=%20Radiohead%20&song=%20Creep%20", request_id: "p44-sg-trim" },
+        ]
+        for c in success_get {
+            let resp: http.Response = app_call(.Get, c.target, "X-Request-ID: ${c.request_id}\r\n")
+            assert resp.status == 503u16
+            assert_error_headers(resp, c.request_id)
+            assert response_text(resp) == "{\"error\":{\"code\":\"feature_unavailable\",\"message\":\"${reason}\",\"details\":null},\"request_id\":\"${c.request_id}\"}"
+        }
+        let post_ok: http.Response = app_call(.Post, "/api/v1/suggest", "Content-Type: application/json\r\nX-Request-ID: p44-sp-ok\r\n", "\"late night drive\"")
+        assert post_ok.status == 503u16
+        assert_error_headers(post_ok, "p44-sp-ok")
+        assert response_text(post_ok) == "{\"error\":{\"code\":\"feature_unavailable\",\"message\":\"${reason}\",\"details\":null},\"request_id\":\"p44-sp-ok\"}"
+        let post_trim: http.Response = app_call(.Post, "/api/v1/suggest", "Content-Type: application/json\r\nX-Request-ID: p44-sp-trim\r\n", "\"  ambient  \"")
+        assert post_trim.status == 503u16
+
+        let get_errors: [StubErrorCase; 4] = [
+            StubErrorCase { target: "/api/v1/suggest", request_id: "p44-sg-missing", code: "bad_request", message: "artist and song must not be blank" },
+            StubErrorCase { target: "/api/v1/suggest?artist=A", request_id: "p44-sg-nosong", code: "bad_request", message: "artist and song must not be blank" },
+            StubErrorCase { target: "/api/v1/suggest?artist=%20&song=Creep", request_id: "p44-sg-blankartist", code: "bad_request", message: "artist and song must not be blank" },
+            StubErrorCase { target: "/api/v1/suggest?artist=A&song=%20", request_id: "p44-sg-blanksong", code: "bad_request", message: "artist and song must not be blank" },
+        ]
+        for c in get_errors {
+            let resp: http.Response = app_call(.Get, c.target, "X-Request-ID: ${c.request_id}\r\n")
+            assert resp.status == 400u16
+            assert_error_headers(resp, c.request_id)
+            assert response_text(resp) == "{\"error\":{\"code\":\"${c.code}\",\"message\":\"${c.message}\",\"details\":null},\"request_id\":\"${c.request_id}\"}"
+        }
+        let long_artist: str = std.text.repeat("a", 201u64)
+        let long_artist_resp: http.Response = app_call(.Get, "/api/v1/suggest?artist=${long_artist}&song=Creep", "X-Request-ID: p44-sg-long-a\r\n")
+        assert long_artist_resp.status == 400u16
+        assert response_text(long_artist_resp) == "{\"error\":{\"code\":\"bad_request\",\"message\":\"artist and song must be at most 200 characters\",\"details\":null},\"request_id\":\"p44-sg-long-a\"}"
+        let long_song_resp: http.Response = app_call(.Get, "/api/v1/suggest?artist=A&song=${long_artist}", "X-Request-ID: p44-sg-long-s\r\n")
+        assert long_song_resp.status == 400u16
+        assert response_text(long_song_resp) == "{\"error\":{\"code\":\"bad_request\",\"message\":\"artist and song must be at most 200 characters\",\"details\":null},\"request_id\":\"p44-sg-long-s\"}"
+
+        let post_errors: [StubErrorCase; 9] = [
+            StubErrorCase { target: "", request_id: "p44-sp-empty", code: "bad_request", message: "request body must be valid JSON" },
+            StubErrorCase { target: "   ", request_id: "p44-sp-space", code: "bad_request", message: "request body must be valid JSON" },
+            StubErrorCase { target: "{not-json", request_id: "p44-sp-badjson", code: "bad_request", message: "request body must be valid JSON" },
+            StubErrorCase { target: "42", request_id: "p44-sp-number", code: "bad_request", message: "input must be a string" },
+            StubErrorCase { target: "[]", request_id: "p44-sp-array", code: "bad_request", message: "input must be a string" },
+            StubErrorCase { target: "{}", request_id: "p44-sp-object", code: "bad_request", message: "input must be a string" },
+            StubErrorCase { target: "\"\"", request_id: "p44-sp-blank", code: "bad_request", message: "input must not be blank" },
+            StubErrorCase { target: "\"   \"", request_id: "p44-sp-blankspace", code: "bad_request", message: "input must not be blank" },
+            StubErrorCase { target: "", request_id: "p44-sp-too-long", code: "bad_request", message: "input must be at most 2000 characters" },
+        ]
+        for c in post_errors {
+            let body: str = if c.request_id == "p44-sp-too-long" {
+                let long_input: str = std.text.repeat("a", 2001u64)
+                "\"${long_input}\""
+            } else {
+                c.target.clone()
+            }
+            let resp: http.Response = app_call(.Post, "/api/v1/suggest", "Content-Type: application/json\r\nX-Request-ID: ${c.request_id}\r\n", body)
+            assert resp.status == 400u16
+            assert_error_headers(resp, c.request_id)
+            assert response_text(resp) == "{\"error\":{\"code\":\"${c.code}\",\"message\":\"${c.message}\",\"details\":null},\"request_id\":\"${c.request_id}\"}"
+        }
+        let huge_body: str = std.text.repeat("a", 70000u64)
+        let huge: http.Response = app_call(.Post, "/api/v1/suggest", "Content-Type: application/json\r\nX-Request-ID: p44-sp-huge\r\n", huge_body)
+        assert huge.status == 400u16
+        assert response_text(huge) == "{\"error\":{\"code\":\"bad_request\",\"message\":\"request body exceeds 64 KiB limit\",\"details\":null},\"request_id\":\"p44-sp-huge\"}"
+
+        let wrong_method: http.Response = app_call(.Delete, "/api/v1/suggest", "X-Request-ID: p44-sg-method\r\n")
+        assert wrong_method.status == 405u16
+        assert wrong_method.header("Allow") == .Some("GET, HEAD, POST")
+        assert response_text(wrong_method).contains("\"code\":\"method_not_allowed\"")
+    }
+}
+
+test "metadata and availability stubs respect rate limits and echo request ids" {
+    provide { std.sys.Env.Test, std.sys.Clock.Fixed, std.sys.MemFs, AntraApp } {
+        std.sys.Env.Test.set("ANTRA_ENGINE_PATH", "/missing-engine")
+        std.sys.Env.Test.set("ANTRA_API_RATE_LIMIT", "1")
+        let reason: str = "feature is not yet ported to the Blood-native engine"
+        let first: http.Response = app_call(.Get, "/api/v1/track/metadata?url=https%3A%2F%2Fexample.com%2Ftrack", "X-Request-ID: p44-rl-1\r\n")
+        assert first.status == 503u16
+        assert_error_headers(first, "p44-rl-1")
+        assert response_text(first) == "{\"error\":{\"code\":\"feature_unavailable\",\"message\":\"${reason}\",\"details\":null},\"request_id\":\"p44-rl-1\"}"
+        let limited: http.Response = app_call(.Get, "/api/v1/availability?url=https%3A%2F%2Fexample.com%2Falbum", "X-Request-ID: p44-rl-2\r\n")
+        assert limited.status == 429u16
+        assert_error_headers(limited, "p44-rl-2")
+        assert response_text(limited) == "{\"error\":{\"code\":\"rate_limited\",\"message\":\"rate limit exceeded (1/min)\",\"details\":{\"retry_after_seconds\":60}},\"request_id\":\"p44-rl-2\"}"
     }
 }
