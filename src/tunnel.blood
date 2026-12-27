@@ -257,6 +257,97 @@ pub fn extract_tunnel_url(log: str) -> Option<str> {
     .None
 }
 
+@derive(std.Eq, std.Show, Copy)
+pub enum OutcomeClass {
+    Ok
+    Retryable
+    Terminal
+}
+
+priv fn ascii_lower_byte(b: u8) -> u8 {
+    if b >= 65u8 && b <= 90u8 { b + 32u8 } else { b }
+}
+
+priv fn matches_ascii_ci_at(text: str, off: u64, needle: str) -> bool {
+    let nlen: u64 = needle.len()
+    if off + nlen > text.len() {
+        return false
+    }
+    for k in 0..nlen {
+        if ascii_lower_byte(text.byte(off + k)) != ascii_lower_byte(needle.byte(k)) {
+            return false
+        }
+    }
+    true
+}
+
+priv fn contains_code_phrase(log: str, phrase: str) -> bool {
+    let plen: u64 = phrase.len()
+    if plen == 0u64 || log.len() < plen {
+        return false
+    }
+    let i: u64 = 0u64
+    while i + plen <= log.len() {
+        if matches_ascii_ci_at(log, i, phrase) {
+            let end: u64 = i + plen
+            let right_ok: bool = end == log.len() || !(log.byte(end) >= 48u8 && log.byte(end) <= 57u8)
+            if right_ok {
+                return true
+            }
+        }
+        i += 1u64
+    }
+    false
+}
+
+pub fn is_cloudflared_throttled(log: str) -> bool {
+    contains_code_phrase(log, "status 429")
+        || contains_code_phrase(log, "status code: 429")
+        || contains_code_phrase(log, "status code 429")
+        || contains_code_phrase(log, "http 429")
+        || contains_code_phrase(log, "429 too many requests")
+}
+
+pub fn classify_publish_status(status: u16) -> OutcomeClass {
+    if status >= 200u16 && status < 300u16 {
+        return .Ok
+    }
+    if status == 408u16 || status == 425u16 || status == 429u16 || (status >= 500u16 && status < 600u16) {
+        return .Retryable
+    }
+    .Terminal
+}
+
+pub fn classify_readiness_status(status: u16) -> OutcomeClass {
+    classify_publish_status(status)
+}
+
+pub fn backoff_delay_secs(cfg: TunnelConfig, attempt: u64) -> u64 {
+    let step: u64 = if attempt == 0u64 { 1u64 } else { attempt }
+    if cfg.backoff_base_secs == 0u64 {
+        return 0u64
+    }
+    let max_u64: u64 = 18_446_744_073_709_551_615u64
+    if step > max_u64 / cfg.backoff_base_secs {
+        return max_u64
+    }
+    step * cfg.backoff_base_secs
+}
+
+pub fn next_retry_at_ns(now_ns: u64, cfg: TunnelConfig, attempt: u64) -> u64 {
+    let secs: u64 = backoff_delay_secs(cfg, attempt)
+    let per_sec: u64 = 1_000_000_000u64
+    let max_u64: u64 = 18_446_744_073_709_551_615u64
+    if secs > max_u64 / per_sec {
+        return max_u64
+    }
+    let delta: u64 = secs * per_sec
+    if now_ns > max_u64 - delta {
+        return max_u64
+    }
+    now_ns + delta
+}
+
 priv fn clear_tunnel_env() needs { std.sys.Env.TestControl } {
     for name in [
         "API_BASE",
@@ -487,5 +578,65 @@ test "extract_tunnel_url rejects malformed hosts, dots, hyphens, lookalikes, and
         "https://good.trycloudflare.com.",
     ] {
         assert extract_tunnel_url(bad) is .None
+    }
+}
+
+test "is_cloudflared_throttled detects 429 variants and ignores non-429 errors" {
+    assert is_cloudflared_throttled("ERR failed to request quick Tunnel: status 429")
+    assert is_cloudflared_throttled("ERR unmarshal quick Tunnel: status code: 429, body: rate limited")
+    assert is_cloudflared_throttled("ERR │ Status Code: 429 Too Many Requests")
+    assert is_cloudflared_throttled("ERR got status code 429 from edge")
+    assert is_cloudflared_throttled("HTTP 429 from api.trycloudflare.com")
+    assert is_cloudflared_throttled("429 Too Many Requests")
+
+    assert !is_cloudflared_throttled("")
+    assert !is_cloudflared_throttled("ERR failed with status 500 internal error")
+    assert !is_cloudflared_throttled("ERR status code: 503 service unavailable")
+    assert !is_cloudflared_throttled("ERR status 4290 unknown")
+    assert !is_cloudflared_throttled("ERR connection refused on port 429")
+}
+
+test "publish and readiness status classification distinguishes ok, retryable, and terminal" {
+    assert classify_publish_status(200u16) == .Ok
+    assert classify_publish_status(204u16) == .Ok
+    assert classify_publish_status(408u16) == .Retryable
+    assert classify_publish_status(425u16) == .Retryable
+    assert classify_publish_status(429u16) == .Retryable
+    assert classify_publish_status(500u16) == .Retryable
+    assert classify_publish_status(502u16) == .Retryable
+    assert classify_publish_status(503u16) == .Retryable
+    assert classify_publish_status(530u16) == .Retryable
+    assert classify_publish_status(400u16) == .Terminal
+    assert classify_publish_status(401u16) == .Terminal
+    assert classify_publish_status(403u16) == .Terminal
+    assert classify_publish_status(404u16) == .Terminal
+    assert classify_publish_status(0u16) == .Terminal
+
+    assert classify_readiness_status(200u16) == .Ok
+    assert classify_readiness_status(503u16) == .Retryable
+    assert classify_readiness_status(401u16) == .Terminal
+    assert classify_readiness_status(404u16) == .Terminal
+}
+
+test "backoff delay sequence and injected-clock retry timestamps follow config" {
+    provide { std.sys.Env.Test } {
+        clear_tunnel_env()
+        let cfg: TunnelConfig = load_config()
+        assert backoff_delay_secs(cfg, 0u64) == 30u64
+        assert backoff_delay_secs(cfg, 1u64) == 30u64
+        assert backoff_delay_secs(cfg, 2u64) == 60u64
+        assert backoff_delay_secs(cfg, 3u64) == 90u64
+        assert backoff_delay_secs(cfg, 6u64) == 180u64
+
+        std.sys.Env.Test.set("TUNNEL_BACKOFF_BASE_S", "10")
+        let fast: TunnelConfig = load_config()
+        let base_ns: u64 = 1_000_000_000_000u64
+        assert next_retry_at_ns(base_ns, fast, 1u64) == base_ns + 10_000_000_000u64
+        assert next_retry_at_ns(base_ns, fast, 2u64) == base_ns + 20_000_000_000u64
+        assert next_retry_at_ns(base_ns, fast, 3u64) == base_ns + 30_000_000_000u64
+
+        let max_u64: u64 = 18_446_744_073_709_551_615u64
+        assert backoff_delay_secs(fast, max_u64) == max_u64
+        assert next_retry_at_ns(max_u64 - 1u64, fast, 1u64) == max_u64
     }
 }

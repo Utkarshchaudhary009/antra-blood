@@ -402,7 +402,7 @@ Mandatory gate for every phase PR:
   - Verify: edge-case tests for prefix/suffix text, multiple URLs, hyphens/dots rules, lookalike
     domains, missing scheme, and absence returning none.
 
-- [ ] P48: Throttle and backoff classification.
+- [x] P48: Throttle and backoff classification.
   - Scope: detect Cloudflare 429 log variants and classify retryable vs terminal publish/readiness
     outcomes with configured backoff. Files: `src/tunnel.blood`.
   - Verify: tests for `status 429`, `status code: 429`, non-429 errors, and backoff delay sequence
