@@ -1,35 +1,56 @@
 namespace antra.features
 
+pub struct FeatureSpec {
+    pub key: str
+    pub module: str
+    pub native: bool
+}
+
+pub fn registry() -> Vec<FeatureSpec> {
+    let out: Vec<FeatureSpec> = Vec.new()
+    out.push(FeatureSpec { key: "search", module: "antra.core.service", native: false })
+    out.push(FeatureSpec { key: "metadata", module: "antra.core.service", native: false })
+    out.push(FeatureSpec { key: "discography", module: "antra.core.apple_fetcher", native: false })
+    out.push(FeatureSpec { key: "discovery", module: "antra.core.discovery", native: false })
+    out.push(FeatureSpec { key: "availability", module: "antra.core.availability", native: false })
+    out.push(FeatureSpec { key: "library", module: "antra.utils.library_maintenance", native: true })
+    out.push(FeatureSpec { key: "cleanup", module: "antra.utils.cleanup", native: true })
+    out.push(FeatureSpec { key: "files", module: "antra.utils.inspector", native: false })
+    out.push(FeatureSpec { key: "lyrics", module: "antra.utils.lyrics", native: false })
+    out.push(FeatureSpec { key: "tagger", module: "antra.utils.tagger", native: false })
+    out.push(FeatureSpec { key: "playlist", module: "antra.utils.playlist_export", native: true })
+    out.push(FeatureSpec { key: "loudness", module: "antra.utils.replaygain", native: false })
+    out
+}
+
 pub fn keys() -> Vec<str> {
     let out: Vec<str> = Vec.new()
-    out.push("search")
-    out.push("metadata")
-    out.push("discography")
-    out.push("discovery")
-    out.push("availability")
-    out.push("library")
-    out.push("cleanup")
-    out.push("files")
-    out.push("lyrics")
-    out.push("tagger")
-    out.push("playlist")
-    out.push("loudness")
+    for spec in registry() {
+        out.push(spec.key.clone())
+    }
     out
 }
 
 pub fn is_native(key: str) -> bool {
-    key == "playlist" || key == "library" || key == "cleanup"
+    for spec in registry() {
+        if spec.key == key {
+            return spec.native
+        }
+    }
+    false
 }
 
 pub fn unavailable_reason(key: str) -> str {
-    if key == "search" || key == "metadata" || key == "discography"
-        || key == "discovery" || key == "availability" || key == "lyrics"
-        || key == "tagger" || key == "loudness"
-    {
-        return "feature is not yet ported to the Blood-native engine"
-    }
-    if key == "files" {
-        return "only POST /api/v1/files/inspect is ported; analyze, lyrics and tagging are not"
+    for spec in registry() {
+        if spec.key == key {
+            if spec.native {
+                return "feature is not fully ported to the Blood-native engine"
+            }
+            if key == "files" {
+                return "only POST /api/v1/files/inspect is ported; analyze, lyrics and tagging are not"
+            }
+            return "feature is not yet ported to the Blood-native engine"
+        }
     }
     "feature is not fully ported to the Blood-native engine"
 }
@@ -59,4 +80,63 @@ pub fn engine_status_value(engine_path: str, engine_found: bool) -> std.json.Val
     antra.jsonutil.put_bool(mut o, "available", engine_found)
     antra.jsonutil.put_value(mut o, "features", feature_map_for(engine_path, engine_found))
     antra.jsonutil.finish(move o)
+}
+
+priv struct FeatureRegistryCase {
+    key: str
+    module: str
+    native: bool
+}
+
+test "feature registry matches Antra feature module order and native set" {
+    let expected: [FeatureRegistryCase; 12] = [
+        FeatureRegistryCase { key: "search", module: "antra.core.service", native: false },
+        FeatureRegistryCase { key: "metadata", module: "antra.core.service", native: false },
+        FeatureRegistryCase { key: "discography", module: "antra.core.apple_fetcher", native: false },
+        FeatureRegistryCase { key: "discovery", module: "antra.core.discovery", native: false },
+        FeatureRegistryCase { key: "availability", module: "antra.core.availability", native: false },
+        FeatureRegistryCase { key: "library", module: "antra.utils.library_maintenance", native: true },
+        FeatureRegistryCase { key: "cleanup", module: "antra.utils.cleanup", native: true },
+        FeatureRegistryCase { key: "files", module: "antra.utils.inspector", native: false },
+        FeatureRegistryCase { key: "lyrics", module: "antra.utils.lyrics", native: false },
+        FeatureRegistryCase { key: "tagger", module: "antra.utils.tagger", native: false },
+        FeatureRegistryCase { key: "playlist", module: "antra.utils.playlist_export", native: true },
+        FeatureRegistryCase { key: "loudness", module: "antra.utils.replaygain", native: false },
+    ]
+    let actual: Vec<FeatureSpec> = registry()
+    let ordered_keys: Vec<str> = keys()
+    assert actual.len() == 12u64
+    assert ordered_keys.len() == 12u64
+    for i in 0..12u64 {
+        assert actual[i].key == expected[i].key
+        assert actual[i].module == expected[i].module
+        assert actual[i].native == expected[i].native
+        assert ordered_keys[i] == expected[i].key
+        assert is_native(expected[i].key) == expected[i].native
+    }
+    assert !is_native("unknown")
+    assert !is_native("")
+}
+
+test "feature unavailable reasons distinguish unported partial and unknown keys" {
+    let unported_keys: [str; 8] = [
+        "search",
+        "metadata",
+        "discography",
+        "discovery",
+        "availability",
+        "lyrics",
+        "tagger",
+        "loudness",
+    ]
+    let unported_reason: str = "feature is not yet ported to the Blood-native engine"
+    for key in unported_keys {
+        assert unavailable_reason(key) == unported_reason
+    }
+    assert unavailable_reason("files") == "only POST /api/v1/files/inspect is ported; analyze, lyrics and tagging are not"
+    assert unavailable_reason("playlist") == "feature is not fully ported to the Blood-native engine"
+    assert unavailable_reason("library") == "feature is not fully ported to the Blood-native engine"
+    assert unavailable_reason("cleanup") == "feature is not fully ported to the Blood-native engine"
+    assert unavailable_reason("unknown") == "feature is not fully ported to the Blood-native engine"
+    assert unavailable_reason("") == "feature is not fully ported to the Blood-native engine"
 }
