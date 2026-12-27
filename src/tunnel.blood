@@ -289,9 +289,10 @@ priv fn contains_code_phrase(log: str, phrase: str) -> bool {
     let i: u64 = 0u64
     while i + plen <= log.len() {
         if matches_ascii_ci_at(log, i, phrase) {
+            let left_ok: bool = i == 0u64 || !is_ascii_alnum(log.byte(i - 1u64))
             let end: u64 = i + plen
             let right_ok: bool = end == log.len() || !(log.byte(end) >= 48u8 && log.byte(end) <= 57u8)
-            if right_ok {
+            if left_ok && right_ok {
                 return true
             }
         }
@@ -593,6 +594,8 @@ test "is_cloudflared_throttled detects 429 variants and ignores non-429 errors" 
     assert !is_cloudflared_throttled("ERR failed with status 500 internal error")
     assert !is_cloudflared_throttled("ERR status code: 503 service unavailable")
     assert !is_cloudflared_throttled("ERR status 4290 unknown")
+    assert !is_cloudflared_throttled("ERR xstatus 429 unknown")
+    assert !is_cloudflared_throttled("1429 Too Many Requests")
     assert !is_cloudflared_throttled("ERR connection refused on port 429")
 }
 
