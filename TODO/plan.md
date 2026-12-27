@@ -324,7 +324,7 @@ Mandatory gate for every phase PR:
   - Scope: populate embedded artwork, lyrics, synced lyrics, album, title and artist in the file
     inspect summary for FLAC and MP3 matching Antra. Files: `src/library.blood`.
   - Verify: FLAC/ID3 fixtures assert exact inspect JSON for present/absent artwork, lyrics, synced
-    lyrics and metadata.
+    lyrics and metadata; files over 256 KiB still yield tags from the bounded prefix.
 
 - [ ] P37c: Embedded MP4/M4A inspect flags.
   - Scope: populate embedded artwork, lyrics, album, title and artist in the file inspect summary

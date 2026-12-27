@@ -965,14 +965,50 @@ priv fn parse_id3_tags(data: [u8]) -> TagFields {
     tags
 }
 
+priv fn read_tag_prefix(path: str, max_bytes: u64) -> std.bytes.Bytes needs { std.sys.Fs } {
+    let fd: std.os.Fd = try {
+        std.sys.Fs.open(path, std.sys.OpenHow.ReadNonBlockNoFollow)?
+    } catch {
+        std.sys.IoError { .. } => return std.bytes.Bytes.new(),
+    }
+    let st: std.sys.Stat = try {
+        std.sys.Fs.stat_fd(fd)?
+    } catch {
+        std.sys.IoError { .. } => {
+            std.sys.Fs.close_quiet(move fd)
+            return std.bytes.Bytes.new()
+        },
+    }
+    if st.kind != .File {
+        std.sys.Fs.close_quiet(move fd)
+        return std.bytes.Bytes.new()
+    }
+    let want: u64 = if st.len < max_bytes { st.len } else { max_bytes }
+    let buf: std.bytes.Bytes = std.bytes.Bytes.with_capacity(want)
+    let got: u64 = 0u64
+    while got < want {
+        let n: u64 = try {
+            std.sys.Fs.read_at(fd, got, want - got, mut buf)?
+        } catch {
+            std.sys.IoError { .. } => {
+                std.sys.Fs.close_quiet(move fd)
+                return std.bytes.Bytes.new()
+            },
+        }
+        if n == 0u64 || n > want - got {
+            std.sys.Fs.close_quiet(move fd)
+            return std.bytes.Bytes.new()
+        }
+        got += n
+    }
+    std.sys.Fs.close_quiet(move fd)
+    buf
+}
+
 priv fn read_tag_fields(path: str) -> TagFields needs { std.sys.Fs } {
     let ext: str = lower_ext(path)
     if ext != ".flac" && ext != ".mp3" { return empty_tags() }
-    let bytes: std.bytes.Bytes = try {
-        std.sys.Fs.read_regular_bounded_nofollow(path, 262144u64)?
-    } catch {
-        std.sys.IoError { .. } => return empty_tags(),
-    }
+    let bytes: std.bytes.Bytes = read_tag_prefix(path, 262144u64)
     if ext == ".flac" {
         parse_flac_tags(bytes.view_of())
     } else {
@@ -2440,6 +2476,31 @@ test "inspect file reports embedded FLAC and ID3 artwork lyrics and metadata" {
         std.sys.Fs.write(mp3_path, build_id3_inspect_fixture())?
         let mp3: str = antra.jsonutil.encode(inspect_value(inspect_file("/lib", mp3_path)?))
         let mp3_expected: str = "{\"path\":\"/lib/Album/03 - Pulse.mp3\",\"exists\":true,\"ext\":\".mp3\",\"embedded_artwork\":true,\"embedded_lyrics\":true,\"synced_lyrics\":true,\"sidecar_lrc\":false,\"sidecar_txt\":false,\"album\":\"Echo\",\"title\":\"Pulse\",\"artist\":\"Band\",\"taggable_format\":true}"
+        assert mp3 == mp3_expected
+    }
+}
+
+test "read tag prefix preserves tags for files larger than the bounded window" {
+    provide { std.sys.Env.Test, std.sys.MemFs } {
+        std.sys.Env.Test.set("HOME", "/home/tester")
+        std.sys.Fs.make_dir_all("/lib/Album")?
+        let flac_path: str = "/lib/Album/Large.flac"
+        let tag_lines: [str; 5] = ["TITLE=Pulse", "ARTIST=Band", "ALBUM=Echo", "LYRICS=la la", "COMMENT=ok"]
+        let flac_bytes: Vec<u8> = build_flac_inspect_fixture(tag_lines, true)
+        flac_bytes.reserve(300000u64)
+        while flac_bytes.len() < 300000u64 { flac_bytes.push(0u8) }
+        std.sys.Fs.write(flac_path, flac_bytes)?
+        let flac: str = antra.jsonutil.encode(inspect_value(inspect_file("/lib", flac_path)?))
+        let flac_expected: str = "{\"path\":\"/lib/Album/Large.flac\",\"exists\":true,\"ext\":\".flac\",\"embedded_artwork\":true,\"embedded_lyrics\":true,\"synced_lyrics\":false,\"sidecar_lrc\":false,\"sidecar_txt\":false,\"album\":\"Echo\",\"title\":\"Pulse\",\"artist\":\"Band\",\"taggable_format\":true}"
+        assert flac == flac_expected
+
+        let mp3_path: str = "/lib/Album/Large.mp3"
+        let mp3_bytes: Vec<u8> = build_id3_inspect_fixture()
+        mp3_bytes.reserve(300000u64)
+        while mp3_bytes.len() < 300000u64 { mp3_bytes.push(0u8) }
+        std.sys.Fs.write(mp3_path, mp3_bytes)?
+        let mp3: str = antra.jsonutil.encode(inspect_value(inspect_file("/lib", mp3_path)?))
+        let mp3_expected: str = "{\"path\":\"/lib/Album/Large.mp3\",\"exists\":true,\"ext\":\".mp3\",\"embedded_artwork\":true,\"embedded_lyrics\":true,\"synced_lyrics\":true,\"sidecar_lrc\":false,\"sidecar_txt\":false,\"album\":\"Echo\",\"title\":\"Pulse\",\"artist\":\"Band\",\"taggable_format\":true}"
         assert mp3 == mp3_expected
     }
 }
