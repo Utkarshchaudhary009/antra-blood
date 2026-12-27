@@ -405,7 +405,7 @@ pub fn publish_slot_once(
     if cfg.tunnel_update_token.len() == 0u64 {
         return .SkippedNoToken
     }
-    let max_attempts: u64 = if cfg.publish_max_retries == 0u64 { 1u64 } else { cfg.publish_max_retries }
+    let max_attempts: u64 = 1u64 + cfg.publish_max_retries
     let body: str = build_publish_body(cfg, tunnel_url)
     let target_url: str = "${cfg.api_base}/api/v1/tunnel-url"
     let attempt: u64 = 1u64
@@ -869,7 +869,7 @@ test "publish_slot_once skips without token and retries 429 with backoff" {
 
         std.sys.Env.Test.set("TUNNEL_UPDATE_TOKEN", "SENTINEL-RETRY-49")
         std.sys.Env.Test.set("TUNNEL_BACKOFF_BASE_S", "5")
-        std.sys.Env.Test.set("TUNNEL_PUBLISH_MAX_RETRIES", "3")
+        std.sys.Env.Test.set("TUNNEL_PUBLISH_MAX_RETRIES", "2")
         let cfg: TunnelConfig = load_config()
         FakeNetCtrl.push_reply(TunnelHttpReply.Status { code: 429u16 })
         FakeNetCtrl.push_reply(TunnelHttpReply.Status { code: 429u16 })
@@ -890,7 +890,7 @@ test "publish_slot_once stops on terminal status and redacts transport errors" {
         clear_tunnel_env()
         let secret: str = "SENTINEL-FAIL-49"
         std.sys.Env.Test.set("TUNNEL_UPDATE_TOKEN", secret)
-        std.sys.Env.Test.set("TUNNEL_PUBLISH_MAX_RETRIES", "3")
+        std.sys.Env.Test.set("TUNNEL_PUBLISH_MAX_RETRIES", "2")
         let cfg: TunnelConfig = load_config()
 
         FakeNetCtrl.push_reply(TunnelHttpReply.Status { code: 401u16 })
@@ -915,6 +915,8 @@ test "publish_slot_once stops on terminal status and redacts transport errors" {
             },
             _ => assert false,
         }
+        assert FakeNetCtrl.call_count() == 4u64
+        assert FakeNetCtrl.sleep_count() == 2u64
         assert !s2.published
     }
 }
