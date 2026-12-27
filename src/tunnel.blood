@@ -843,18 +843,21 @@ pub fn start_cloudflared_once(cfg: TunnelConfig) -> Result<CloudflaredHandle, st
     }
 }
 
-priv fn child_exited(mut handle: CloudflaredHandle) -> bool needs { std.sys.Process } {
+priv enum ChildPollState {
+    Running
+    Exited
+    WaitError
+}
+
+priv fn poll_child_state(mut handle: CloudflaredHandle) -> ChildPollState {
     let waited: Result<Option<std.sys.Exit>, std.sys.IoError> = try {
         .Ok(handle.child.wait_within(0u64)?)
     } catch {
-        err => {
-            let _ = err
-            .Ok(.None)
-        },
+        std.sys.IoError { .. } => return .WaitError,
     }
     match waited {
-        .Ok(.Some(_)) => true,
-        _ => false,
+        .Ok(.Some(_)) => .Exited,
+        _ => .Running,
     }
 }
 
@@ -875,6 +878,7 @@ pub fn start_cloudflared_with_url(
             .Ok(handle) => {
                 let found_url: Option<str> = .None
                 let throttled: bool = false
+                let wait_failed: bool = false
                 let poll: u64 = 1u64
                 while poll <= poll_limit {
                     let log: str = read_log_bounded(handle.log_path, MAX_CLOUDFLARED_LOG_BYTES)
@@ -889,7 +893,9 @@ pub fn start_cloudflared_with_url(
                         throttled = true
                         break
                     }
-                    if child_exited(mut handle) {
+                    let child_state: ChildPollState = poll_child_state(mut handle)
+                    if !(child_state is .Running) {
+                        wait_failed = child_state is .WaitError
                         let final_log: str = read_log_bounded(handle.log_path, MAX_CLOUDFLARED_LOG_BYTES)
                         match extract_tunnel_url(final_log) {
                             .Some(url) => found_url = .Some(url),
@@ -913,6 +919,8 @@ pub fn start_cloudflared_with_url(
                         last_throttled = throttled
                         last_message = if throttled {
                             "cloudflared throttled (429)"
+                        } else if wait_failed {
+                            "failed while waiting for cloudflared process"
                         } else {
                             "cloudflared exited or timed out without emitting a tunnel URL"
                         }
