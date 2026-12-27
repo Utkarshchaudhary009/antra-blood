@@ -58,8 +58,8 @@ pub fn run(args: Vec<str>) -> u8 needs { std.sys.Stdio } {
         return write_stdout(usage(), 0u8, 1u8)
     }
     if command == "tunnel" {
-        std.sys.Stdio.eprintln("antra: missing required env: TUNNEL_UPDATE_TOKEN (set TUNNEL_UPDATE_TOKEN to publish the tunnel URL)")
-        return 2u8
+        std.sys.Stdio.eprintln("antra: tunnel requires full runtime entrypoint")
+        return 1u8
     }
     std.sys.Stdio.eprintln("antra: unknown command '${command}'")
     std.sys.Stdio.eprintln(usage())
