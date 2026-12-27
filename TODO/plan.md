@@ -320,7 +320,7 @@ Mandatory gate for every phase PR:
   - Verify: request body validation tests, sidecar present/absent exact key-set tests, route
     relative/absolute path tests, and exact missing-path/non-audio error envelopes.
 
-- [ ] P37b: Embedded FLAC and ID3 inspect flags.
+- [x] P37b: Embedded FLAC and ID3 inspect flags.
   - Scope: populate embedded artwork, lyrics, synced lyrics, album, title and artist in the file
     inspect summary for FLAC and MP3 matching Antra. Files: `src/library.blood`.
   - Verify: FLAC/ID3 fixtures assert exact inspect JSON for present/absent artwork, lyrics, synced
