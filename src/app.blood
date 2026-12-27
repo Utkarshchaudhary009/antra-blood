@@ -998,6 +998,29 @@ priv fn handle_library_write(
     }
 }
 
+priv fn handle_file_inspect(
+    req: http.Request,
+    settings: antra.config.Settings,
+    request_id: str,
+) -> http.Response needs { std.sys.Env, std.sys.Fs } {
+    let raw_path: str = try {
+        antra.library.parse_inspect_request(req.body_bytes())?
+    } catch {
+        error => return error_response_with_id(error, request_id),
+    }
+    let resolved: str = try {
+        antra.library.resolve_library_root(settings, .None)?
+    } catch {
+        error => return error_response_with_id(error, request_id),
+    }
+    let info: antra.library.FileInspection = try {
+        antra.library.inspect_file(resolved, raw_path)?
+    } catch {
+        error => return error_response_with_id(error, request_id),
+    }
+    http.Response.json(200u16, antra.library.inspect_value(info))
+}
+
 priv fn handle_job_events(jobs: antra.jobs.JobManager, id: str, request_id: str) -> http.Response needs { std.sys.Fs } {
     if !antra.jobs.safe_job_id(id) {
         return error_response_with_id(antra.errors.bad_request("job_id must be 1-128 alphanumeric characters"), request_id)
@@ -1035,6 +1058,7 @@ layer AntraApp: http.App needs { std.sys.Env, std.sys.Clock, std.sys.Fs } {
         b.add(.Post, "/api/v1/library/dedupe/albums", 15u32)?
         b.add(.Post, "/api/v1/library/dedupe/songs", 16u32)?
         b.add(.Post, "/api/v1/library/cleanup", 17u32)?
+        b.add(.Post, "/api/v1/files/inspect", 18u32)?
     }
 
     fn handle(mut req: http.Request) -> http.Response {
@@ -1088,6 +1112,7 @@ layer AntraApp: http.App needs { std.sys.Env, std.sys.Clock, std.sys.Fs } {
             15u32 => handle_library_write(jobs, req, settings, request_id, "dedupe.albums"),
             16u32 => handle_library_write(jobs, req, settings, request_id, "dedupe.songs"),
             17u32 => handle_library_write(jobs, req, settings, request_id, "cleanup"),
+            18u32 => handle_file_inspect(req, settings, request_id),
             _ => error_response_with_id(antra.errors.not_found("route not found"), request_id),
         }
         response_with_context(req, move response, request_id, cors)
@@ -1896,5 +1921,64 @@ test "library write routes default dry_run gate writes execute jobs and reject b
         let sng_id: str = std.json.Value.parse(response_text(sng_exec))?.get("job_id")?.as_str() ?? ""
         let sng_poll: str = response_text(app_call(.Get, "/api/v1/jobs/${sng_id}", ""))
         assert sng_poll.contains("\"duplicate_tracks_deleted\":1")
+    }
+}
+
+test "file inspect route returns exact summary and rejects invalid requests" {
+    provide { std.sys.Env.Test, std.sys.Clock.Fixed, std.sys.MemFs, AntraApp } {
+        std.sys.Env.Test.set("HOME", "/home/tester")
+        std.sys.Env.Test.set("ANTRA_ENGINE_PATH", "/missing-engine")
+        std.sys.Env.Test.set("ANTRA_LIBRARY_ROOT", "/lib")
+        std.sys.Env.Test.set("ANTRA_API_RATE_LIMIT", "30")
+        std.sys.Fs.make_dir_all("/lib/Album")?
+        std.sys.Fs.write("/lib/Album/One.mp3", std.bytes.of_str("not an id3"))?
+        std.sys.Fs.write("/lib/Album/One.lrc", std.bytes.of_str("synced"))?
+        std.sys.Fs.write("/lib/Album/One.txt", std.bytes.of_str("plain"))?
+        std.sys.Fs.write("/lib/Album/Notes.txt", std.bytes.of_str("plain"))?
+        std.sys.Fs.make_dir_all("/outside")?
+        std.sys.Fs.write("/outside/hidden.mp3", std.bytes.of_str("outside"))?
+        std.sys.Fs.symlink("/outside", "/lib/Escape")?
+
+        let ok: http.Response = app_call(.Post, "/api/v1/files/inspect", "Content-Type: application/json\r\nX-Request-ID: fi-ok\r\n", "{\"path\":\"Album/One.mp3\"}")
+        assert ok.status == 200u16
+        assert ok.header("Content-Type") == .Some("application/json")
+        assert ok.header(REQUEST_ID_HEADER) == .Some("fi-ok")
+        let expected: str = "{\"path\":\"/lib/Album/One.mp3\",\"exists\":true,\"ext\":\".mp3\",\"embedded_artwork\":false,\"embedded_lyrics\":false,\"synced_lyrics\":false,\"sidecar_lrc\":true,\"sidecar_txt\":true,\"album\":null,\"title\":null,\"artist\":null,\"taggable_format\":true}"
+        assert response_text(ok) == expected
+
+        let absolute: http.Response = app_call(.Post, "/api/v1/files/inspect", "Content-Type: application/json\r\nX-Request-ID: fi-abs\r\n", "{\"path\":\"/lib/Album/One.mp3\"}")
+        assert absolute.status == 200u16
+        assert response_text(absolute) == expected
+
+        let missing_path: http.Response = app_call(.Post, "/api/v1/files/inspect", "Content-Type: application/json\r\nX-Request-ID: fi-missing\r\n", "{}")
+        assert missing_path.status == 400u16
+        assert_error_headers(missing_path, "fi-missing")
+        assert response_text(missing_path) == "{\"error\":{\"code\":\"bad_request\",\"message\":\"path is required\",\"details\":null},\"request_id\":\"fi-missing\"}"
+
+        let non_audio: http.Response = app_call(.Post, "/api/v1/files/inspect", "Content-Type: application/json\r\nX-Request-ID: fi-txt\r\n", "{\"path\":\"Album/Notes.txt\"}")
+        assert non_audio.status == 400u16
+        assert_error_headers(non_audio, "fi-txt")
+        assert response_text(non_audio) == "{\"error\":{\"code\":\"bad_request\",\"message\":\"path must point to a supported audio file\",\"details\":null},\"request_id\":\"fi-txt\"}"
+
+        let missing: http.Response = app_call(.Post, "/api/v1/files/inspect", "Content-Type: application/json\r\nX-Request-ID: fi-404\r\n", "{\"path\":\"Album/Missing.mp3\"}")
+        assert missing.status == 404u16
+        assert_error_headers(missing, "fi-404")
+        assert response_text(missing) == "{\"error\":{\"code\":\"not_found\",\"message\":\"file not found: /lib/Album/Missing.mp3\",\"details\":null},\"request_id\":\"fi-404\"}"
+
+        let traversal: http.Response = app_call(.Post, "/api/v1/files/inspect", "Content-Type: application/json\r\nX-Request-ID: fi-trav\r\n", "{\"path\":\"../outside.mp3\"}")
+        assert traversal.status == 400u16
+        assert response_text(traversal) == "{\"error\":{\"code\":\"unsafe_request\",\"message\":\"path must not contain .. segments\",\"details\":null},\"request_id\":\"fi-trav\"}"
+
+        let outside: http.Response = app_call(.Post, "/api/v1/files/inspect", "Content-Type: application/json\r\nX-Request-ID: fi-out\r\n", "{\"path\":\"/etc/passwd\"}")
+        assert outside.status == 400u16
+        assert response_text(outside) == "{\"error\":{\"code\":\"unsafe_request\",\"message\":\"path must stay inside the library root\",\"details\":null},\"request_id\":\"fi-out\"}"
+
+        let escape: http.Response = app_call(.Post, "/api/v1/files/inspect", "Content-Type: application/json\r\nX-Request-ID: fi-link\r\n", "{\"path\":\"Escape/hidden.mp3\"}")
+        assert escape.status == 400u16
+        assert response_text(escape) == "{\"error\":{\"code\":\"unsafe_request\",\"message\":\"path must stay inside the library root\",\"details\":null},\"request_id\":\"fi-link\"}"
+
+        let directory: http.Response = app_call(.Post, "/api/v1/files/inspect", "Content-Type: application/json\r\nX-Request-ID: fi-dir\r\n", "{\"path\":\"Album\"}")
+        assert directory.status == 400u16
+        assert response_text(directory) == "{\"error\":{\"code\":\"bad_request\",\"message\":\"path must point to a regular file\",\"details\":null},\"request_id\":\"fi-dir\"}"
     }
 }

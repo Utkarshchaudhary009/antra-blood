@@ -2070,3 +2070,284 @@ test "delete track bundle keeps sidecars when audio missing and refuses symlinke
         assert std.sys.Fs.read_text("/safe/src/t.lrc")? == "new"
     }
 }
+
+pub struct FileInspection {
+    pub path: str
+    pub exists: bool
+    pub ext: str
+    pub embedded_artwork: bool
+    pub embedded_lyrics: bool
+    pub synced_lyrics: bool
+    pub sidecar_lrc: bool
+    pub sidecar_txt: bool
+    pub album: Option<str>
+    pub title: Option<str>
+    pub artist: Option<str>
+    pub taggable_format: bool
+}
+
+pub fn parse_inspect_request(body: [u8]) -> str fails { antra.errors.AppError } {
+    if body.len() > 65536u64 {
+        fail antra.errors.bad_request("request body exceeds 64 KiB limit")
+    }
+    let text: str = try {
+        std.text.from_utf8_slice(body)?
+    } catch {
+        std.Malformed => fail antra.errors.bad_request("request body must be valid UTF-8"),
+    }
+    if text.trim().len() == 0u64 {
+        fail antra.errors.bad_request("path is required")
+    }
+    let parsed: std.json.Value = try {
+        std.json.Value.parse(text)?
+    } catch {
+        _ => fail antra.errors.bad_request("request body must be valid JSON"),
+    }
+    let path: Option<str> = .None
+    match parsed {
+        .Object { keys, values } => {
+            for i in 0..std.buf.len(keys) {
+                if keys[i] == "path" {
+                    if values[i].is_null() {
+                        fail antra.errors.bad_request("path must be a string")
+                    }
+                    match values[i].as_str() {
+                        .Some(s) => path = .Some(s.clone()),
+                        .None => fail antra.errors.bad_request("path must be a string"),
+                    }
+                }
+            }
+        },
+        _ => fail antra.errors.bad_request("request body must be a JSON object"),
+    }
+    match path {
+        .Some(raw) => {
+            if raw.trim().len() == 0u64 {
+                fail antra.errors.bad_request("path is required")
+            }
+            raw
+        },
+        .None => fail antra.errors.bad_request("path is required"),
+    }
+}
+
+priv fn resolve_missing_inspect_path(
+    candidate_raw: str,
+    root_resolved: str,
+) -> str needs { std.sys.Fs } fails { antra.errors.AppError } {
+    let suffix: Vec<str> = Vec.new<str>()
+    let cur: str = candidate_raw.clone()
+    while true {
+        let resolved: Option<str> = try {
+            .Some(std.sys.Fs.resolve(cur)?)
+        } catch {
+            std.sys.IoError { .. } => .None,
+        }
+        match resolved {
+            .Some(existing) => {
+                if !is_within_root(existing, root_resolved) {
+                    fail antra.errors.unsafe_request("path must stay inside the library root")
+                }
+                let rebuilt: str = existing
+                let i: u64 = suffix.len()
+                while i > 0u64 {
+                    i = i - 1u64
+                    rebuilt = std.path.join(rebuilt, suffix[i])
+                }
+                if !is_within_root(rebuilt, root_resolved) {
+                    fail antra.errors.unsafe_request("path must stay inside the library root")
+                }
+                let link_kind: Option<std.sys.FileKind> = try {
+                    .Some(std.sys.Fs.lstat(rebuilt)?.kind)
+                } catch {
+                    std.sys.IoError { .. } => .None,
+                }
+                match link_kind {
+                    .Some(kind) => {
+                        if kind == .Symlink {
+                            fail antra.errors.unsafe_request("path cannot be resolved inside library root")
+                        }
+                    },
+                    .None => (),
+                }
+                return rebuilt
+            },
+            .None => {
+                let parent: str = try {
+                    std.path.parent(cur)?
+                } catch {
+                    std.NotFound => fail antra.errors.unsafe_request("path cannot be resolved inside library root"),
+                }
+                if parent == cur {
+                    fail antra.errors.unsafe_request("path cannot be resolved inside library root")
+                }
+                suffix.push(path_base(cur))
+                cur = parent
+            },
+        }
+    }
+    ""
+}
+
+priv fn resolve_inspect_path(
+    root_resolved: str,
+    raw: str,
+) -> str needs { std.sys.Env, std.sys.Fs } fails { antra.errors.AppError } {
+    let expanded: str = expand_checked(raw, "path")?
+    let candidate_raw: str = if expanded.starts_with("/") {
+        expanded
+    } else {
+        std.path.join(root_resolved, expanded)
+    }
+    let candidate_resolved: Option<str> = try {
+        .Some(std.sys.Fs.resolve(candidate_raw)?)
+    } catch {
+        std.sys.IoError { .. } => .None,
+    }
+    match candidate_resolved {
+        .Some(value) => {
+            if !is_within_root(value, root_resolved) {
+                fail antra.errors.unsafe_request("path must stay inside the library root")
+            }
+            value
+        },
+        .None => resolve_missing_inspect_path(candidate_raw, root_resolved)?,
+    }
+}
+
+priv fn file_exists(path: str) -> bool needs { std.sys.Fs } {
+    let kind: Option<std.sys.FileKind> = try {
+        .Some(std.sys.Fs.lstat(path)?.kind)
+    } catch {
+        std.sys.IoError { .. } => .None,
+    }
+    match kind {
+        .Some(value) => value == .File,
+        .None => false,
+    }
+}
+
+pub fn inspect_file(
+    root_resolved: str,
+    raw_path: str,
+) -> FileInspection needs { std.sys.Env, std.sys.Fs } fails { antra.errors.AppError } {
+    let path: str = resolve_inspect_path(root_resolved, raw_path)?
+    let meta: std.sys.Stat = try {
+        std.sys.Fs.stat(path)?
+    } catch {
+        std.sys.IoError { .. } => fail antra.errors.not_found("file not found: ${path}"),
+    }
+    if meta.kind != .File {
+        fail antra.errors.bad_request("path must point to a regular file")
+    }
+    if !is_supported_audio(path_base(path)) {
+        fail antra.errors.bad_request("path must point to a supported audio file")
+    }
+    let ext: str = lower_ext(path)
+    let stem: str = path_stem(path)
+    let lrc: bool = file_exists("${stem}.lrc")
+    let txt: bool = file_exists("${stem}.txt")
+    let taggable: bool = ext == ".mp3" || ext == ".flac" || ext == ".m4a" || ext == ".mp4"
+    FileInspection {
+        path: path,
+        exists: true,
+        ext: ext,
+        embedded_artwork: false,
+        embedded_lyrics: false,
+        synced_lyrics: false,
+        sidecar_lrc: lrc,
+        sidecar_txt: txt,
+        album: .None,
+        title: .None,
+        artist: .None,
+        taggable_format: taggable,
+    }
+}
+
+pub fn inspect_value(info: FileInspection) -> std.json.Value {
+    let out: std.json.ObjectBuilder = antra.jsonutil.obj()
+    antra.jsonutil.put_str(mut out, "path", info.path)
+    antra.jsonutil.put_bool(mut out, "exists", info.exists)
+    antra.jsonutil.put_str(mut out, "ext", info.ext)
+    antra.jsonutil.put_bool(mut out, "embedded_artwork", info.embedded_artwork)
+    antra.jsonutil.put_bool(mut out, "embedded_lyrics", info.embedded_lyrics)
+    antra.jsonutil.put_bool(mut out, "synced_lyrics", info.synced_lyrics)
+    antra.jsonutil.put_bool(mut out, "sidecar_lrc", info.sidecar_lrc)
+    antra.jsonutil.put_bool(mut out, "sidecar_txt", info.sidecar_txt)
+    match info.album {
+        .Some(v) => antra.jsonutil.put_str(mut out, "album", v),
+        .None => antra.jsonutil.put_null(mut out, "album"),
+    }
+    match info.title {
+        .Some(v) => antra.jsonutil.put_str(mut out, "title", v),
+        .None => antra.jsonutil.put_null(mut out, "title"),
+    }
+    match info.artist {
+        .Some(v) => antra.jsonutil.put_str(mut out, "artist", v),
+        .None => antra.jsonutil.put_null(mut out, "artist"),
+    }
+    antra.jsonutil.put_bool(mut out, "taggable_format", info.taggable_format)
+    antra.jsonutil.finish(move out)
+}
+
+priv fn parse_inspect_outcome(body: [u8]) -> Result<str, antra.errors.AppError> {
+    try {
+        Result.Ok { value: parse_inspect_request(body)? }
+    } catch {
+        error => Result.Err { error: error },
+    }
+}
+
+test "parse inspect request validates required path and rejects malformed bodies" {
+    assert parse_inspect_request(std.bytes.of_str("{\"path\":\"/lib/a.flac\",\"ignored\":true}").view_of())? == "/lib/a.flac"
+    match parse_inspect_outcome(std.bytes.of_str("{}").view_of()) {
+        .Ok { .. } => assert false,
+        .Err { error } => {
+            assert error.code == "bad_request"
+            assert error.message == "path is required"
+        },
+    }
+    match parse_inspect_outcome(std.bytes.of_str("{\"path\":\"   \"}").view_of()) {
+        .Ok { .. } => assert false,
+        .Err { error } => assert error.message == "path is required",
+    }
+    match parse_inspect_outcome(std.bytes.of_str("{\"path\":4}").view_of()) {
+        .Ok { .. } => assert false,
+        .Err { error } => assert error.message == "path must be a string",
+    }
+    match parse_inspect_outcome(std.bytes.of_str("[]").view_of()) {
+        .Ok { .. } => assert false,
+        .Err { error } => assert error.code == "bad_request",
+    }
+    match parse_inspect_outcome(std.bytes.of_str("not json").view_of()) {
+        .Ok { .. } => assert false,
+        .Err { error } => assert error.code == "bad_request",
+    }
+}
+
+test "inspect file reports sidecars and exact summary keys for present and absent files" {
+    provide { std.sys.Env.Test, std.sys.MemFs } {
+        std.sys.Env.Test.set("HOME", "/home/tester")
+        std.sys.Fs.make_dir_all("/lib/Album")?
+        std.sys.Fs.write("/lib/Album/One.mp3", std.bytes.of_str("not an id3"))?
+        std.sys.Fs.write("/lib/Album/One.lrc", std.bytes.of_str("synced"))?
+        std.sys.Fs.write("/lib/Album/One.txt", std.bytes.of_str("plain"))?
+
+        let with_lrc: str = antra.jsonutil.encode(inspect_value(inspect_file("/lib", "Album/One.mp3")?))
+        let expected_lrc: str = "{\"path\":\"/lib/Album/One.mp3\",\"exists\":true,\"ext\":\".mp3\",\"embedded_artwork\":false,\"embedded_lyrics\":false,\"synced_lyrics\":false,\"sidecar_lrc\":true,\"sidecar_txt\":true,\"album\":null,\"title\":null,\"artist\":null,\"taggable_format\":true}"
+        assert with_lrc == expected_lrc
+
+        std.sys.Fs.write("/lib/Album/Two.flac", std.bytes.of_str("not a flac"))?
+        let bare: str = antra.jsonutil.encode(inspect_value(inspect_file("/lib", "/lib/Album/Two.flac")?))
+        let expected_bare: str = "{\"path\":\"/lib/Album/Two.flac\",\"exists\":true,\"ext\":\".flac\",\"embedded_artwork\":false,\"embedded_lyrics\":false,\"synced_lyrics\":false,\"sidecar_lrc\":false,\"sidecar_txt\":false,\"album\":null,\"title\":null,\"artist\":null,\"taggable_format\":true}"
+        assert bare == expected_bare
+
+        std.sys.Fs.write("/lib/Album/Three.mp3", std.bytes.of_str("not an id3"))?
+        std.sys.Fs.make_dir_all("/lib/Album/Three.lrc")?
+        std.sys.Fs.write("/outside.txt", std.bytes.of_str("outside"))?
+        std.sys.Fs.symlink("/outside.txt", "/lib/Album/Three.txt")?
+        let guarded: FileInspection = inspect_file("/lib", "Album/Three.mp3")?
+        assert !guarded.sidecar_lrc
+        assert !guarded.sidecar_txt
+    }
+}

@@ -313,11 +313,23 @@ Mandatory gate for every phase PR:
   - Verify: tests for dry-run default (no files touched), writes disabled non-dry-run returns 403,
     writes enabled executes and job finishes with report, invalid root rejected before enqueue.
 
-- [ ] P37: File inspect happy path.
-  - Scope: `POST /api/v1/files/inspect` request validation plus stat and embedded tag/art/sidecar
-    summary fields matching Antra. Files: `src/library.blood`, `src/app.blood`.
-  - Verify: fixture audio/tag/sidecar tests assert exact key set and values for present/absent art
-    and sidecars; non-audio and missing-path cases return exact error envelopes.
+- [x] P37: File inspect happy path.
+  - Scope: `POST /api/v1/files/inspect` request validation, confined stat, and sidecar/taggable
+    summary with the stable Antra key set (embedded tag/art fields added in P37b/P37c). Files:
+    `src/library.blood`, `src/app.blood`.
+  - Verify: request body validation tests, sidecar present/absent exact key-set tests, route
+    relative/absolute path tests, and exact missing-path/non-audio error envelopes.
+
+- [ ] P37b: Embedded FLAC and ID3 inspect flags.
+  - Scope: populate embedded artwork, lyrics, synced lyrics, album, title and artist in the file
+    inspect summary for FLAC and MP3 matching Antra. Files: `src/library.blood`.
+  - Verify: FLAC/ID3 fixtures assert exact inspect JSON for present/absent artwork, lyrics, synced
+    lyrics and metadata.
+
+- [ ] P37c: Embedded MP4/M4A inspect flags.
+  - Scope: populate embedded artwork, lyrics, album, title and artist in the file inspect summary
+    for M4A and MP4 matching Antra. Files: `src/library.blood`.
+  - Verify: MP4 fixture asserts exact inspect JSON for artwork, lyrics and metadata.
 
 - [ ] P38: File inspect safety edges.
   - Scope: missing file 404, outside-root/traversal 400 `unsafe_request`, directory instead of
