@@ -434,7 +434,7 @@ Mandatory gate for every phase PR:
   - Verify: stub-client tests for exact URL/method/body/headers, missing token/repo skip, API error
     handling that still keeps tunnel alive, and no token in logs.
 
-- [ ] P53: Cloudflared process lifecycle.
+- [x] P53: Cloudflared process lifecycle.
   - Scope: spawn cloudflared with quick-tunnel args and log capture path, extract URL from log
     file, and tear down process on exit/error. Files: `src/tunnel.blood`.
   - Verify: fake-cloudflared script test (fixture binary, no network) writes URL log and exits;
