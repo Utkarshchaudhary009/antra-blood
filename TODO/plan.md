@@ -421,7 +421,7 @@ Mandatory gate for every phase PR:
   - Verify: tests for immediate ready, delayed ready, timeout exhausted, non-2xx tunnel responses,
     and exact retry count/interval; no real network or wall-clock sleep.
 
-- [ ] P51: Keepalive loop.
+- [x] P51: Keepalive loop.
   - Scope: keep session alive for configured iterations/interval, track consecutive dead checks
     against threshold, and exit with meaningful code without republishing. Files:
     `src/tunnel.blood`.

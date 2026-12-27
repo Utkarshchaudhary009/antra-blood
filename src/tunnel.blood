@@ -562,6 +562,55 @@ pub fn verify_tunnel_url(cfg: TunnelConfig, tunnel_url: str) -> ProbeOutcome nee
     poll_health(cfg, "${root}/health", cfg.verify_attempts, cfg.verify_interval_secs)
 }
 
+@derive(std.Eq, std.Show, Copy)
+pub enum KeepaliveOutcome {
+    Completed { iterations: u64, exit_code: u8 }
+    SessionDead { iteration: u64, consecutive_dead: u64, exit_code: u8 }
+    InvalidUrl { exit_code: u8 }
+}
+
+priv fn probe_once_ok(cfg: TunnelConfig, url: str) -> bool needs { TunnelHttp } {
+    let req: TunnelHttpRequest = TunnelHttpRequest {
+        method: "GET",
+        url: url.clone(),
+        auth_bearer: "",
+        accept: "application/json",
+        content_type: "",
+        body: "",
+        timeout_secs: cfg.request_timeout_secs,
+    }
+    match TunnelHttp.send(req) {
+        .Status { code } => classify_readiness_status(code) == .Ok,
+        .TransportError { .. } => false,
+    }
+}
+
+pub fn run_keepalive(cfg: TunnelConfig, tunnel_url: str) -> KeepaliveOutcome needs { TunnelHttp, TunnelSleep } {
+    let root: str = match normalize_tunnel_root(tunnel_url) {
+        .Some(value) => value,
+        .None => return .InvalidUrl { exit_code: 2u8 },
+    }
+    let threshold: u64 = if cfg.dead_threshold == 0u64 { 1u64 } else { cfg.dead_threshold }
+    let local_url: str = local_health_url(cfg)
+    let public_url: str = "${root}/health"
+    let dead: u64 = 0u64
+    let i: u64 = 1u64
+    while i <= cfg.keepalive_iterations {
+        TunnelSleep.sleep_secs(cfg.keepalive_interval_secs)
+        let healthy: bool = probe_once_ok(cfg, local_url) && probe_once_ok(cfg, public_url)
+        if healthy {
+            dead = 0u64
+        } else {
+            dead += 1u64
+            if dead >= threshold {
+                return .SessionDead { iteration: i, consecutive_dead: dead, exit_code: 1u8 }
+            }
+        }
+        i += 1u64
+    }
+    .Completed { iterations: cfg.keepalive_iterations, exit_code: 0u8 }
+}
+
 priv fn clear_tunnel_env() needs { std.sys.Env.TestControl } {
     for name in [
         "API_BASE",
@@ -1092,5 +1141,65 @@ test "verify_tunnel_url handles timeout exhaustion, terminal non-2xx, and redact
             assert verify_tunnel_url(cfg, bad) == .NotReady { last_status: 0u16, attempts: 0u64, message: "invalid tunnel URL" }
         }
         assert FakeNetCtrl.call_count() == 8u64
+    }
+}
+
+test "run_keepalive completes healthy run with configured sleeps and zero republish calls" {
+    provide { std.sys.Env.Test, FakeTunnelNet } {
+        clear_tunnel_env()
+        std.sys.Env.Test.set("LOCAL_PORT", "8080")
+        std.sys.Env.Test.set("TUNNEL_KEEPALIVE_ITERATIONS", "3")
+        std.sys.Env.Test.set("TUNNEL_KEEPALIVE_INTERVAL_S", "1770")
+        std.sys.Env.Test.set("TUNNEL_DEAD_THRESHOLD", "3")
+        let cfg: TunnelConfig = load_config()
+        let out: KeepaliveOutcome = run_keepalive(cfg, "https://steady.trycloudflare.com")
+        assert out == .Completed { iterations: 3u64, exit_code: 0u8 }
+        assert FakeNetCtrl.sleep_count() == 3u64
+        for i in 0..3u64 {
+            assert FakeNetCtrl.sleep_at(i) == 1770u64
+        }
+        assert FakeNetCtrl.call_count() == 6u64
+        for i in 0..6u64 {
+            let req: TunnelHttpRequest = FakeNetCtrl.call_at(i)
+            assert req.method == "GET"
+            assert !req.url.contains("/api/v1/tunnel-url")
+        }
+        assert FakeNetCtrl.call_at(0u64).url == "http://127.0.0.1:8080/health"
+        assert FakeNetCtrl.call_at(1u64).url == "https://steady.trycloudflare.com/health"
+    }
+}
+
+test "run_keepalive resets streak on recovery and exits early at dead threshold" {
+    provide { std.sys.Env.Test, FakeTunnelNet } {
+        clear_tunnel_env()
+        std.sys.Env.Test.set("TUNNEL_KEEPALIVE_ITERATIONS", "5")
+        std.sys.Env.Test.set("TUNNEL_KEEPALIVE_INTERVAL_S", "60")
+        std.sys.Env.Test.set("TUNNEL_DEAD_THRESHOLD", "2")
+        let cfg: TunnelConfig = load_config()
+
+        // iter 1: local fail (dead=1); iter 2: both ok (dead=0);
+        // iter 3: local ok, public fail (dead=1); iter 4: local fail (dead=2 -> exit)
+        FakeNetCtrl.push_reply(TunnelHttpReply.Status { code: 503u16 })
+        FakeNetCtrl.push_reply(TunnelHttpReply.Status { code: 200u16 })
+        FakeNetCtrl.push_reply(TunnelHttpReply.Status { code: 200u16 })
+        FakeNetCtrl.push_reply(TunnelHttpReply.Status { code: 200u16 })
+        FakeNetCtrl.push_reply(TunnelHttpReply.TransportError { message: "edge timeout" })
+        FakeNetCtrl.push_reply(TunnelHttpReply.Status { code: 500u16 })
+        let out: KeepaliveOutcome = run_keepalive(cfg, "https://flaky.trycloudflare.com")
+        assert out == .SessionDead { iteration: 4u64, consecutive_dead: 2u64, exit_code: 1u8 }
+        assert FakeNetCtrl.sleep_count() == 4u64
+        assert FakeNetCtrl.call_count() == 6u64
+        // iter 1 short-circuited after local failure so iter 2 starts at call 1
+        assert FakeNetCtrl.call_at(1u64).url == "http://127.0.0.1:8080/health"
+    }
+}
+
+test "run_keepalive rejects invalid tunnel URL without sleeping or probing" {
+    provide { std.sys.Env.Test, FakeTunnelNet } {
+        clear_tunnel_env()
+        let cfg: TunnelConfig = load_config()
+        assert run_keepalive(cfg, "https://evil.example") == .InvalidUrl { exit_code: 2u8 }
+        assert FakeNetCtrl.sleep_count() == 0u64
+        assert FakeNetCtrl.call_count() == 0u64
     }
 }
