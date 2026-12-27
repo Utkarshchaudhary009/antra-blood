@@ -58,8 +58,8 @@ pub fn run(args: Vec<str>) -> u8 needs { std.sys.Stdio } {
         return write_stdout(usage(), 0u8, 1u8)
     }
     if command == "tunnel" {
-        std.sys.Stdio.eprintln("antra: tunnel is not implemented yet")
-        return 1u8
+        std.sys.Stdio.eprintln("antra: missing required env: TUNNEL_UPDATE_TOKEN (set TUNNEL_UPDATE_TOKEN to publish the tunnel URL)")
+        return 2u8
     }
     std.sys.Stdio.eprintln("antra: unknown command '${command}'")
     std.sys.Stdio.eprintln(usage())
@@ -121,9 +121,22 @@ pub fn serve_command(args: Vec<str>) -> u8 needs { std.sys.Env, std.sys.Stdio, s
     serve_port(resolve_port(args))
 }
 
+pub fn tunnel_command() -> u8 needs { std.sys.Env, std.sys.Stdio, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.Dns, std.sys.TlsRoots, std.sys.Fs, std.sys.Process } {
+    let cfg: antra.tunnel.TunnelConfig = antra.tunnel.load_config()
+    provide {
+        http.DnsLookup,
+        http.ClientFetch(antra.tunnel.tunnel_client_config()),
+        antra.tunnel.LiveTunnelHttp,
+        antra.tunnel.LiveTunnelSleep,
+    } {
+        antra.tunnel.run_tunnel_session(cfg)
+    }
+}
+
 pub fn main() -> u8 needs { std.sys.Host } {
     let args: Vec<str> = std.os.args()
     if args.len() > 0u64 && args[0u64] == "serve" { return serve_command(args) }
+    if args.len() > 0u64 && args[0u64] == "tunnel" { return tunnel_command() }
     run(args)
 }
 
@@ -232,11 +245,16 @@ test "trailing --port without a value is a usage error" {
     }
 }
 
-test "tunnel reports unavailable and exits one" {
-    provide { std.sys.Env.Test, std.sys.Stdio.Capture } {
-        std.sys.Stdio.CaptureControl.clear_stderr()
-        assert run(one_arg("tunnel")) == 1u8
-        assert std.sys.Stdio.CaptureControl.stderr_text()? == "antra: tunnel is not implemented yet\n"
+test "tunnel missing required env exits two with actionable message" {
+    provide { std.sys.Host } {
+        provide { std.sys.Env.Test, std.sys.Stdio.Capture } {
+            std.sys.Env.Test.unset("TUNNEL_UPDATE_TOKEN")
+            std.sys.Stdio.CaptureControl.clear_stderr()
+            assert tunnel_command() == 2u8
+            let err: str = std.sys.Stdio.CaptureControl.stderr_text()?
+            assert err.contains("TUNNEL_UPDATE_TOKEN")
+            assert err.contains("missing required env")
+        }
     }
 }
 
