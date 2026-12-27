@@ -843,6 +843,21 @@ pub fn start_cloudflared_once(cfg: TunnelConfig) -> Result<CloudflaredHandle, st
     }
 }
 
+priv fn child_exited(mut handle: CloudflaredHandle) -> bool needs { std.sys.Process } {
+    let waited: Result<Option<std.sys.Exit>, std.sys.IoError> = try {
+        .Ok(handle.child.wait_within(0u64)?)
+    } catch {
+        err => {
+            let _ = err
+            .Ok(.None)
+        },
+    }
+    match waited {
+        .Ok(.Some(_)) => true,
+        _ => false,
+    }
+}
+
 pub fn start_cloudflared_with_url(
     cfg: TunnelConfig,
 ) -> TunnelStartOutcome needs { std.sys.Fs, std.sys.Process, TunnelSleep } {
@@ -872,6 +887,18 @@ pub fn start_cloudflared_with_url(
                     }
                     if is_cloudflared_throttled(log) {
                         throttled = true
+                        break
+                    }
+                    if child_exited(mut handle) {
+                        let final_log: str = read_log_bounded(handle.log_path, MAX_CLOUDFLARED_LOG_BYTES)
+                        match extract_tunnel_url(final_log) {
+                            .Some(url) => found_url = .Some(url),
+                            .None => {
+                                if is_cloudflared_throttled(final_log) {
+                                    throttled = true
+                                }
+                            },
+                        }
                         break
                     }
                     if poll < poll_limit {
@@ -1748,5 +1775,57 @@ test "cloudflared lifecycle detects 429 throttle, retries, and cleans up failed 
         let pid_text: str = std.sys.Fs.read_text(pid_path)?.trim()
         let pid: u64 = std.text.parse_u64(pid_text)?
         assert !pid_is_alive(pid)
+    }
+}
+
+test "cloudflared lifecycle stops polling early when child exits before emitting URL" {
+    provide { std.sys.Host, BriefSleep } {
+        let td = std.r#test.TempDir.with_prefix("antra-cf-exit-")?
+        defer td.close_quiet()
+        let script: str = "${td.path()}/fake-cloudflared-exit"
+        let log_path: str = "${td.path()}/cloudflared.log"
+        std.sys.write_text(script, "#!/bin/sh\nexit 1\n")?
+        make_executable(script)?
+
+        let cfg: TunnelConfig = TunnelConfig {
+            api_base: "https://api.example.test",
+            slot: "afterlife",
+            tunnel_update_token: "",
+            github_token: "",
+            github_repository: "",
+            workflow: "afterlife-tunnel.yml",
+            ref_name: "main",
+            run_id: "",
+            local_port: 8765u16,
+            cloudflared_path: script,
+            cloudflared_log: log_path,
+            url_file: "${td.path()}/url.txt",
+            start_attempts: 1u64,
+            url_poll_attempts: 40u64,
+            url_poll_interval_secs: 1u64,
+            backoff_base_secs: 1u64,
+            local_poll_attempts: 1u64,
+            local_poll_interval_secs: 1u64,
+            verify_attempts: 1u64,
+            verify_interval_secs: 1u64,
+            keepalive_iterations: 1u64,
+            keepalive_interval_secs: 1u64,
+            dead_threshold: 1u64,
+            publish_max_retries: 1u64,
+            request_timeout_secs: 5u64,
+        }
+
+        let failed: TunnelStartOutcome = start_cloudflared_with_url(cfg)
+        match failed {
+            .Failed { attempts, throttled, .. } => {
+                assert attempts == 1u64
+                assert !throttled
+            },
+            .Started { handle, .. } => {
+                let _ = stop_cloudflared(move handle)
+                assert false
+            },
+        }
+        assert FakeNetCtrl.sleep_count() < 10u64
     }
 }
