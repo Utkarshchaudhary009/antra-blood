@@ -537,9 +537,29 @@ pub fn wait_for_local_ready(cfg: TunnelConfig) -> ProbeOutcome needs { TunnelHtt
     poll_health(cfg, local_health_url(cfg), cfg.local_poll_attempts, cfg.local_poll_interval_secs)
 }
 
+priv fn normalize_tunnel_root(raw: str) -> Option<str> {
+    let trimmed: str = strip_trailing_slashes(raw.trim())
+    if trimmed.len() == 0u64 {
+        return .None
+    }
+    let root: str = match extract_tunnel_url(trimmed) {
+        .Some(value) => value,
+        .None => return .None,
+    }
+    let lower: str = std.text.ascii_lower_str(trimmed)
+    if lower == root || lower == "${root}/health" {
+        .Some(root)
+    } else {
+        .None
+    }
+}
+
 pub fn verify_tunnel_url(cfg: TunnelConfig, tunnel_url: str) -> ProbeOutcome needs { TunnelHttp, TunnelSleep } {
-    let base: str = strip_trailing_slashes(tunnel_url.trim())
-    poll_health(cfg, "${base}/health", cfg.verify_attempts, cfg.verify_interval_secs)
+    let root: str = match normalize_tunnel_root(tunnel_url) {
+        .Some(value) => value,
+        .None => return .NotReady { last_status: 0u16, attempts: 0u64, message: "invalid tunnel URL" },
+    }
+    poll_health(cfg, "${root}/health", cfg.verify_attempts, cfg.verify_interval_secs)
 }
 
 priv fn clear_tunnel_env() needs { std.sys.Env.TestControl } {
@@ -1036,27 +1056,41 @@ test "verify_tunnel_url handles timeout exhaustion, terminal non-2xx, and redact
         std.sys.Env.Test.set("TUNNEL_VERIFY_INTERVAL_S", "5")
         let cfg: TunnelConfig = load_config()
 
+        FakeNetCtrl.push_reply(TunnelHttpReply.Status { code: 200u16 })
+        assert verify_tunnel_url(cfg, "https://ok.trycloudflare.com") == .Ready { status: 200u16, attempts: 1u64 }
+        assert FakeNetCtrl.call_count() == 1u64
+        assert FakeNetCtrl.sleep_count() == 0u64
+        assert FakeNetCtrl.call_at(0u64).url == "https://ok.trycloudflare.com/health"
+
         FakeNetCtrl.push_reply(TunnelHttpReply.Status { code: 502u16 })
         FakeNetCtrl.push_reply(TunnelHttpReply.Status { code: 503u16 })
         FakeNetCtrl.push_reply(TunnelHttpReply.Status { code: 530u16 })
         let exhausted: ProbeOutcome = verify_tunnel_url(cfg, "https://slow.trycloudflare.com/")
         assert exhausted == .NotReady { last_status: 530u16, attempts: 3u64, message: "health probe failed with HTTP 530" }
-        assert FakeNetCtrl.call_count() == 3u64
+        assert FakeNetCtrl.call_count() == 4u64
         assert FakeNetCtrl.sleep_count() == 2u64
-        assert FakeNetCtrl.call_at(0u64).url == "https://slow.trycloudflare.com/health"
+        assert FakeNetCtrl.call_at(1u64).url == "https://slow.trycloudflare.com/health"
         assert FakeNetCtrl.sleep_at(0u64) == 5u64
         assert FakeNetCtrl.sleep_at(1u64) == 5u64
 
         FakeNetCtrl.push_reply(TunnelHttpReply.Status { code: 404u16 })
-        let term: ProbeOutcome = verify_tunnel_url(cfg, "https://missing.trycloudflare.com")
+        let term: ProbeOutcome = verify_tunnel_url(cfg, "https://missing.trycloudflare.com/health/")
         assert term == .NotReady { last_status: 404u16, attempts: 1u64, message: "health probe rejected with HTTP 404" }
-        assert FakeNetCtrl.call_count() == 4u64
+        assert FakeNetCtrl.call_count() == 5u64
         assert FakeNetCtrl.sleep_count() == 2u64
+        assert FakeNetCtrl.call_at(4u64).url == "https://missing.trycloudflare.com/health"
 
         FakeNetCtrl.push_reply(TunnelHttpReply.TransportError { message: "err ${secret}" })
         FakeNetCtrl.push_reply(TunnelHttpReply.TransportError { message: "err ${secret}" })
         FakeNetCtrl.push_reply(TunnelHttpReply.TransportError { message: "err ${secret}" })
         let err: ProbeOutcome = verify_tunnel_url(cfg, "https://err.trycloudflare.com")
         assert err == .NotReady { last_status: 0u16, attempts: 3u64, message: "err [redacted]" }
+        assert FakeNetCtrl.call_count() == 8u64
+        assert FakeNetCtrl.call_at(7u64).url == "https://err.trycloudflare.com/health"
+
+        for bad in ["", "   ", "http://bad.trycloudflare.com", "https://host/tunnel?token=x", "https://evil.example"] {
+            assert verify_tunnel_url(cfg, bad) == .NotReady { last_status: 0u16, attempts: 0u64, message: "invalid tunnel URL" }
+        }
+        assert FakeNetCtrl.call_count() == 8u64
     }
 }
