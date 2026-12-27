@@ -1070,7 +1070,7 @@ priv fn validate_file_feature_request(body: [u8], kind: FileFeatureKind) fails {
     }
 }
 
-priv fn file_feature_unavailable(request_id: str, key: str) -> http.Response {
+priv fn feature_unavailable_response(request_id: str, key: str) -> http.Response {
     error_response_with_id(
         antra.errors.feature_unavailable(antra.features.unavailable_reason(key)),
         request_id,
@@ -1084,7 +1084,7 @@ priv fn handle_file_analyze(req: http.Request, request_id: str) -> http.Response
     } catch {
         error => return error_response_with_id(error, request_id),
     }
-    file_feature_unavailable(request_id, "files")
+    feature_unavailable_response(request_id, "files")
 }
 
 priv fn handle_file_lyrics(req: http.Request, request_id: str) -> http.Response {
@@ -1094,7 +1094,7 @@ priv fn handle_file_lyrics(req: http.Request, request_id: str) -> http.Response 
     } catch {
         error => return error_response_with_id(error, request_id),
     }
-    file_feature_unavailable(request_id, "lyrics")
+    feature_unavailable_response(request_id, "lyrics")
 }
 
 priv fn handle_file_tag(
@@ -1114,7 +1114,7 @@ priv fn handle_file_tag(
             request_id,
         )
     }
-    file_feature_unavailable(request_id, "tagger")
+    feature_unavailable_response(request_id, "tagger")
 }
 
 priv fn handle_file_inspect(
@@ -1181,6 +1181,11 @@ layer AntraApp: http.App needs { std.sys.Env, std.sys.Clock, std.sys.Fs } {
         b.add(.Post, "/api/v1/files/analyze", 19u32)?
         b.add(.Post, "/api/v1/files/lyrics", 20u32)?
         b.add(.Post, "/api/v1/files/tag", 21u32)?
+        b.add(.Get, "/api/v1/search", 22u32)?
+        b.add(.Get, "/api/v1/artists/search", 23u32)?
+        b.add(.Get, "/api/v1/discography", 24u32)?
+        b.add(.Get, "/api/v1/discovery", 25u32)?
+        b.add(.Get, "/api/v1/discovery/genres", 26u32)?
     }
 
     fn handle(mut req: http.Request) -> http.Response {
@@ -1238,6 +1243,9 @@ layer AntraApp: http.App needs { std.sys.Env, std.sys.Clock, std.sys.Fs } {
             19u32 => handle_file_analyze(req, request_id),
             20u32 => handle_file_lyrics(req, request_id),
             21u32 => handle_file_tag(req, settings, request_id),
+            22u32 | 23u32 => feature_unavailable_response(request_id, "search"),
+            24u32 => feature_unavailable_response(request_id, "discography"),
+            25u32 | 26u32 => feature_unavailable_response(request_id, "discovery"),
             _ => error_response_with_id(antra.errors.not_found("route not found"), request_id),
         }
         response_with_context(req, move response, request_id, cors)
@@ -2205,6 +2213,54 @@ test "tag stub validates requests and gates disabled writes before feature unava
         let with_prov: http.Response = app_call(.Post, "/api/v1/files/tag", "Content-Type: application/json\r\nX-Request-ID: ft-provenance\r\n", "{\"path\":\"a.flac\",\"track\":{},\"provenance\":true,\"ignored\":true}")
         assert with_prov.status == 503u16
         assert response_text(with_prov) == "{\"error\":{\"code\":\"feature_unavailable\",\"message\":\"${unported}\",\"details\":null},\"request_id\":\"ft-provenance\"}"
+    }
+}
+
+priv struct CatalogRouteCase {
+    target: str
+    request_id: str
+}
+
+test "catalog routes return exact feature unavailable envelopes" {
+    provide { std.sys.Env.Test, std.sys.Clock.Fixed, std.sys.MemFs, AntraApp } {
+        std.sys.Env.Test.set("ANTRA_ENGINE_PATH", "/missing-engine")
+        std.sys.Env.Test.set("ANTRA_API_RATE_LIMIT", "30")
+        let reason: str = "feature is not yet ported to the Blood-native engine"
+        let cases: [CatalogRouteCase; 5] = [
+            CatalogRouteCase { target: "/api/v1/search?q=hello&kind=song&source=apple&limit=5", request_id: "cat-search" },
+            CatalogRouteCase { target: "/api/v1/artists/search?q=artist&source=spotify", request_id: "cat-artists" },
+            CatalogRouteCase { target: "/api/v1/discography?artist_url=http%3A%2F%2F127.0.0.1%3A9%2Fnot-a-real-host", request_id: "cat-disc" },
+            CatalogRouteCase { target: "/api/v1/discovery?source=apple&storefront=us&genre_id=1", request_id: "cat-discovery" },
+            CatalogRouteCase { target: "/api/v1/discovery/genres?source=spotify&storefront=gb", request_id: "cat-genres" },
+        ]
+        for c in cases {
+            let resp: http.Response = app_call(.Get, c.target, "X-Request-ID: ${c.request_id}\r\n")
+            assert resp.status == 503u16
+            assert_error_headers(resp, c.request_id)
+            let body: str = response_text(resp)
+            assert body == "{\"error\":{\"code\":\"feature_unavailable\",\"message\":\"${reason}\",\"details\":null},\"request_id\":\"${c.request_id}\"}"
+            assert !body.contains("127.0.0.1")
+        }
+        let missing_query: http.Response = app_call(.Get, "/api/v1/search", "X-Request-ID: cat-empty\r\n")
+        assert missing_query.status == 503u16
+        assert_error_headers(missing_query, "cat-empty")
+        assert response_text(missing_query) == "{\"error\":{\"code\":\"feature_unavailable\",\"message\":\"${reason}\",\"details\":null},\"request_id\":\"cat-empty\"}"
+    }
+}
+
+test "catalog stubs respect rate limits and echo request ids" {
+    provide { std.sys.Env.Test, std.sys.Clock.Fixed, std.sys.MemFs, AntraApp } {
+        std.sys.Env.Test.set("ANTRA_ENGINE_PATH", "/missing-engine")
+        std.sys.Env.Test.set("ANTRA_API_RATE_LIMIT", "1")
+        let reason: str = "feature is not yet ported to the Blood-native engine"
+        let first: http.Response = app_call(.Get, "/api/v1/search?q=hello", "X-Request-ID: cat-rl-1\r\n")
+        assert first.status == 503u16
+        assert_error_headers(first, "cat-rl-1")
+        assert response_text(first) == "{\"error\":{\"code\":\"feature_unavailable\",\"message\":\"${reason}\",\"details\":null},\"request_id\":\"cat-rl-1\"}"
+        let limited: http.Response = app_call(.Get, "/api/v1/discovery?source=apple&storefront=us", "X-Request-ID: cat-rl-2\r\n")
+        assert limited.status == 429u16
+        assert_error_headers(limited, "cat-rl-2")
+        assert response_text(limited) == "{\"error\":{\"code\":\"rate_limited\",\"message\":\"rate limit exceeded (1/min)\",\"details\":{\"retry_after_seconds\":60}},\"request_id\":\"cat-rl-2\"}"
     }
 }
 
