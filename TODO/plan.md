@@ -408,7 +408,7 @@ Mandatory gate for every phase PR:
   - Verify: tests for `status 429`, `status code: 429`, non-429 errors, and backoff delay sequence
     with injected clock/configuration.
 
-- [ ] P49: Slot publisher.
+- [x] P49: Slot publisher.
   - Scope: publish tunnel URL once to `POST {api_base}/api/v1/tunnel-url` for configured slot with
     auth header; skip when token absent; retry/backoff on throttle; never republish on keepalive.
     Files: `src/tunnel.blood`.

@@ -349,6 +349,121 @@ pub fn next_retry_at_ns(now_ns: u64, cfg: TunnelConfig, attempt: u64) -> u64 {
     now_ns + delta
 }
 
+@derive(std.Eq)
+pub struct TunnelHttpRequest {
+    pub method: str
+    pub url: str
+    pub auth_bearer: str
+    pub accept: str
+    pub content_type: str
+    pub body: str
+    pub timeout_secs: u64
+}
+
+@derive(std.Eq)
+pub enum TunnelHttpReply {
+    Status { code: u16 }
+    TransportError { message: str }
+}
+
+pub service TunnelHttp {
+    fn send(req: TunnelHttpRequest) -> TunnelHttpReply;
+}
+
+pub service TunnelSleep {
+    fn sleep_secs(secs: u64);
+}
+
+@derive(std.Eq, std.Show)
+pub enum PublishOutcome {
+    Published { status: u16, attempts: u64 }
+    AlreadyPublished
+    SkippedNoToken
+    Failed { last_status: u16, attempts: u64, message: str }
+}
+
+pub struct PublishOnceState {
+    pub published: bool = false
+}
+
+priv fn build_publish_body(cfg: TunnelConfig, tunnel_url: str) -> str {
+    let o: std.json.ObjectBuilder = antra.jsonutil.obj()
+    antra.jsonutil.put_str(mut o, "name", cfg.slot)
+    antra.jsonutil.put_str(mut o, "url", tunnel_url)
+    antra.jsonutil.put_str(mut o, "runId", cfg.run_id)
+    antra.jsonutil.encode(antra.jsonutil.finish(move o))
+}
+
+pub fn publish_slot_once(
+    cfg: TunnelConfig,
+    tunnel_url: str,
+    mut state: PublishOnceState,
+) -> PublishOutcome needs { TunnelHttp, TunnelSleep } {
+    if state.published {
+        return .AlreadyPublished
+    }
+    if cfg.tunnel_update_token.len() == 0u64 {
+        return .SkippedNoToken
+    }
+    let max_attempts: u64 = 1u64 + cfg.publish_max_retries
+    let body: str = build_publish_body(cfg, tunnel_url)
+    let target_url: str = "${cfg.api_base}/api/v1/tunnel-url"
+    let attempt: u64 = 1u64
+    while attempt <= max_attempts {
+        let req: TunnelHttpRequest = TunnelHttpRequest {
+            method: "POST",
+            url: target_url.clone(),
+            auth_bearer: cfg.tunnel_update_token.clone(),
+            accept: "application/json",
+            content_type: "application/json",
+            body: body.clone(),
+            timeout_secs: cfg.request_timeout_secs,
+        }
+        let reply: TunnelHttpReply = TunnelHttp.send(req)
+        match reply {
+            .Status { code } => {
+                match classify_publish_status(code) {
+                    .Ok => {
+                        state.published = true
+                        return .Published { status: code, attempts: attempt }
+                    },
+                    .Retryable => {
+                        if attempt < max_attempts {
+                            TunnelSleep.sleep_secs(backoff_delay_secs(cfg, attempt))
+                        } else {
+                            return .Failed {
+                                last_status: code,
+                                attempts: attempt,
+                                message: "publish failed with HTTP ${code}",
+                            }
+                        }
+                    },
+                    .Terminal => {
+                        return .Failed {
+                            last_status: code,
+                            attempts: attempt,
+                            message: "publish rejected with HTTP ${code}",
+                        }
+                    },
+                }
+            },
+            .TransportError { message } => {
+                if attempt < max_attempts {
+                    TunnelSleep.sleep_secs(backoff_delay_secs(cfg, attempt))
+                } else {
+                    return .Failed {
+                        last_status: 0u16,
+                        attempts: attempt,
+                        message: redact_secrets(message, cfg),
+                    }
+                }
+            },
+        }
+        attempt += 1u64
+    }
+    .Failed { last_status: 0u16, attempts: max_attempts, message: "publish exhausted retries" }
+}
+
 priv fn clear_tunnel_env() needs { std.sys.Env.TestControl } {
     for name in [
         "API_BASE",
@@ -641,5 +756,167 @@ test "backoff delay sequence and injected-clock retry timestamps follow config" 
         let max_u64: u64 = 18_446_744_073_709_551_615u64
         assert backoff_delay_secs(fast, max_u64) == max_u64
         assert next_retry_at_ns(max_u64 - 1u64, fast, 1u64) == max_u64
+    }
+}
+
+priv struct FakeNetState {
+    calls: Vec<TunnelHttpRequest> = Vec.new()
+    replies: Vec<TunnelHttpReply> = Vec.new()
+    sleeps: Vec<u64> = Vec.new()
+    cursor: u64 = 0u64
+}
+
+priv service FakeNetCtrl {
+    fn push_reply(move reply: TunnelHttpReply);
+    fn call_count() -> u64;
+    fn call_at(idx: u64) -> TunnelHttpRequest;
+    fn sleep_count() -> u64;
+    fn sleep_at(idx: u64) -> u64;
+}
+
+priv layer FakeTunnelNet: TunnelHttp, TunnelSleep, FakeNetCtrl {
+    let state: std.sync.Shared<std.sync.Mutex<FakeNetState>> =
+        std.sync.Shared.new_mutex<FakeNetState>(FakeNetState {})
+
+    fn send(req: TunnelHttpRequest) -> TunnelHttpReply {
+        std.sync.Shared.with_mutex<FakeNetState, TunnelHttpReply>(state, |mut st: FakeNetState| -> TunnelHttpReply {
+            st.calls.push(req.clone())
+            if st.cursor < st.replies.len() {
+                let r: TunnelHttpReply = st.replies[st.cursor].clone()
+                st.cursor += 1u64
+                r
+            } else {
+                TunnelHttpReply.Status { code: 200u16 }
+            }
+        })
+    }
+
+    fn sleep_secs(secs: u64) {
+        std.sync.Shared.with_mutex<FakeNetState, ()>(state, |mut st: FakeNetState| {
+            st.sleeps.push(secs)
+        })
+    }
+
+    fn push_reply(move reply: TunnelHttpReply) {
+        std.sync.Shared.with_mutex<FakeNetState, ()>(state, |mut st: FakeNetState| {
+            st.replies.push(move reply)
+        })
+    }
+
+    fn call_count() -> u64 {
+        std.sync.Shared.with_mutex<FakeNetState, u64>(state, |mut st: FakeNetState| -> u64 {
+            st.calls.len()
+        })
+    }
+
+    fn call_at(idx: u64) -> TunnelHttpRequest {
+        std.sync.Shared.with_mutex<FakeNetState, TunnelHttpRequest>(state, |mut st: FakeNetState| -> TunnelHttpRequest {
+            st.calls[idx].clone()
+        })
+    }
+
+    fn sleep_count() -> u64 {
+        std.sync.Shared.with_mutex<FakeNetState, u64>(state, |mut st: FakeNetState| -> u64 {
+            st.sleeps.len()
+        })
+    }
+
+    fn sleep_at(idx: u64) -> u64 {
+        std.sync.Shared.with_mutex<FakeNetState, u64>(state, |mut st: FakeNetState| -> u64 {
+            st.sleeps[idx]
+        })
+    }
+}
+
+test "publish_slot_once sends expected request and publishes only once" {
+    provide { std.sys.Env.Test, FakeTunnelNet } {
+        clear_tunnel_env()
+        std.sys.Env.Test.set("API_BASE", "https://api.example.test/")
+        std.sys.Env.Test.set("TUNNEL_SLOT", "afterlife")
+        std.sys.Env.Test.set("TUNNEL_UPDATE_TOKEN", "SENTINEL-PUB-49")
+        std.sys.Env.Test.set("GITHUB_RUN_ID", "4242")
+        let cfg: TunnelConfig = load_config()
+        FakeNetCtrl.push_reply(TunnelHttpReply.Status { code: 201u16 })
+        let state: PublishOnceState = PublishOnceState {}
+
+        let first: PublishOutcome = publish_slot_once(cfg, "https://cool.trycloudflare.com", mut state)
+        assert first == .Published { status: 201u16, attempts: 1u64 }
+        assert state.published
+        assert FakeNetCtrl.call_count() == 1u64
+        let req: TunnelHttpRequest = FakeNetCtrl.call_at(0u64)
+        assert req.method == "POST"
+        assert req.url == "https://api.example.test/api/v1/tunnel-url"
+        assert req.auth_bearer == "SENTINEL-PUB-49"
+        assert req.content_type == "application/json"
+        assert req.body == "{\"name\":\"afterlife\",\"url\":\"https://cool.trycloudflare.com\",\"runId\":\"4242\"}"
+        assert req.timeout_secs == 30u64
+
+        let second: PublishOutcome = publish_slot_once(cfg, "https://cool.trycloudflare.com", mut state)
+        assert second == .AlreadyPublished
+        assert FakeNetCtrl.call_count() == 1u64
+        assert FakeNetCtrl.sleep_count() == 0u64
+    }
+}
+
+test "publish_slot_once skips without token and retries 429 with backoff" {
+    provide { std.sys.Env.Test, FakeTunnelNet } {
+        clear_tunnel_env()
+        let no_tok: TunnelConfig = load_config()
+        let state_skip: PublishOnceState = PublishOnceState {}
+        assert publish_slot_once(no_tok, "https://cool.trycloudflare.com", mut state_skip) == .SkippedNoToken
+        assert FakeNetCtrl.call_count() == 0u64
+        assert !state_skip.published
+
+        std.sys.Env.Test.set("TUNNEL_UPDATE_TOKEN", "SENTINEL-RETRY-49")
+        std.sys.Env.Test.set("TUNNEL_BACKOFF_BASE_S", "5")
+        std.sys.Env.Test.set("TUNNEL_PUBLISH_MAX_RETRIES", "2")
+        let cfg: TunnelConfig = load_config()
+        FakeNetCtrl.push_reply(TunnelHttpReply.Status { code: 429u16 })
+        FakeNetCtrl.push_reply(TunnelHttpReply.Status { code: 429u16 })
+        FakeNetCtrl.push_reply(TunnelHttpReply.Status { code: 200u16 })
+        let state_retry: PublishOnceState = PublishOnceState {}
+        let out: PublishOutcome = publish_slot_once(cfg, "https://retry.trycloudflare.com", mut state_retry)
+        assert out == .Published { status: 200u16, attempts: 3u64 }
+        assert state_retry.published
+        assert FakeNetCtrl.call_count() == 3u64
+        assert FakeNetCtrl.sleep_count() == 2u64
+        assert FakeNetCtrl.sleep_at(0u64) == 5u64
+        assert FakeNetCtrl.sleep_at(1u64) == 10u64
+    }
+}
+
+test "publish_slot_once stops on terminal status and redacts transport errors" {
+    provide { std.sys.Env.Test, FakeTunnelNet } {
+        clear_tunnel_env()
+        let secret: str = "SENTINEL-FAIL-49"
+        std.sys.Env.Test.set("TUNNEL_UPDATE_TOKEN", secret)
+        std.sys.Env.Test.set("TUNNEL_PUBLISH_MAX_RETRIES", "2")
+        let cfg: TunnelConfig = load_config()
+
+        FakeNetCtrl.push_reply(TunnelHttpReply.Status { code: 401u16 })
+        let s1: PublishOnceState = PublishOnceState {}
+        let term: PublishOutcome = publish_slot_once(cfg, "https://term.trycloudflare.com", mut s1)
+        assert term == .Failed { last_status: 401u16, attempts: 1u64, message: "publish rejected with HTTP 401" }
+        assert !s1.published
+        assert FakeNetCtrl.call_count() == 1u64
+        assert FakeNetCtrl.sleep_count() == 0u64
+
+        FakeNetCtrl.push_reply(TunnelHttpReply.TransportError { message: "dial failed with ${secret}" })
+        FakeNetCtrl.push_reply(TunnelHttpReply.TransportError { message: "dial failed with ${secret}" })
+        FakeNetCtrl.push_reply(TunnelHttpReply.TransportError { message: "dial failed with ${secret}" })
+        let s2: PublishOnceState = PublishOnceState {}
+        let err: PublishOutcome = publish_slot_once(cfg, "https://err.trycloudflare.com", mut s2)
+        match err {
+            .Failed { last_status, attempts, message } => {
+                assert last_status == 0u16
+                assert attempts == 3u64
+                assert message == "dial failed with [redacted]"
+                assert !message.contains(secret)
+            },
+            _ => assert false,
+        }
+        assert FakeNetCtrl.call_count() == 4u64
+        assert FakeNetCtrl.sleep_count() == 2u64
+        assert !s2.published
     }
 }
