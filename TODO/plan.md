@@ -358,7 +358,7 @@ Mandatory gate for every phase PR:
   - Verify: unit tests assert exact key set/order, native predicates per key, and reason strings
     for unported vs partially ported (`files`) vs unknown.
 
-- [ ] P42: Feature map and flags JSON.
+- [x] P42: Feature map and flags JSON.
   - Scope: `feature_map` (`available`, plus `error` only when unavailable) and flat `feature_flags`
     serializers. Files: `src/features.blood`, `src/jsonutil.blood`.
   - Verify: exact JSON shape tests for native, unavailable, and partially ported features; ensure
