@@ -483,9 +483,11 @@ Upstream reference (`anandprtp/antra` @ `88503658` and `afterlife/app/`):
   configured (`spotify_sp_dc` Partner GraphQL, then OAuth Web API `client_id`/`client_secret`) and
   always falls back to Apple's unauthenticated iTunes Search API. Every row reports its actual
   `source` and a comparable `match_score`.
-- **Metadata** (`service.fetch_playlist_tracks`) dispatches by URL host: Apple (`music.apple.com`),
-  Amazon, Tidal/Qobuz/Deezer, YouTube Music, or Spotify (optional metadata proxy, OAuth client,
-  then public `SpotFetch`/web page fallback plus iTunes release-year fill).
+- **Metadata** (`service.fetch_playlist_tracks`) in upstream Python dispatches by URL host: Apple
+  (`music.apple.com`), Amazon, Tidal/Qobuz/Deezer, YouTube Music, or Spotify (optional metadata
+  proxy, OAuth client, then public `SpotFetch`/web page fallback plus iTunes release-year fill).
+  M9 below scopes Blood-native metadata to Apple Music/iTunes lookup and Spotify OAuth Web API
+  (leaving proxy/`SpotFetch` scraping out of M9).
 - **Download/stream** (`SourceResolver` + `afterlife/app/streaming.py`): Spotify is search and
   metadata **only** — it never serves downloadable audio. Audio is resolved through a priority
   waterfall across configured mirror/source adapters (`tidal_mirror`/`qobuz_mirror` →
@@ -516,7 +518,9 @@ Upstream reference (`anandprtp/antra` @ `88503658` and `afterlife/app/`):
   - Scope: query `https://itunes.apple.com/search` (no auth) for `song`, `album`, and `artist`
     kinds, normalize into `CatalogItem` rows with `source: "apple"`, and wire
     `GET /api/v1/search` and `GET /api/v1/artists/search` for Apple queries (plus honest fallback
-    when Spotify is unconfigured). Files: `src/catalog.blood`, `src/app.blood`, `src/features.blood`.
+    when Spotify is unconfigured). Retires the P43 503 stubs for both routes and updates the P45
+    route inventory test (14 → 12 stubs) and P43 assertions in the same PR. Files:
+    `src/catalog.blood`, `src/app.blood`, `src/features.blood`.
   - Verify: stub-client tests for song/album/artist JSON decoding, empty/malformed upstream JSON
     → 502 `upstream_error`, `limit` bounds (1..100), `match_score` ordering, and `source` reporting.
 
@@ -532,9 +536,11 @@ Upstream reference (`anandprtp/antra` @ `88503658` and `afterlife/app/`):
 
 - [ ] P62: Track metadata resolver (Apple & Spotify URLs).
   - Scope: URL host router supporting Apple Music/iTunes lookup (`music.apple.com`) and Spotify
-    track/album/playlist URLs (OAuth Web API when configured, honest 503/502 when unconfigured or
-    unavailable), iTunes release-year fill for missing years, and normalized `MetadataResponse`
-    wired to `GET /api/v1/track/metadata`. Files: `src/catalog.blood`, `src/app.blood`.
+    track/album/playlist URLs via OAuth Web API when configured; when Spotify credentials are unset,
+    return truthful 503 `feature_unavailable` (metadata proxy and `SpotFetch`/web-page scraping are
+    explicitly out of M9 scope). Include iTunes release-year fill for missing years, normalize to
+    `MetadataResponse`, retire P44's `/api/v1/track/metadata` stub, and update the P45 route
+    inventory test (12 → 11 stubs). Files: `src/catalog.blood`, `src/app.blood`.
   - Verify: stub-client tests for Apple single/album lookup, Spotify track/album/playlist
     normalization, missing-year iTunes fill, unsupported host 400 `bad_request`, and missing Spotify
     creds returning a truthful error envelope.
@@ -551,14 +557,18 @@ Upstream reference (`anandprtp/antra` @ `88503658` and `afterlife/app/`):
 
 - [ ] P64: Stream target builder and `/api/v1/track/download` relay.
   - Scope: map resolved `(TrackMetadata, adapter, result)` to a validated upstream
-    `GET {base}/api/stream/{id}` target (strict mirror host allowlist, no SSRF, only
-    `X-API-Key`/`User-Agent`/`Accept` sent upstream), forward `Range` and safe response headers
-    (`Accept-Ranges`, `Content-Length`, `Content-Range`, `ETag`, `Last-Modified`, `Cache-Control`),
-    sanitize `Content-Disposition` filename, and wire `GET /api/v1/track/download`. Files:
-    `src/resolver.blood`, `src/app.blood`.
-  - Verify: stub-client tests for 200/206 relay headers, filename sanitization, stripped cookies/
-    caller headers, host-allowlist rejection on crafted mirror URLs, and 502/503 truthful errors
-    when no mirror is configured or all fail.
+    `GET {base}/api/stream/{id}` target gated by P63's `can_stream_source(source, format)` matrix
+    (strict mirror host allowlist, no SSRF, only `X-API-Key`/`User-Agent`/`Accept` sent upstream).
+    Wire `GET /api/v1/track/download` with the `stream` query flag (`true` relays 200/206 bytes
+    with `Range` and safe headers `Accept-Ranges`, `Content-Length`, `Content-Range`, `ETag`,
+    `Last-Modified`, `Cache-Control`, plus sanitized `Content-Disposition`; `stream=false` or any
+    non-relayable source/format returns truthful 503 `feature_unavailable` until local `ffmpeg`
+    transcoding/tagging is ported). Retire P44's `/api/v1/track/download` stub and update the P45
+    route inventory test (11 → 10 stubs). Files: `src/resolver.blood`, `src/app.blood`.
+  - Verify: stub-client tests for `stream=true` 200/206 relay headers, filename sanitization,
+    stripped cookies/caller headers, host-allowlist rejection on crafted mirror URLs, non-relayable
+    source/format and `stream=false` returning truthful 503, and 502/503 when no mirror is
+    configured or all fail.
 
 - [ ] P65: CLI commands for search, metadata, and download.
   - Scope: add `antra search <query>`, `antra metadata <url>`, and `antra download <url>`
@@ -569,9 +579,10 @@ Upstream reference (`anandprtp/antra` @ `88503658` and `afterlife/app/`):
     overwrite/traversal surprises), missing-argument exit 2, and unconfigured-source exit 1.
 
 - [ ] P66: Live opt-in smoke test & parity update for search/metadata/download.
-  - Scope: update `src/features.blood` native flags (`search`, `metadata` truthful to what is
-    actually ported), update README parity matrix and `decisions.tsv`, and verify an opt-in
-    network smoke check against Apple iTunes public search (skipped in offline default tests).
+  - Scope: flip `native: true` on the **existing** `search` and `metadata` entries in the fixed
+    12-key `src/features.blood` registry (do not add, remove, or reorder keys; update P41/P42
+    assertions in the same PR), update README parity matrix and `decisions.tsv`, and verify an
+    opt-in network smoke check against Apple iTunes public search (skipped in offline default tests).
     Files: `src/features.blood`, `README.md`, `TODO/plan.md`, `decisions.tsv`.
   - Verify: `blood check`, `blood lint`, `blood test`, `blood build`; documented live Apple
     search probe output and explicit remaining gaps (Deezer decryption, YouTube/yt-dlp,
