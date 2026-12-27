@@ -936,6 +936,186 @@ pub fn start_cloudflared_with_url(
     .Failed { attempts: max_attempts, throttled: last_throttled, message: last_message }
 }
 
+pub fn tunnel_client_config() -> http.ClientFetchConfig {
+    http.ClientFetchConfig { allow_http: true, allow_private_ips: true }
+}
+
+pub layer LiveTunnelHttp: TunnelHttp needs { http.Client } {
+    fn send(req: TunnelHttpRequest) -> TunnelHttpReply {
+        let base: http.ClientRequest = if req.method == "POST" {
+            http.ClientRequest.post(req.url)
+        } else {
+            http.ClientRequest.get(req.url)
+        }
+        let built: Result<http.ClientRequest, http.InvalidHeader> = try {
+            let r: http.ClientRequest = base
+            if req.auth_bearer.len() > 0u64 {
+                r = r.with_bearer(req.auth_bearer)?
+            }
+            if req.accept.len() > 0u64 {
+                r = r.with_header("Accept", req.accept)?
+            }
+            if req.content_type.len() > 0u64 {
+                r = r.with_header("Content-Type", req.content_type)?
+            }
+            if req.body.len() > 0u64 {
+                r = r.with_json_body(req.body)
+            }
+            let timeout_ms: u64 = if req.timeout_secs > 1_000_000u64 {
+                1_000_000_000u64
+            } else {
+                req.timeout_secs * 1000u64
+            }
+            r = r.with_timeout(http.ClientTimeout {
+                connect_ms: timeout_ms,
+                headers_ms: timeout_ms,
+                idle_ms: timeout_ms,
+                total_ms: timeout_ms,
+            })
+            .Ok(move r)
+        } catch {
+            err => .Err(err),
+        }
+        let client_req: http.ClientRequest = match built {
+            .Ok(value) => value,
+            .Err(_) => return .TransportError { message: "invalid HTTP header in tunnel request" },
+        }
+        let reply: Result<http.OpenedResponse, http.ClientError> = try {
+            .Ok(http.Client.open(client_req)?)
+        } catch {
+            err => .Err(err),
+        }
+        match reply {
+            .Ok(resp) => {
+                let (status, _headers, body): (u16, http.ClientHeaders, http.BodyHandle) =
+                    http.OpenedResponse.into_parts(move resp)
+                http.Client.close_body_quiet(move body)
+                .Status { code: status }
+            },
+            .Err(err) => .TransportError { message: http.ClientError.describe(err) },
+        }
+    }
+}
+
+pub layer LiveTunnelSleep: TunnelSleep needs { std.sys.Clock } {
+    fn sleep_secs(secs: u64) {
+        let clamped: i64 = if secs > 7200u64 { 7200i64 } else { secs.to_i64() }
+        if clamped > 0i64 {
+            std.sys.Clock.sleep(std.time.seconds(clamped))
+        }
+    }
+}
+
+pub fn validate_required_tunnel_env(cfg: TunnelConfig) -> Option<str> {
+    let api_lower: str = std.text.ascii_lower_str(cfg.api_base)
+    if !api_lower.starts_with("https://") || api_lower.len() <= 8u64 {
+        return .Some("API_BASE must start with https://")
+    }
+    if cfg.slot.len() == 0u64 {
+        return .Some("missing required env: TUNNEL_SLOT")
+    }
+    if cfg.url_file.len() == 0u64 {
+        return .Some("missing required env: TUNNEL_URL_FILE")
+    }
+    if cfg.tunnel_update_token.len() == 0u64 {
+        return .Some("missing required env: TUNNEL_UPDATE_TOKEN (set TUNNEL_UPDATE_TOKEN to publish the tunnel URL)")
+    }
+    .None
+}
+
+priv fn log_stdout(line: str) needs { std.sys.Stdio } {
+    let ok: bool = try {
+        std.sys.Stdio.write_out("${line}\n")?
+        true
+    } catch {
+        std.sys.IoError { .. } => false,
+    }
+    if !ok {
+        std.sys.Stdio.eprintln("antra: failed to write tunnel status output")
+    }
+}
+
+priv fn write_tunnel_url_file(path: str, url: str) -> bool needs { std.sys.Fs } {
+    try {
+        std.sys.write_text(path, url)?
+        true
+    } catch {
+        std.sys.IoError { .. } => false,
+    }
+}
+
+pub fn run_tunnel_session(
+    cfg: TunnelConfig,
+) -> u8 needs { TunnelHttp, TunnelSleep, std.sys.Fs, std.sys.Process, std.sys.Stdio } {
+    match validate_required_tunnel_env(cfg) {
+        .Some(msg) => {
+            std.sys.Stdio.eprintln("antra: ${msg}")
+            return 2u8
+        },
+        .None => (),
+    }
+    match wait_for_local_ready(cfg) {
+        .Ready { .. } => (),
+        .NotReady { message, .. } => {
+            std.sys.Stdio.eprintln("antra: local service not ready: ${redact_secrets(message, cfg)}")
+            return 1u8
+        },
+    }
+    let started: TunnelStartOutcome = start_cloudflared_with_url(cfg)
+    match started {
+        .Failed { message, .. } => {
+            std.sys.Stdio.eprintln("antra: ${redact_secrets(message, cfg)}")
+            1u8
+        },
+        .Started { url, handle, .. } => {
+            defer {
+                let _ = stop_cloudflared(move handle)
+            }
+            if !write_tunnel_url_file(cfg.url_file, url) {
+                std.sys.Stdio.eprintln("antra: failed to write tunnel URL artifact")
+                return 1u8
+            }
+            log_stdout("antra: tunnel URL ready: ${url}")
+            match verify_tunnel_url(cfg, url) {
+                .Ready { .. } => (),
+                .NotReady { message, .. } => {
+                    std.sys.Stdio.eprintln("antra: tunnel verification failed: ${redact_secrets(message, cfg)}")
+                    return 1u8
+                },
+            }
+            let pub_state: PublishOnceState = PublishOnceState {}
+            match publish_slot_once(cfg, url, mut pub_state) {
+                .Published { status, .. } => {
+                    log_stdout("antra: published tunnel URL to ${cfg.slot} (HTTP ${status})")
+                },
+                .AlreadyPublished => (),
+                .SkippedNoToken => {
+                    log_stdout("antra: skipped tunnel publish (no token)")
+                },
+                .Failed { message, .. } => {
+                    std.sys.Stdio.eprintln("antra: ${redact_secrets(message, cfg)}")
+                    return 1u8
+                },
+            }
+            match run_keepalive(cfg, url) {
+                .Completed { .. } => {
+                    let disp: DispatchOutcome = dispatch_next_run(cfg)
+                    log_stdout("antra: ${redact_secrets(dispatch_outcome_log(disp), cfg)}")
+                    0u8
+                },
+                .SessionDead { consecutive_dead, .. } => {
+                    std.sys.Stdio.eprintln("antra: tunnel session dead after ${consecutive_dead} consecutive failures")
+                    1u8
+                },
+                .InvalidUrl { exit_code } => {
+                    std.sys.Stdio.eprintln("antra: invalid tunnel URL during keepalive")
+                    exit_code
+                },
+            }
+        },
+    }
+}
+
 priv fn clear_tunnel_env() needs { std.sys.Env.TestControl } {
     for name in [
         "API_BASE",
@@ -1835,5 +2015,174 @@ test "cloudflared lifecycle stops polling early when child exits before emitting
             },
         }
         assert FakeNetCtrl.sleep_count() < 10u64
+    }
+}
+
+test "tunnel_client_config enables HTTP and private IPs only for tunnel policy" {
+    let cfg: http.ClientFetchConfig = tunnel_client_config()
+    assert cfg.allow_http
+    assert cfg.allow_private_ips
+    let default_cfg: http.ClientFetchConfig = http.ClientFetchConfig.default()
+    assert !default_cfg.allow_http
+    assert !default_cfg.allow_private_ips
+}
+
+test "validate_required_tunnel_env rejects missing token or invalid fields with actionable errors" {
+    provide { std.sys.Env.Test } {
+        clear_tunnel_env()
+        let missing_tok: TunnelConfig = load_config()
+        match validate_required_tunnel_env(missing_tok) {
+            .Some(msg) => assert msg.contains("TUNNEL_UPDATE_TOKEN"),
+            .None => assert false,
+        }
+        std.sys.Env.Test.set("TUNNEL_UPDATE_TOKEN", "SENTINEL-ENV-54")
+        assert validate_required_tunnel_env(load_config()) is .None
+
+        for bad_base in ["ftp://bad.example", "http://api.example.test", "https://"] {
+            std.sys.Env.Test.set("API_BASE", bad_base)
+            match validate_required_tunnel_env(load_config()) {
+                .Some(msg) => {
+                    assert msg.contains("API_BASE")
+                    assert msg.contains("https://")
+                },
+                .None => assert false,
+            }
+        }
+    }
+}
+
+priv layer E2eTunnelNet: TunnelHttp, TunnelSleep, FakeNetCtrl needs { std.sys.Clock } {
+    let state: std.sync.Shared<std.sync.Mutex<FakeNetState>> =
+        std.sync.Shared.new_mutex<FakeNetState>(FakeNetState {})
+
+    fn send(req: TunnelHttpRequest) -> TunnelHttpReply {
+        std.sync.Shared.with_mutex<FakeNetState, TunnelHttpReply>(state, |mut st: FakeNetState| -> TunnelHttpReply {
+            st.calls.push(req.clone())
+            if st.cursor < st.replies.len() {
+                let r: TunnelHttpReply = st.replies[st.cursor].clone()
+                st.cursor += 1u64
+                r
+            } else {
+                TunnelHttpReply.Status { code: 200u16 }
+            }
+        })
+    }
+
+    fn sleep_secs(secs: u64) {
+        std.sync.Shared.with_mutex<FakeNetState, ()>(state, |mut st: FakeNetState| {
+            st.sleeps.push(secs)
+        })
+        std.sys.Clock.sleep(std.time.millis(25i64))
+    }
+
+    fn push_reply(move reply: TunnelHttpReply) {
+        std.sync.Shared.with_mutex<FakeNetState, ()>(state, |mut st: FakeNetState| {
+            st.replies.push(move reply)
+        })
+    }
+
+    fn call_count() -> u64 {
+        std.sync.Shared.with_mutex<FakeNetState, u64>(state, |mut st: FakeNetState| -> u64 {
+            st.calls.len()
+        })
+    }
+
+    fn call_at(idx: u64) -> TunnelHttpRequest {
+        std.sync.Shared.with_mutex<FakeNetState, TunnelHttpRequest>(state, |mut st: FakeNetState| -> TunnelHttpRequest {
+            st.calls[idx].clone()
+        })
+    }
+
+    fn sleep_count() -> u64 {
+        std.sync.Shared.with_mutex<FakeNetState, u64>(state, |mut st: FakeNetState| -> u64 {
+            st.sleeps.len()
+        })
+    }
+
+    fn sleep_at(idx: u64) -> u64 {
+        std.sync.Shared.with_mutex<FakeNetState, u64>(state, |mut st: FakeNetState| -> u64 {
+            st.sleeps[idx]
+        })
+    }
+}
+
+test "run_tunnel_session E2E captures URL, publishes once, dispatches, and cleans up fake cloudflared" {
+    provide { std.sys.Host } {
+        provide { std.sys.Env.Test, std.sys.Stdio.Capture, E2eTunnelNet } {
+        let td = std.r#test.TempDir.with_prefix("antra-e2e-54-")?
+        defer td.close_quiet()
+        let script: str = "${td.path()}/fake-cloudflared"
+        let log_path: str = "${td.path()}/cloudflared.log"
+        let url_file: str = "${td.path()}/tunnel-url.txt"
+        let pid_path: str = "${td.path()}/child.pid"
+        let body: str = "#!/bin/sh\necho $$$$ > \"${pid_path}\"\nlogfile=\"\"\nwhile [ $$# -gt 0 ]; do\n  if [ \"$$1\" = \"--logfile\" ]; then logfile=\"$$2\"; shift 2; else shift; fi\ndone\nprintf 'INF │  https://e2e-54.trycloudflare.com  │\\n' > \"$$logfile\"\ntrap 'exit 0' TERM\nwhile true; do sleep 1; done\n"
+        std.sys.write_text(script, body)?
+        make_executable(script)?
+
+        let pub_secret: str = "SENTINEL-PUB-54"
+        let gh_secret: str = "SENTINEL-GH-54"
+        let cfg: TunnelConfig = TunnelConfig {
+            api_base: "https://api.example.test",
+            slot: "afterlife",
+            tunnel_update_token: pub_secret,
+            github_token: gh_secret,
+            github_repository: "Utkarshchaudhary009/antra-blood",
+            workflow: "afterlife-tunnel.yml",
+            ref_name: "main",
+            run_id: "5400",
+            local_port: 8080u16,
+            cloudflared_path: script,
+            cloudflared_log: log_path,
+            url_file: url_file.clone(),
+            start_attempts: 1u64,
+            url_poll_attempts: 20u64,
+            url_poll_interval_secs: 1u64,
+            backoff_base_secs: 1u64,
+            local_poll_attempts: 2u64,
+            local_poll_interval_secs: 1u64,
+            verify_attempts: 2u64,
+            verify_interval_secs: 1u64,
+            keepalive_iterations: 2u64,
+            keepalive_interval_secs: 1u64,
+            dead_threshold: 2u64,
+            publish_max_retries: 2u64,
+            request_timeout_secs: 5u64,
+        }
+
+        // local ready, public verify, publish, keepalive x2 (local+public each), dispatch
+        FakeNetCtrl.push_reply(TunnelHttpReply.Status { code: 200u16 })
+        FakeNetCtrl.push_reply(TunnelHttpReply.Status { code: 200u16 })
+        FakeNetCtrl.push_reply(TunnelHttpReply.Status { code: 200u16 })
+        FakeNetCtrl.push_reply(TunnelHttpReply.Status { code: 200u16 })
+        FakeNetCtrl.push_reply(TunnelHttpReply.Status { code: 200u16 })
+        FakeNetCtrl.push_reply(TunnelHttpReply.Status { code: 200u16 })
+        FakeNetCtrl.push_reply(TunnelHttpReply.Status { code: 200u16 })
+        FakeNetCtrl.push_reply(TunnelHttpReply.Status { code: 204u16 })
+
+        std.sys.Stdio.CaptureControl.clear_stdout()
+        std.sys.Stdio.CaptureControl.clear_stderr()
+        let code: u8 = run_tunnel_session(cfg)
+        assert code == 0u8
+        assert std.sys.Fs.read_text(url_file)? == "https://e2e-54.trycloudflare.com"
+
+        let publish_calls: u64 = 0u64
+        let dispatch_calls: u64 = 0u64
+        for i in 0..FakeNetCtrl.call_count() {
+            let req: TunnelHttpRequest = FakeNetCtrl.call_at(i)
+            if req.method == "POST" && req.url == "https://api.example.test/api/v1/tunnel-url" {
+                publish_calls += 1u64
+            } else if req.method == "POST" && req.url.ends_with("/dispatches") {
+                dispatch_calls += 1u64
+            }
+        }
+        assert publish_calls == 1u64
+        assert dispatch_calls == 1u64
+        assert !std.sys.Stdio.CaptureControl.stdout_text()?.contains("SENTINEL")
+        assert !std.sys.Stdio.CaptureControl.stderr_text()?.contains("SENTINEL")
+
+        let pid_text: str = std.sys.Fs.read_text(pid_path)?.trim()
+        let pid: u64 = std.text.parse_u64(pid_text)?
+        assert !pid_is_alive(pid)
+        }
     }
 }

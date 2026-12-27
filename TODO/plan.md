@@ -440,7 +440,7 @@ Mandatory gate for every phase PR:
   - Verify: fake-cloudflared script test (fixture binary, no network) writes URL log and exits;
     assert args, extracted URL, cleanup on success/failure, and no orphan process.
 
-- [ ] P54: `antra tunnel` command wiring.
+- [x] P54: `antra tunnel` command wiring.
   - Scope: connect config, spawn, readiness, publish, dispatch, and keepalive; allow HTTP/private
     IPs only inside tunnel subcommand via injected client policy while `serve` keeps strict host
     policy; require needed env with clear exit codes. Files: `src/main.blood`, `src/tunnel.blood`.
