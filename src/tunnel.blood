@@ -1007,8 +1007,9 @@ pub layer LiveTunnelSleep: TunnelSleep needs { std.sys.Clock } {
 }
 
 pub fn validate_required_tunnel_env(cfg: TunnelConfig) -> Option<str> {
-    if !(cfg.api_base.starts_with("https://") || cfg.api_base.starts_with("http://")) {
-        return .Some("API_BASE must start with http:// or https://")
+    let api_lower: str = std.text.ascii_lower_str(cfg.api_base)
+    if !api_lower.starts_with("https://") || api_lower.len() <= 8u64 {
+        return .Some("API_BASE must start with https://")
     }
     if cfg.slot.len() == 0u64 {
         return .Some("missing required env: TUNNEL_SLOT")
@@ -2037,10 +2038,15 @@ test "validate_required_tunnel_env rejects missing token or invalid fields with 
         std.sys.Env.Test.set("TUNNEL_UPDATE_TOKEN", "SENTINEL-ENV-54")
         assert validate_required_tunnel_env(load_config()) is .None
 
-        std.sys.Env.Test.set("API_BASE", "ftp://bad.example")
-        match validate_required_tunnel_env(load_config()) {
-            .Some(msg) => assert msg.contains("API_BASE"),
-            .None => assert false,
+        for bad_base in ["ftp://bad.example", "http://api.example.test", "https://"] {
+            std.sys.Env.Test.set("API_BASE", bad_base)
+            match validate_required_tunnel_env(load_config()) {
+                .Some(msg) => {
+                    assert msg.contains("API_BASE")
+                    assert msg.contains("https://")
+                },
+                .None => assert false,
+            }
         }
     }
 }
