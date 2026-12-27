@@ -428,7 +428,7 @@ Mandatory gate for every phase PR:
   - Verify: injected-clock tests for healthy full run, dead-threshold exit, early failure path,
     and zero republish calls; wall-clock independence.
 
-- [ ] P52: Next-run workflow dispatch.
+- [x] P52: Next-run workflow dispatch.
   - Scope: dispatch `workflow_dispatch` to GitHub API with repo/workflow/ref payload and auth,
     making dispatch failure non-fatal after URL publication. Files: `src/tunnel.blood`.
   - Verify: stub-client tests for exact URL/method/body/headers, missing token/repo skip, API error

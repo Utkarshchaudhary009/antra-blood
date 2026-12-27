@@ -611,6 +611,112 @@ pub fn run_keepalive(cfg: TunnelConfig, tunnel_url: str) -> KeepaliveOutcome nee
     .Completed { iterations: cfg.keepalive_iterations, exit_code: 0u8 }
 }
 
+@derive(std.Eq, std.Show)
+pub enum DispatchOutcome {
+    Dispatched { status: u16 }
+    SkippedMissingToken
+    SkippedMissingRepo
+    SkippedInvalidConfig { message: str }
+    FailedNonFatal { status: u16, message: str }
+}
+
+priv fn is_repo_segment(seg: str) -> bool {
+    if seg.len() == 0u64 || seg == "." || seg == ".." {
+        return false
+    }
+    for i in 0..seg.len() {
+        let b: u8 = seg.byte(i)
+        if !is_ascii_alnum(b) && b != 45u8 && b != 46u8 && b != 95u8 {
+            return false
+        }
+    }
+    true
+}
+
+priv fn is_safe_repo(repo: str) -> bool {
+    let slash_idx: Option<u64> = .None
+    for i in 0..repo.len() {
+        if repo.byte(i) == 47u8 {
+            if slash_idx is .Some {
+                return false
+            }
+            slash_idx = .Some(i)
+        }
+    }
+    match slash_idx {
+        .Some(idx) => {
+            if idx == 0u64 || idx + 1u64 >= repo.len() {
+                return false
+            }
+            is_repo_segment(repo[..idx].clone()) && is_repo_segment(repo[idx + 1u64..].clone())
+        },
+        .None => false,
+    }
+}
+
+priv fn build_dispatch_body(cfg: TunnelConfig) -> str {
+    let o: std.json.ObjectBuilder = antra.jsonutil.obj()
+    antra.jsonutil.put_str(mut o, "ref", cfg.ref_name)
+    antra.jsonutil.encode(antra.jsonutil.finish(move o))
+}
+
+pub fn dispatch_next_run(cfg: TunnelConfig) -> DispatchOutcome needs { TunnelHttp } {
+    if cfg.github_token.len() == 0u64 {
+        return .SkippedMissingToken
+    }
+    if cfg.github_repository.len() == 0u64 {
+        return .SkippedMissingRepo
+    }
+    if !is_safe_repo(cfg.github_repository) {
+        return .SkippedInvalidConfig { message: "invalid GITHUB_REPOSITORY" }
+    }
+    if !is_repo_segment(cfg.workflow) {
+        return .SkippedInvalidConfig { message: "invalid TUNNEL_WORKFLOW" }
+    }
+    let url: str = "https://api.github.com/repos/${cfg.github_repository}/actions/workflows/${cfg.workflow}/dispatches"
+    let req: TunnelHttpRequest = TunnelHttpRequest {
+        method: "POST",
+        url,
+        auth_bearer: cfg.github_token.clone(),
+        accept: "application/vnd.github+json",
+        content_type: "application/json",
+        body: build_dispatch_body(cfg),
+        timeout_secs: cfg.request_timeout_secs,
+    }
+    match TunnelHttp.send(req) {
+        .Status { code } => {
+            if code >= 200u16 && code < 300u16 {
+                .Dispatched { status: code }
+            } else {
+                .FailedNonFatal {
+                    status: code,
+                    message: "workflow dispatch failed with HTTP ${code}",
+                }
+            }
+        },
+        .TransportError { message } => .FailedNonFatal {
+            status: 0u16,
+            message: redact_secrets(message, cfg),
+        },
+    }
+}
+
+pub fn dispatch_outcome_log(outcome: DispatchOutcome) -> str {
+    match outcome {
+        .Dispatched { status } => "next workflow run dispatched (HTTP ${status})",
+        .SkippedMissingToken => "next workflow dispatch skipped: GitHub token unset",
+        .SkippedMissingRepo => "next workflow dispatch skipped: GITHUB_REPOSITORY unset",
+        .SkippedInvalidConfig { message } => "next workflow dispatch skipped: ${message}",
+        .FailedNonFatal { status, message } => {
+            if status > 0u16 {
+                "next workflow dispatch failed (non-fatal, HTTP ${status}): ${message}"
+            } else {
+                "next workflow dispatch failed (non-fatal): ${message}"
+            }
+        },
+    }
+}
+
 priv fn clear_tunnel_env() needs { std.sys.Env.TestControl } {
     for name in [
         "API_BASE",
@@ -1201,5 +1307,78 @@ test "run_keepalive rejects invalid tunnel URL without sleeping or probing" {
         assert run_keepalive(cfg, "https://evil.example") == .InvalidUrl { exit_code: 2u8 }
         assert FakeNetCtrl.sleep_count() == 0u64
         assert FakeNetCtrl.call_count() == 0u64
+    }
+}
+
+test "dispatch_next_run posts expected GitHub workflow_dispatch request" {
+    provide { std.sys.Env.Test, FakeTunnelNet } {
+        clear_tunnel_env()
+        std.sys.Env.Test.set("GH_TOKEN", "SENTINEL-GH-52")
+        std.sys.Env.Test.set("GITHUB_REPOSITORY", "Utkarshchaudhary009/antra-blood")
+        std.sys.Env.Test.set("TUNNEL_WORKFLOW", "afterlife-tunnel.yml")
+        std.sys.Env.Test.set("TUNNEL_REF", "main")
+        let cfg: TunnelConfig = load_config()
+
+        FakeNetCtrl.push_reply(TunnelHttpReply.Status { code: 204u16 })
+        let out: DispatchOutcome = dispatch_next_run(cfg)
+        assert out == .Dispatched { status: 204u16 }
+        assert dispatch_outcome_log(out) == "next workflow run dispatched (HTTP 204)"
+        assert FakeNetCtrl.call_count() == 1u64
+        let req: TunnelHttpRequest = FakeNetCtrl.call_at(0u64)
+        assert req.method == "POST"
+        assert req.url == "https://api.github.com/repos/Utkarshchaudhary009/antra-blood/actions/workflows/afterlife-tunnel.yml/dispatches"
+        assert req.auth_bearer == "SENTINEL-GH-52"
+        assert req.accept == "application/vnd.github+json"
+        assert req.content_type == "application/json"
+        assert req.body == "{\"ref\":\"main\"}"
+        assert req.timeout_secs == 30u64
+    }
+}
+
+test "dispatch_next_run skips missing or unsafe config without calling API" {
+    provide { std.sys.Env.Test, FakeTunnelNet } {
+        clear_tunnel_env()
+        assert dispatch_next_run(load_config()) == .SkippedMissingToken
+
+        std.sys.Env.Test.set("GH_TOKEN", "SENTINEL-GH-52")
+        assert dispatch_next_run(load_config()) == .SkippedMissingRepo
+
+        for bad_repo in ["no-slash", "a/b/c", "../evil", "owner/..", "owner/repo?x=1", "/repo", "owner/"] {
+            std.sys.Env.Test.set("GITHUB_REPOSITORY", bad_repo)
+            match dispatch_next_run(load_config()) {
+                .SkippedInvalidConfig { .. } => (),
+                _ => assert false,
+            }
+        }
+
+        std.sys.Env.Test.set("GITHUB_REPOSITORY", "owner/repo")
+        for bad_wf in ["../wf.yml", "dir/wf.yml", "..", "wf.yml?a=b"] {
+            std.sys.Env.Test.set("TUNNEL_WORKFLOW", bad_wf)
+            match dispatch_next_run(load_config()) {
+                .SkippedInvalidConfig { .. } => (),
+                _ => assert false,
+            }
+        }
+        assert FakeNetCtrl.call_count() == 0u64
+    }
+}
+
+test "dispatch_next_run treats API and transport errors as non-fatal without leaking secrets" {
+    provide { std.sys.Env.Test, FakeTunnelNet } {
+        clear_tunnel_env()
+        let secret: str = "SENTINEL-GH-ERR-52"
+        std.sys.Env.Test.set("GH_TOKEN", secret)
+        std.sys.Env.Test.set("GITHUB_REPOSITORY", "owner/repo")
+        let cfg: TunnelConfig = load_config()
+
+        FakeNetCtrl.push_reply(TunnelHttpReply.Status { code: 500u16 })
+        let http_err: DispatchOutcome = dispatch_next_run(cfg)
+        assert http_err == .FailedNonFatal { status: 500u16, message: "workflow dispatch failed with HTTP 500" }
+        assert !dispatch_outcome_log(http_err).contains(secret)
+
+        FakeNetCtrl.push_reply(TunnelHttpReply.TransportError { message: "tls error token=${secret}" })
+        let net_err: DispatchOutcome = dispatch_next_run(cfg)
+        assert net_err == .FailedNonFatal { status: 0u16, message: "tls error token=[redacted]" }
+        assert !dispatch_outcome_log(net_err).contains(secret)
     }
 }
