@@ -331,7 +331,7 @@ Mandatory gate for every phase PR:
     for M4A and MP4 matching Antra. Files: `src/library.blood`.
   - Verify: MP4 fixture asserts exact inspect JSON for artwork, lyrics and metadata.
 
-- [ ] P38: File inspect safety edges.
+- [x] P38: File inspect safety edges.
   - Scope: missing file 404, outside-root/traversal 400 `unsafe_request`, directory instead of
     file 400, oversize/unreadable file handled without panic. Files: `src/library.blood`.
   - Verify: table-driven tests for each case, asserting status, code, and no path leakage outside
