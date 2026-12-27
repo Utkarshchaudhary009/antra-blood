@@ -378,7 +378,7 @@ Mandatory gate for every phase PR:
   - Verify: tests for each route, including input validation order where applicable, exact envelope,
     and no SSRF/network attempt even with crafted URLs.
 
-- [ ] P45: Routing precedence and unported surface audit.
+- [x] P45: Routing precedence and unported surface audit.
   - Scope: verify stubs cover every Antra route not natively ported, wrong methods return 405
     `method_not_allowed`, unknown paths 404, and record intentionally omitted
     `/docs`/`/openapi.json` in the route inventory test (or provide them truthfully). Files:

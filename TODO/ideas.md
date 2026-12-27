@@ -13,3 +13,4 @@ Ideas parked here until promoted into `TODO/plan.md`.
 - Consider `pkg/http` TLS security warning: TLS is pre-alpha/unaudited; do not publish production credentials through it until audited.
 - Multi-worker shared load tracking (`ANTRA_LOAD_DIR`) and worker autoscaling.
 - OpenCode suggest (`opencode.py`) via OpenCode HTTP v1 API.
+- Serve static OpenAPI schema (`/openapi.json`) and interactive docs (`/docs`); currently intentionally omitted (404 `not_found`) because FastAPI auto-generates them and `GET /` preserves the Antra discovery fields.
