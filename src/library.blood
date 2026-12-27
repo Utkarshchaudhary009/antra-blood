@@ -721,6 +721,10 @@ priv fn read_u32_be(data: [u8], at: u64) -> u64 {
         + data[at + 3u64].to_u64()
 }
 
+priv fn read_u64_be(data: [u8], at: u64) -> u64 {
+    (read_u32_be(data, at) * 4294967296u64) + read_u32_be(data, at + 4u64)
+}
+
 priv fn read_syncsafe(data: [u8], at: u64) -> u64 {
     ((data[at].to_u64() & 0x7fu64) * 2097152u64)
         + ((data[at + 1u64].to_u64() & 0x7fu64) * 16384u64)
@@ -965,7 +969,147 @@ priv fn parse_id3_tags(data: [u8]) -> TagFields {
     tags
 }
 
-priv fn read_tag_prefix(path: str, max_bytes: u64) -> std.bytes.Bytes needs { std.sys.Fs } {
+@derive(Copy)
+priv struct Mp4Atom {
+    code: u64
+    body_start: u64
+    body_end: u64
+    next: u64
+}
+
+priv fn mp4_read_atom(data: [u8], pos: u64, end: u64) -> Option<Mp4Atom> {
+    if pos + 8u64 > end || pos + 8u64 > data.len() { return .None }
+    let size32: u64 = read_u32_be(data, pos)
+    let code: u64 = read_u32_be(data, pos + 4u64)
+    let header: u64 = if size32 == 1u64 { 16u64 } else { 8u64 }
+    if pos + header > end || pos + header > data.len() { return .None }
+    let total: u64 = if size32 == 0u64 {
+        end - pos
+    } else if size32 == 1u64 {
+        read_u64_be(data, pos + 8u64)
+    } else {
+        size32
+    }
+    if total < header || total > end - pos || total > data.len() - pos { return .None }
+    let body_start: u64 = pos + header
+    let body_end: u64 = pos + total
+    .Some(Mp4Atom { code: code, body_start: body_start, body_end: body_end, next: body_end })
+}
+
+priv fn mp4_find_ilst(data: [u8], start: u64, end: u64, depth: u64) -> Option<Mp4Atom> {
+    if depth > 8u64 { return .None }
+    let pos: u64 = start
+    while pos < end {
+        let atom: Mp4Atom = match mp4_read_atom(data, pos, end) {
+            .Some(value) => value,
+            .None => return .None,
+        }
+        if atom.code == 0x696c7374u64 {
+            return .Some(atom)
+        }
+        let is_container: bool = atom.code == 0x6d6f6f76u64
+            || atom.code == 0x75647461u64
+            || atom.code == 0x6d657461u64
+        if is_container {
+            let child_start: u64 = if atom.code == 0x6d657461u64 {
+                if atom.body_start + 4u64 <= atom.body_end { atom.body_start + 4u64 } else { atom.body_end }
+            } else {
+                atom.body_start
+            }
+            match mp4_find_ilst(data, child_start, atom.body_end, depth + 1u64) {
+                .Some(found) => return .Some(found),
+                .None => (),
+            }
+        }
+        pos = atom.next
+    }
+    .None
+}
+
+priv fn mp4_data_atom(data: [u8], start: u64, end: u64) -> Option<Mp4Atom> {
+    let pos: u64 = start
+    while pos < end {
+        let atom: Mp4Atom = match mp4_read_atom(data, pos, end) {
+            .Some(value) => value,
+            .None => return .None,
+        }
+        if atom.code == 0x64617461u64 { return .Some(atom) }
+        pos = atom.next
+    }
+    .None
+}
+
+priv fn decode_mp4_text(data: [u8], start: u64, end: u64) -> Option<str> {
+    if start + 8u64 > end || end > data.len() { return .None }
+    let data_type: u64 = read_u32_be(data, start)
+    let payload: [u8] = data[start + 8u64..end]
+    if payload.len() == 0u64 { return .None }
+    if data_type == 2u64 {
+        if payload.len() >= 2u64 && payload[0u64] == 0xfeu8 && payload[1u64] == 0xffu8 {
+            return decode_utf16_bytes(payload[2u64..payload.len()], false)
+        }
+        if payload.len() >= 2u64 && payload[0u64] == 0xffu8 && payload[1u64] == 0xfeu8 {
+            return decode_utf16_bytes(payload[2u64..payload.len()], true)
+        }
+        return decode_utf16_bytes(payload, false)
+    }
+    decode_tag_text(payload)
+}
+
+priv fn mp4_item_text(data: [u8], item: Mp4Atom) -> Option<str> {
+    match mp4_data_atom(data, item.body_start, item.body_end) {
+        .Some(found) => decode_mp4_text(data, found.body_start, found.body_end),
+        .None => .None,
+    }
+}
+
+priv fn mp4_parse_ilst(data: [u8], start: u64, end: u64) -> TagFields {
+    let tags: TagFields = empty_tags()
+    let pos: u64 = start
+    while pos < end {
+        let item: Mp4Atom = match mp4_read_atom(data, pos, end) {
+            .Some(value) => value,
+            .None => break,
+        }
+        if item.code == 0x636f7672u64 {
+            tags.embedded_artwork = true
+        } else if item.code == 0xa96c7972u64 {
+            tags.embedded_lyrics = true
+        } else if item.code == 0xa96e616du64 && tags.title is .None {
+            tags.title = mp4_item_text(data, item)
+        } else if item.code == 0xa9415254u64 && tags.artist is .None {
+            tags.artist = mp4_item_text(data, item)
+        } else if item.code == 0xa9616c62u64 && tags.album is .None {
+            tags.album = mp4_item_text(data, item)
+        }
+        pos = item.next
+    }
+    tags
+}
+
+priv fn mp4_scan_ilst(data: [u8]) -> Option<Mp4Atom> {
+    if data.len() < 12u64 { return .None }
+    let pos: u64 = 4u64
+    let found: Option<Mp4Atom> = .None
+    while pos + 4u64 <= data.len() {
+        if read_u32_be(data, pos) == 0x696c7374u64 {
+            match mp4_read_atom(data, pos - 4u64, data.len()) {
+                .Some(atom) => {
+                    if atom.code == 0x696c7374u64 { found = .Some(atom) }
+                },
+                .None => (),
+            }
+        }
+        pos = pos + 1u64
+    }
+    found
+}
+
+priv fn read_tag_window(
+    path: str,
+    max_bytes: u64,
+    from_end: bool,
+) -> std.bytes.Bytes needs { std.sys.Fs } {
     let fd: std.os.Fd = try {
         std.sys.Fs.open(path, std.sys.OpenHow.ReadNonBlockNoFollow)?
     } catch {
@@ -984,11 +1128,12 @@ priv fn read_tag_prefix(path: str, max_bytes: u64) -> std.bytes.Bytes needs { st
         return std.bytes.Bytes.new()
     }
     let want: u64 = if st.len < max_bytes { st.len } else { max_bytes }
+    let base: u64 = if from_end && st.len > want { st.len - want } else { 0u64 }
     let buf: std.bytes.Bytes = std.bytes.Bytes.with_capacity(want)
     let got: u64 = 0u64
     while got < want {
         let n: u64 = try {
-            std.sys.Fs.read_at(fd, got, want - got, mut buf)?
+            std.sys.Fs.read_at(fd, base + got, want - got, mut buf)?
         } catch {
             std.sys.IoError { .. } => {
                 std.sys.Fs.close_quiet(move fd)
@@ -1005,14 +1150,33 @@ priv fn read_tag_prefix(path: str, max_bytes: u64) -> std.bytes.Bytes needs { st
     buf
 }
 
+priv fn read_tag_prefix(path: str, max_bytes: u64) -> std.bytes.Bytes needs { std.sys.Fs } {
+    read_tag_window(path, max_bytes, false)
+}
+
+priv fn read_tag_tail(path: str, max_bytes: u64) -> std.bytes.Bytes needs { std.sys.Fs } {
+    read_tag_window(path, max_bytes, true)
+}
+
 priv fn read_tag_fields(path: str) -> TagFields needs { std.sys.Fs } {
     let ext: str = lower_ext(path)
-    if ext != ".flac" && ext != ".mp3" { return empty_tags() }
+    if ext != ".flac" && ext != ".mp3" && ext != ".m4a" && ext != ".mp4" { return empty_tags() }
     let bytes: std.bytes.Bytes = read_tag_prefix(path, 262144u64)
     if ext == ".flac" {
         parse_flac_tags(bytes.view_of())
-    } else {
+    } else if ext == ".mp3" {
         parse_id3_tags(bytes.view_of())
+    } else {
+        match mp4_find_ilst(bytes.view_of(), 0u64, bytes.view_of().len(), 0u64) {
+            .Some(ilst) => mp4_parse_ilst(bytes.view_of(), ilst.body_start, ilst.body_end),
+            .None => {
+                let tail: std.bytes.Bytes = read_tag_tail(path, 262144u64)
+                match mp4_scan_ilst(tail.view_of()) {
+                    .Some(ilst) => mp4_parse_ilst(tail.view_of(), ilst.body_start, ilst.body_end),
+                    .None => empty_tags(),
+                }
+            },
+        }
     }
 }
 
@@ -2434,6 +2598,78 @@ priv fn build_flac_inspect_fixture(comments: [str], picture: bool) -> Vec<u8> {
     out
 }
 
+priv fn push_mp4_atom(mut out: Vec<u8>, code: u64, body: Vec<u8>) {
+    push_u32_be(mut out, 8u64 + body.len())
+    push_u32_be(mut out, code)
+    for b in body { out.push(b) }
+}
+
+priv fn mp4_text_item(code: u64, text: str) -> Vec<u8> {
+    let data_body: Vec<u8> = Vec.new<u8>()
+    push_u32_be(mut data_body, 1u64)
+    push_u32_be(mut data_body, 0u64)
+    for b in std.bytes.of_str(text) { data_body.push(b) }
+    let data_atom: Vec<u8> = Vec.new<u8>()
+    push_mp4_atom(mut data_atom, 0x64617461u64, data_body)
+    let item: Vec<u8> = Vec.new<u8>()
+    push_mp4_atom(mut item, code, data_atom)
+    item
+}
+
+priv fn mp4_binary_item(code: u64, payload: Vec<u8>) -> Vec<u8> {
+    let data_body: Vec<u8> = Vec.new<u8>()
+    push_u32_be(mut data_body, 13u64)
+    push_u32_be(mut data_body, 0u64)
+    for b in payload { data_body.push(b) }
+    let data_atom: Vec<u8> = Vec.new<u8>()
+    push_mp4_atom(mut data_atom, 0x64617461u64, data_body)
+    let item: Vec<u8> = Vec.new<u8>()
+    push_mp4_atom(mut item, code, data_atom)
+    item
+}
+
+priv fn build_mp4_moov_atom() -> Vec<u8> {
+    let ilst_body: Vec<u8> = Vec.new<u8>()
+    for b in mp4_text_item(0xa96e616du64, "Pulse") { ilst_body.push(b) }
+    for b in mp4_text_item(0xa9415254u64, "Band") { ilst_body.push(b) }
+    for b in mp4_text_item(0xa9616c62u64, "Echo") { ilst_body.push(b) }
+    for b in mp4_text_item(0xa96c7972u64, "la la") { ilst_body.push(b) }
+    for b in mp4_binary_item(0x636f7672u64, std.bytes.of_str("art")) { ilst_body.push(b) }
+    let ilst_atom: Vec<u8> = Vec.new<u8>()
+    push_mp4_atom(mut ilst_atom, 0x696c7374u64, ilst_body)
+    let meta_body: Vec<u8> = Vec.new<u8>()
+    push_u32_be(mut meta_body, 0u64)
+    for b in ilst_atom { meta_body.push(b) }
+    let meta_atom: Vec<u8> = Vec.new<u8>()
+    push_mp4_atom(mut meta_atom, 0x6d657461u64, meta_body)
+    let udta_atom: Vec<u8> = Vec.new<u8>()
+    push_mp4_atom(mut udta_atom, 0x75647461u64, meta_atom)
+    let moov_atom: Vec<u8> = Vec.new<u8>()
+    push_mp4_atom(mut moov_atom, 0x6d6f6f76u64, udta_atom)
+    moov_atom
+}
+
+priv fn build_mp4_inspect_fixture(with_media: bool) -> Vec<u8> {
+    let out: Vec<u8> = Vec.new<u8>()
+    push_mp4_atom(mut out, 0x66747970u64, std.bytes.of_str("M4A "))
+    for b in build_mp4_moov_atom() { out.push(b) }
+    if with_media {
+        push_mp4_atom(mut out, 0x6d646174u64, std.bytes.of_str("audio"))
+    }
+    out
+}
+
+priv fn build_mp4_tail_moov_fixture() -> Vec<u8> {
+    let out: Vec<u8> = Vec.new<u8>()
+    push_mp4_atom(mut out, 0x66747970u64, std.bytes.of_str("M4A "))
+    let media: Vec<u8> = Vec.new<u8>()
+    media.reserve(300000u64)
+    while media.len() < 300000u64 { media.push(0u8) }
+    push_mp4_atom(mut out, 0x6d646174u64, media)
+    for b in build_mp4_moov_atom() { out.push(b) }
+    out
+}
+
 priv fn build_id3_inspect_fixture() -> Vec<u8> {
     let body: Vec<u8> = Vec.new<u8>()
     push_id3_frame(mut body, "TIT2", "Pulse")
@@ -2477,6 +2713,36 @@ test "inspect file reports embedded FLAC and ID3 artwork lyrics and metadata" {
         let mp3: str = antra.jsonutil.encode(inspect_value(inspect_file("/lib", mp3_path)?))
         let mp3_expected: str = "{\"path\":\"/lib/Album/03 - Pulse.mp3\",\"exists\":true,\"ext\":\".mp3\",\"embedded_artwork\":true,\"embedded_lyrics\":true,\"synced_lyrics\":true,\"sidecar_lrc\":false,\"sidecar_txt\":false,\"album\":\"Echo\",\"title\":\"Pulse\",\"artist\":\"Band\",\"taggable_format\":true}"
         assert mp3 == mp3_expected
+    }
+}
+
+test "inspect file reports embedded MP4 and M4A artwork lyrics and metadata" {
+    provide { std.sys.Env.Test, std.sys.MemFs } {
+        std.sys.Env.Test.set("HOME", "/home/tester")
+        std.sys.Fs.make_dir_all("/lib/Album")?
+        let m4a_path: str = "/lib/Album/04 - Pulse.m4a"
+        std.sys.Fs.write(m4a_path, build_mp4_inspect_fixture(true))?
+        let m4a: str = antra.jsonutil.encode(inspect_value(inspect_file("/lib", m4a_path)?))
+        let m4a_expected: str = "{\"path\":\"/lib/Album/04 - Pulse.m4a\",\"exists\":true,\"ext\":\".m4a\",\"embedded_artwork\":true,\"embedded_lyrics\":true,\"synced_lyrics\":false,\"sidecar_lrc\":false,\"sidecar_txt\":false,\"album\":\"Echo\",\"title\":\"Pulse\",\"artist\":\"Band\",\"taggable_format\":true}"
+        assert m4a == m4a_expected
+
+        let mp4_path: str = "/lib/Album/05 - Pulse.mp4"
+        std.sys.Fs.write(mp4_path, build_mp4_inspect_fixture(false))?
+        let mp4: str = antra.jsonutil.encode(inspect_value(inspect_file("/lib", mp4_path)?))
+        let mp4_expected: str = "{\"path\":\"/lib/Album/05 - Pulse.mp4\",\"exists\":true,\"ext\":\".mp4\",\"embedded_artwork\":true,\"embedded_lyrics\":true,\"synced_lyrics\":false,\"sidecar_lrc\":false,\"sidecar_txt\":false,\"album\":\"Echo\",\"title\":\"Pulse\",\"artist\":\"Band\",\"taggable_format\":true}"
+        assert mp4 == mp4_expected
+    }
+}
+
+test "inspect file reads MP4 metadata when moov follows a large mdat" {
+    provide { std.sys.Env.Test, std.sys.MemFs } {
+        std.sys.Env.Test.set("HOME", "/home/tester")
+        std.sys.Fs.make_dir_all("/lib/Album")?
+        let tail_path: str = "/lib/Album/06 - Tail.m4a"
+        std.sys.Fs.write(tail_path, build_mp4_tail_moov_fixture())?
+        let tail: str = antra.jsonutil.encode(inspect_value(inspect_file("/lib", tail_path)?))
+        let tail_expected: str = "{\"path\":\"/lib/Album/06 - Tail.m4a\",\"exists\":true,\"ext\":\".m4a\",\"embedded_artwork\":true,\"embedded_lyrics\":true,\"synced_lyrics\":false,\"sidecar_lrc\":false,\"sidecar_txt\":false,\"album\":\"Echo\",\"title\":\"Pulse\",\"artist\":\"Band\",\"taggable_format\":true}"
+        assert tail == tail_expected
     }
 }
 
