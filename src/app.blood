@@ -1935,6 +1935,9 @@ test "file inspect route returns exact summary and rejects invalid requests" {
         std.sys.Fs.write("/lib/Album/One.lrc", std.bytes.of_str("synced"))?
         std.sys.Fs.write("/lib/Album/One.txt", std.bytes.of_str("plain"))?
         std.sys.Fs.write("/lib/Album/Notes.txt", std.bytes.of_str("plain"))?
+        std.sys.Fs.make_dir_all("/outside")?
+        std.sys.Fs.write("/outside/hidden.mp3", std.bytes.of_str("outside"))?
+        std.sys.Fs.symlink("/outside", "/lib/Escape")?
 
         let ok: http.Response = app_call(.Post, "/api/v1/files/inspect", "Content-Type: application/json\r\nX-Request-ID: fi-ok\r\n", "{\"path\":\"Album/One.mp3\"}")
         assert ok.status == 200u16
@@ -1961,5 +1964,21 @@ test "file inspect route returns exact summary and rejects invalid requests" {
         assert missing.status == 404u16
         assert_error_headers(missing, "fi-404")
         assert response_text(missing) == "{\"error\":{\"code\":\"not_found\",\"message\":\"file not found: /lib/Album/Missing.mp3\",\"details\":null},\"request_id\":\"fi-404\"}"
+
+        let traversal: http.Response = app_call(.Post, "/api/v1/files/inspect", "Content-Type: application/json\r\nX-Request-ID: fi-trav\r\n", "{\"path\":\"../outside.mp3\"}")
+        assert traversal.status == 400u16
+        assert response_text(traversal) == "{\"error\":{\"code\":\"unsafe_request\",\"message\":\"path must not contain .. segments\",\"details\":null},\"request_id\":\"fi-trav\"}"
+
+        let outside: http.Response = app_call(.Post, "/api/v1/files/inspect", "Content-Type: application/json\r\nX-Request-ID: fi-out\r\n", "{\"path\":\"/etc/passwd\"}")
+        assert outside.status == 400u16
+        assert response_text(outside) == "{\"error\":{\"code\":\"unsafe_request\",\"message\":\"path must stay inside the library root\",\"details\":null},\"request_id\":\"fi-out\"}"
+
+        let escape: http.Response = app_call(.Post, "/api/v1/files/inspect", "Content-Type: application/json\r\nX-Request-ID: fi-link\r\n", "{\"path\":\"Escape/hidden.mp3\"}")
+        assert escape.status == 400u16
+        assert response_text(escape) == "{\"error\":{\"code\":\"unsafe_request\",\"message\":\"path must stay inside the library root\",\"details\":null},\"request_id\":\"fi-link\"}"
+
+        let directory: http.Response = app_call(.Post, "/api/v1/files/inspect", "Content-Type: application/json\r\nX-Request-ID: fi-dir\r\n", "{\"path\":\"Album\"}")
+        assert directory.status == 400u16
+        assert response_text(directory) == "{\"error\":{\"code\":\"bad_request\",\"message\":\"path must point to a regular file\",\"details\":null},\"request_id\":\"fi-dir\"}"
     }
 }

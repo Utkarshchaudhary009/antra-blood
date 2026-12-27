@@ -2154,6 +2154,9 @@ priv fn resolve_missing_inspect_path(
                     i = i - 1u64
                     rebuilt = std.path.join(rebuilt, suffix[i])
                 }
+                if !is_within_root(rebuilt, root_resolved) {
+                    fail antra.errors.unsafe_request("path must stay inside the library root")
+                }
                 let link_kind: Option<std.sys.FileKind> = try {
                     .Some(std.sys.Fs.lstat(rebuilt)?.kind)
                 } catch {
@@ -2213,12 +2216,15 @@ priv fn resolve_inspect_path(
 }
 
 priv fn file_exists(path: str) -> bool needs { std.sys.Fs } {
-    let present: bool = try {
-        std.sys.Fs.exists(path)?
+    let kind: Option<std.sys.FileKind> = try {
+        .Some(std.sys.Fs.lstat(path)?.kind)
     } catch {
-        std.sys.IoError { .. } => false,
+        std.sys.IoError { .. } => .None,
     }
-    present
+    match kind {
+        .Some(value) => value == .File,
+        .None => false,
+    }
 }
 
 pub fn inspect_file(
@@ -2335,5 +2341,13 @@ test "inspect file reports sidecars and exact summary keys for present and absen
         let bare: str = antra.jsonutil.encode(inspect_value(inspect_file("/lib", "/lib/Album/Two.flac")?))
         let expected_bare: str = "{\"path\":\"/lib/Album/Two.flac\",\"exists\":true,\"ext\":\".flac\",\"embedded_artwork\":false,\"embedded_lyrics\":false,\"synced_lyrics\":false,\"sidecar_lrc\":false,\"sidecar_txt\":false,\"album\":null,\"title\":null,\"artist\":null,\"taggable_format\":true}"
         assert bare == expected_bare
+
+        std.sys.Fs.write("/lib/Album/Three.mp3", std.bytes.of_str("not an id3"))?
+        std.sys.Fs.make_dir_all("/lib/Album/Three.lrc")?
+        std.sys.Fs.write("/outside.txt", std.bytes.of_str("outside"))?
+        std.sys.Fs.symlink("/outside.txt", "/lib/Album/Three.txt")?
+        let guarded: FileInspection = inspect_file("/lib", "Album/Three.mp3")?
+        assert !guarded.sidecar_lrc
+        assert !guarded.sidecar_txt
     }
 }
