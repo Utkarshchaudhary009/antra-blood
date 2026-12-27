@@ -364,7 +364,7 @@ Mandatory gate for every phase PR:
   - Verify: exact JSON shape tests for native, unavailable, and partially ported features; ensure
     no extra keys and deterministic ordering.
 
-- [ ] P43: Catalog feature stubs.
+- [x] P43: Catalog feature stubs.
   - Scope: 503 `feature_unavailable` responses for `GET /api/v1/search`,
     `/api/v1/artists/search`, `/api/v1/discography`, `/api/v1/discovery`, and
     `/api/v1/discovery/genres`. Files: `src/app.blood`, `src/features.blood`.
