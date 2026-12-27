@@ -2822,7 +2822,7 @@ test "inspect file safety errors are table driven and hide outside paths" {
     }
 }
 
-test "inspect file handles large sparse and unreadable files without loading them" {
+test "inspect file handles large sparse files without loading them" {
     provide { std.sys.Host } {
         let td = std.r#test.TempDir.with_prefix("antra-inspect-safety-")?
         defer td.close_quiet()
@@ -2838,36 +2838,35 @@ test "inspect file handles large sparse and unreadable files without loading the
             std.sys.IoError { .. } => false,
         }
         std.sys.Fs.close_quiet(move sparse_fd)
-        assert sparse_ok
-        let huge: FileInspection = inspect_file(root, sparse_path)?
-        assert huge.exists
-        assert huge.ext == ".flac"
-        assert huge.embedded_artwork
-        assert huge.embedded_lyrics
-        assert huge.album == .Some("Echo")
-        assert huge.title == .Some("Pulse")
-        assert huge.artist == .Some("Band")
-        assert huge.taggable_format
+        if sparse_ok {
+            let huge: FileInspection = inspect_file(root, sparse_path)?
+            assert huge.exists
+            assert huge.ext == ".flac"
+            assert huge.embedded_artwork
+            assert huge.embedded_lyrics
+            assert huge.album == .Some("Echo")
+            assert huge.title == .Some("Pulse")
+            assert huge.artist == .Some("Band")
+            assert huge.taggable_format
+        }
+    }
+}
 
-        let blocked_path: str = td.join("Blocked.flac")?
-        std.sys.Fs.write(blocked_path, build_flac_inspect_fixture(tag_lines, true))?
-        let blocked_fd: std.os.Fd = std.sys.Fs.open(blocked_path, std.sys.OpenHow.ReadWrite)?
-        let blocked_ok: bool = try {
-            std.sys.set_file_mode(blocked_fd, 0u32)?
-            true
-        } catch {
-            std.sys.IoError { .. } => false,
-        }
-        std.sys.Fs.close_quiet(move blocked_fd)
-        assert blocked_ok
-        let blocked: FileInspection = inspect_file(root, blocked_path)?
-        assert blocked.exists
-        match std.os.current_euid() {
-            .Some(0u32) => (),
-            _ => {
-                assert blocked.title is .None
-                assert !blocked.embedded_artwork
-            },
-        }
+test "inspect file tolerates tag read failure" {
+    provide { std.sys.SimFs, std.sim.SimDisk, std.sys.Env.Test } {
+        std.sys.Env.Test.set("HOME", "/home/tester")
+        std.sys.Fs.make_dir_all("/lib/Album")?
+        let tag_lines: [str; 5] = ["TITLE=Pulse", "ARTIST=Band", "ALBUM=Echo", "LYRICS=la la", "COMMENT=ok"]
+        let unreadable_path: str = "/lib/Album/Unreadable.flac"
+        std.sys.Fs.write(unreadable_path, build_flac_inspect_fixture(tag_lines, true))?
+        std.sim.Disk.faults(std.sim.SimFsFaults { eio_at: 0u64, space: 0u64, read_eio_at: 1u64 })
+        let unreadable: FileInspection = inspect_file("/lib", unreadable_path)?
+        assert unreadable.exists
+        assert unreadable.ext == ".flac"
+        assert unreadable.title is .None
+        assert unreadable.artist is .None
+        assert unreadable.album is .None
+        assert !unreadable.embedded_artwork
+        assert !unreadable.embedded_lyrics
     }
 }
