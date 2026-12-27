@@ -2517,6 +2517,25 @@ priv fn parse_inspect_outcome(body: [u8]) -> Result<str, antra.errors.AppError> 
     }
 }
 
+priv struct InspectSafetyCase {
+    raw_path: str
+    expected_status: u16
+    expected_code: str
+    message_part: str
+    leak_part: str
+}
+
+priv fn inspect_outcome(
+    root_resolved: str,
+    raw_path: str,
+) -> Result<FileInspection, antra.errors.AppError> needs { std.sys.Env, std.sys.Fs } {
+    try {
+        Result.Ok { value: inspect_file(root_resolved, raw_path)? }
+    } catch {
+        error => Result.Err { error: error },
+    }
+}
+
 test "parse inspect request validates required path and rejects malformed bodies" {
     assert parse_inspect_request(std.bytes.of_str("{\"path\":\"/lib/a.flac\",\"ignored\":true}").view_of())? == "/lib/a.flac"
     match parse_inspect_outcome(std.bytes.of_str("{}").view_of()) {
@@ -2768,5 +2787,86 @@ test "read tag prefix preserves tags for files larger than the bounded window" {
         let mp3: str = antra.jsonutil.encode(inspect_value(inspect_file("/lib", mp3_path)?))
         let mp3_expected: str = "{\"path\":\"/lib/Album/Large.mp3\",\"exists\":true,\"ext\":\".mp3\",\"embedded_artwork\":true,\"embedded_lyrics\":true,\"synced_lyrics\":true,\"sidecar_lrc\":false,\"sidecar_txt\":false,\"album\":\"Echo\",\"title\":\"Pulse\",\"artist\":\"Band\",\"taggable_format\":true}"
         assert mp3 == mp3_expected
+    }
+}
+
+test "inspect file safety errors are table driven and hide outside paths" {
+    provide { std.sys.Env.Test, std.sys.MemFs } {
+        std.sys.Env.Test.set("HOME", "/home/tester")
+        std.sys.Fs.make_dir_all("/lib/Album")?
+        std.sys.Fs.write("/lib/Album/One.mp3", std.bytes.of_str("not an id3"))?
+        std.sys.Fs.make_dir_all("/outside")?
+        std.sys.Fs.write("/outside/secret.mp3", std.bytes.of_str("hidden"))?
+        std.sys.Fs.make_dir_all("/lib-evil")?
+        std.sys.Fs.write("/lib-evil/secret.mp3", std.bytes.of_str("hidden"))?
+        std.sys.Fs.symlink("/outside", "/lib/Escape")?
+        let cases: [InspectSafetyCase; 6] = [
+            InspectSafetyCase { raw_path: "Album/Missing.mp3", expected_status: 404u16, expected_code: "not_found", message_part: "file not found: /lib/Album/Missing.mp3", leak_part: "/outside/secret.mp3" },
+            InspectSafetyCase { raw_path: "../outside/secret.mp3", expected_status: 400u16, expected_code: "unsafe_request", message_part: "path must not contain .. segments", leak_part: "/outside/secret.mp3" },
+            InspectSafetyCase { raw_path: "/outside/secret.mp3", expected_status: 400u16, expected_code: "unsafe_request", message_part: "path must stay inside the library root", leak_part: "/outside/secret.mp3" },
+            InspectSafetyCase { raw_path: "/lib-evil/secret.mp3", expected_status: 400u16, expected_code: "unsafe_request", message_part: "path must stay inside the library root", leak_part: "/lib-evil/secret.mp3" },
+            InspectSafetyCase { raw_path: "Escape/secret.mp3", expected_status: 400u16, expected_code: "unsafe_request", message_part: "path must stay inside the library root", leak_part: "/outside/secret.mp3" },
+            InspectSafetyCase { raw_path: "Album", expected_status: 400u16, expected_code: "bad_request", message_part: "path must point to a regular file", leak_part: "/outside/secret.mp3" },
+        ]
+        for c in cases {
+            match inspect_outcome("/lib", c.raw_path) {
+                .Ok { .. } => assert false,
+                .Err { error } => {
+                    assert error.status == c.expected_status
+                    assert error.code == c.expected_code
+                    assert error.message.contains(c.message_part)
+                    assert !error.message.contains(c.leak_part)
+                },
+            }
+        }
+    }
+}
+
+test "inspect file handles large sparse files without loading them" {
+    provide { std.sys.Host } {
+        let td = std.r#test.TempDir.with_prefix("antra-inspect-safety-")?
+        defer td.close_quiet()
+        let root: str = std.sys.Fs.resolve(td.path())?
+        let tag_lines: [str; 5] = ["TITLE=Pulse", "ARTIST=Band", "ALBUM=Echo", "LYRICS=la la", "COMMENT=ok"]
+        let sparse_path: str = td.join("Huge.flac")?
+        std.sys.Fs.write(sparse_path, build_flac_inspect_fixture(tag_lines, true))?
+        let sparse_fd: std.os.Fd = std.sys.Fs.open(sparse_path, std.sys.OpenHow.ReadWrite)?
+        let sparse_ok: bool = try {
+            std.sys.Fs.truncate(sparse_fd, 1_000_000_000_000u64)?
+            true
+        } catch {
+            std.sys.IoError { .. } => false,
+        }
+        std.sys.Fs.close_quiet(move sparse_fd)
+        if sparse_ok {
+            let huge: FileInspection = inspect_file(root, sparse_path)?
+            assert huge.exists
+            assert huge.ext == ".flac"
+            assert huge.embedded_artwork
+            assert huge.embedded_lyrics
+            assert huge.album == .Some("Echo")
+            assert huge.title == .Some("Pulse")
+            assert huge.artist == .Some("Band")
+            assert huge.taggable_format
+        }
+    }
+}
+
+test "inspect file tolerates tag read failure" {
+    provide { std.sys.SimFs, std.sim.SimDisk, std.sys.Env.Test } {
+        std.sys.Env.Test.set("HOME", "/home/tester")
+        std.sys.Fs.make_dir_all("/lib/Album")?
+        let tag_lines: [str; 5] = ["TITLE=Pulse", "ARTIST=Band", "ALBUM=Echo", "LYRICS=la la", "COMMENT=ok"]
+        let unreadable_path: str = "/lib/Album/Unreadable.flac"
+        std.sys.Fs.write(unreadable_path, build_flac_inspect_fixture(tag_lines, true))?
+        std.sim.Disk.faults(std.sim.SimFsFaults { eio_at: 0u64, space: 0u64, read_eio_at: 1u64 })
+        let unreadable: FileInspection = inspect_file("/lib", unreadable_path)?
+        assert unreadable.exists
+        assert unreadable.ext == ".flac"
+        assert unreadable.title is .None
+        assert unreadable.artist is .None
+        assert unreadable.album is .None
+        assert !unreadable.embedded_artwork
+        assert !unreadable.embedded_lyrics
     }
 }
