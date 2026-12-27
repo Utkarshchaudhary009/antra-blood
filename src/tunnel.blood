@@ -138,6 +138,19 @@ pub fn debug_summary(cfg: TunnelConfig) -> str {
     "TunnelConfig(api_base=${cfg.api_base}, slot=${cfg.slot}, tunnel_update_token=${update_tok}, github_token=${gh_tok}, github_repository=${cfg.github_repository}, workflow=${cfg.workflow}, ref=${cfg.ref_name}, run_id=${cfg.run_id}, local_port=${cfg.local_port}, cloudflared_path=${cfg.cloudflared_path}, cloudflared_log=${cfg.cloudflared_log}, url_file=${cfg.url_file}, start_attempts=${cfg.start_attempts}, url_poll_attempts=${cfg.url_poll_attempts}, url_poll_interval_secs=${cfg.url_poll_interval_secs}, backoff_base_secs=${cfg.backoff_base_secs}, local_poll_attempts=${cfg.local_poll_attempts}, local_poll_interval_secs=${cfg.local_poll_interval_secs}, verify_attempts=${cfg.verify_attempts}, verify_interval_secs=${cfg.verify_interval_secs}, keepalive_iterations=${cfg.keepalive_iterations}, keepalive_interval_secs=${cfg.keepalive_interval_secs}, dead_threshold=${cfg.dead_threshold}, publish_max_retries=${cfg.publish_max_retries}, request_timeout_secs=${cfg.request_timeout_secs})"
 }
 
+priv fn matches_at(text: str, off: u64, needle: str) -> bool {
+    let nlen: u64 = needle.len()
+    if off + nlen > text.len() {
+        return false
+    }
+    for k in 0..nlen {
+        if text.byte(off + k) != needle.byte(k) {
+            return false
+        }
+    }
+    true
+}
+
 priv fn replace_all(text: str, needle: str, replacement: str) -> str {
     if needle.len() == 0u64 || !text.contains(needle) {
         return text.clone()
@@ -147,7 +160,7 @@ priv fn replace_all(text: str, needle: str, replacement: str) -> str {
     let run_start: u64 = 0u64
     let nlen: u64 = needle.len()
     while i < text.len() {
-        if i + nlen <= text.len() && text[i..i + nlen] == needle {
+        if matches_at(text, i, needle) {
             if i > run_start {
                 out.push(text[run_start..i])
             }
@@ -222,7 +235,7 @@ pub fn extract_tunnel_url(log: str) -> Option<str> {
     let slen: u64 = scheme.len()
     let i: u64 = 0u64
     while i + slen <= log.len() {
-        if log[i..i + slen] == scheme {
+        if matches_at(log, i, scheme) {
             let left_ok: bool = i == 0u64 || !is_scheme_char(log.byte(i - 1u64))
             let start: u64 = i + slen
             let end: u64 = start
@@ -435,6 +448,9 @@ test "tunnel config debug summary and redaction never leak tokens" {
 test "extract_tunnel_url parses valid cloudflared box and surrounding text" {
     let box_log: str = "INF +----------------------------+\nINF |  https://cool-cat-42.trycloudflare.com  |\nINF +----------------------------+\n"
     assert extract_tunnel_url(box_log) == .Some("https://cool-cat-42.trycloudflare.com")
+    let utf8_box: str = "INF ┌────────────────────────────┐\nINF │  https://utf8-ok.trycloudflare.com  │\n"
+    assert extract_tunnel_url(utf8_box) == .Some("https://utf8-ok.trycloudflare.com")
+    assert extract_tunnel_url("é https://after-utf8.trycloudflare.com") == .Some("https://after-utf8.trycloudflare.com")
     assert extract_tunnel_url("url=https://alpha-1.trycloudflare.com/health?ok=1") == .Some("https://alpha-1.trycloudflare.com")
     assert extract_tunnel_url("(\"https://Upper-Case.TryCloudflare.com\")") == .Some("https://upper-case.trycloudflare.com")
     assert extract_tunnel_url("https://a.trycloudflare.com") == .Some("https://a.trycloudflare.com")
@@ -461,6 +477,7 @@ test "extract_tunnel_url rejects malformed hosts, dots, hyphens, lookalikes, and
         "https://trailing-.trycloudflare.com",
         "https://a.b.trycloudflare.com",
         "https://bad_char.trycloudflare.com",
+        "https://café.trycloudflare.com",
         "https://user@good.trycloudflare.com",
         "https://good.trycloudflare.com.evil.com",
         "https://good.trycloudflare.com-evil.com",
