@@ -2909,3 +2909,100 @@ test "metadata and availability stubs respect rate limits and echo request ids" 
         assert response_text(limited) == "{\"error\":{\"code\":\"rate_limited\",\"message\":\"rate limit exceeded (1/min)\",\"details\":{\"retry_after_seconds\":60}},\"request_id\":\"p44-rl-2\"}"
     }
 }
+
+priv struct RouteInventoryCase {
+    method: http.Method
+    path: str
+    target: str
+    body: str
+    content_type: str
+    kind: str
+    expected_status: u16
+    expected_allow: str
+}
+
+priv fn route_inventory_call(c: RouteInventoryCase, request_id: str) -> http.Response needs { http.App } {
+    let headers: str = "X-Request-ID: ${request_id}\r\n"
+    if c.content_type.len() > 0u64 {
+        headers.push("Content-Type: ${c.content_type}\r\n")
+    }
+    app_call(c.method, c.target, headers, c.body)
+}
+
+test "route inventory matches Antra contract with native, stub, 405, and omitted 404 classifications" {
+    provide { std.sys.Env.Test, std.sys.Clock.Fixed, std.sys.MemFs, AntraApp } {
+        let root: str = "/music-p45"
+        std.sys.Fs.make_dir_all(root)?
+        std.sys.Env.Test.set("ANTRA_ENGINE_PATH", "/missing-engine")
+        std.sys.Env.Test.set("ANTRA_LIBRARY_ROOT", root)
+        std.sys.Env.Test.set("ANTRA_ALLOW_WRITES", "1")
+        std.sys.Env.Test.set("ANTRA_API_RATE_LIMIT", "500")
+        std.sys.Env.Test.set("ANTRA_JOBS_DIR", "")
+
+        let inventory: [RouteInventoryCase; 34] = [
+            RouteInventoryCase { method: .Get, path: "/", target: "/", body: "", content_type: "", kind: "native", expected_status: 200u16, expected_allow: "GET, HEAD" },
+            RouteInventoryCase { method: .Get, path: "/health", target: "/health", body: "", content_type: "", kind: "native", expected_status: 200u16, expected_allow: "GET, HEAD" },
+            RouteInventoryCase { method: .Get, path: "/api/v1/system/health", target: "/api/v1/system/health", body: "", content_type: "", kind: "native", expected_status: 200u16, expected_allow: "GET, HEAD" },
+            RouteInventoryCase { method: .Get, path: "/api/v1/system/status", target: "/api/v1/system/status", body: "", content_type: "", kind: "native", expected_status: 200u16, expected_allow: "GET, HEAD" },
+            RouteInventoryCase { method: .Get, path: "/api/v1/system/config", target: "/api/v1/system/config", body: "", content_type: "", kind: "native", expected_status: 200u16, expected_allow: "GET, HEAD" },
+            RouteInventoryCase { method: .Get, path: "/api/v1/playlists/formats", target: "/api/v1/playlists/formats", body: "", content_type: "", kind: "native", expected_status: 200u16, expected_allow: "GET, HEAD" },
+            RouteInventoryCase { method: .Post, path: "/api/v1/playlists/export", target: "/api/v1/playlists/export", body: "{\"format\":\"json\",\"tracks\":[{\"title\":\"t\"}]}", content_type: "application/json", kind: "native", expected_status: 200u16, expected_allow: "POST" },
+            RouteInventoryCase { method: .Post, path: "/api/v1/playlists/import", target: "/api/v1/playlists/import", body: "", content_type: "application/json", kind: "native", expected_status: 400u16, expected_allow: "POST" },
+            RouteInventoryCase { method: .Get, path: "/api/v1/jobs", target: "/api/v1/jobs", body: "", content_type: "", kind: "native", expected_status: 200u16, expected_allow: "GET, HEAD" },
+            RouteInventoryCase { method: .Get, path: "/api/v1/jobs/missing45", target: "/api/v1/jobs/missing45", body: "", content_type: "", kind: "native", expected_status: 404u16, expected_allow: "GET, HEAD" },
+            RouteInventoryCase { method: .Get, path: "/api/v1/jobs/missing45/events", target: "/api/v1/jobs/missing45/events", body: "", content_type: "", kind: "native", expected_status: 404u16, expected_allow: "GET, HEAD" },
+            RouteInventoryCase { method: .Get, path: "/api/v1/library/duplicates/albums", target: "/api/v1/library/duplicates/albums", body: "", content_type: "", kind: "native", expected_status: 200u16, expected_allow: "GET, HEAD" },
+            RouteInventoryCase { method: .Get, path: "/api/v1/library/duplicates/songs", target: "/api/v1/library/duplicates/songs", body: "", content_type: "", kind: "native", expected_status: 200u16, expected_allow: "GET, HEAD" },
+            RouteInventoryCase { method: .Get, path: "/api/v1/library/cleanup/candidates", target: "/api/v1/library/cleanup/candidates", body: "", content_type: "", kind: "native", expected_status: 200u16, expected_allow: "GET, HEAD" },
+            RouteInventoryCase { method: .Post, path: "/api/v1/library/dedupe/albums", target: "/api/v1/library/dedupe/albums", body: "{\"dry_run\":true}", content_type: "application/json", kind: "native", expected_status: 202u16, expected_allow: "POST" },
+            RouteInventoryCase { method: .Post, path: "/api/v1/library/dedupe/songs", target: "/api/v1/library/dedupe/songs", body: "{\"dry_run\":true}", content_type: "application/json", kind: "native", expected_status: 202u16, expected_allow: "POST" },
+            RouteInventoryCase { method: .Post, path: "/api/v1/library/cleanup", target: "/api/v1/library/cleanup", body: "{\"dry_run\":true}", content_type: "application/json", kind: "native", expected_status: 202u16, expected_allow: "POST" },
+            RouteInventoryCase { method: .Post, path: "/api/v1/files/inspect", target: "/api/v1/files/inspect", body: "{\"path\":\"absent.flac\"}", content_type: "application/json", kind: "native", expected_status: 404u16, expected_allow: "POST" },
+            RouteInventoryCase { method: .Post, path: "/api/v1/files/analyze", target: "/api/v1/files/analyze", body: "{\"path\":\"a.flac\"}", content_type: "application/json", kind: "stub", expected_status: 503u16, expected_allow: "POST" },
+            RouteInventoryCase { method: .Post, path: "/api/v1/files/lyrics", target: "/api/v1/files/lyrics", body: "{\"track\":{}}", content_type: "application/json", kind: "stub", expected_status: 503u16, expected_allow: "POST" },
+            RouteInventoryCase { method: .Post, path: "/api/v1/files/tag", target: "/api/v1/files/tag", body: "{\"path\":\"a.flac\",\"track\":{}}", content_type: "application/json", kind: "stub", expected_status: 503u16, expected_allow: "POST" },
+            RouteInventoryCase { method: .Get, path: "/api/v1/search", target: "/api/v1/search?q=test", body: "", content_type: "", kind: "stub", expected_status: 503u16, expected_allow: "GET, HEAD" },
+            RouteInventoryCase { method: .Get, path: "/api/v1/artists/search", target: "/api/v1/artists/search?q=test", body: "", content_type: "", kind: "stub", expected_status: 503u16, expected_allow: "GET, HEAD" },
+            RouteInventoryCase { method: .Get, path: "/api/v1/discography", target: "/api/v1/discography?artist=test", body: "", content_type: "", kind: "stub", expected_status: 503u16, expected_allow: "GET, HEAD" },
+            RouteInventoryCase { method: .Get, path: "/api/v1/discovery", target: "/api/v1/discovery", body: "", content_type: "", kind: "stub", expected_status: 503u16, expected_allow: "GET, HEAD" },
+            RouteInventoryCase { method: .Get, path: "/api/v1/discovery/genres", target: "/api/v1/discovery/genres", body: "", content_type: "", kind: "stub", expected_status: 503u16, expected_allow: "GET, HEAD" },
+            RouteInventoryCase { method: .Get, path: "/api/v1/track/metadata", target: "/api/v1/track/metadata?url=https%3A%2F%2Fexample.com%2Ft", body: "", content_type: "", kind: "stub", expected_status: 503u16, expected_allow: "GET, HEAD" },
+            RouteInventoryCase { method: .Get, path: "/api/v1/artwork", target: "/api/v1/artwork?url=https%3A%2F%2Fis1-ssl.mzstatic.com%2Fa.jpg", body: "", content_type: "", kind: "stub", expected_status: 503u16, expected_allow: "GET, HEAD" },
+            RouteInventoryCase { method: .Get, path: "/api/v1/track/download", target: "/api/v1/track/download?url=https%3A%2F%2Fexample.com%2Ft", body: "", content_type: "", kind: "stub", expected_status: 503u16, expected_allow: "GET, HEAD" },
+            RouteInventoryCase { method: .Get, path: "/api/v1/availability", target: "/api/v1/availability?url=https%3A%2F%2Fexample.com%2Fa", body: "", content_type: "", kind: "stub", expected_status: 503u16, expected_allow: "GET, HEAD" },
+            RouteInventoryCase { method: .Get, path: "/api/v1/suggest", target: "/api/v1/suggest?artist=A&song=B", body: "", content_type: "", kind: "stub", expected_status: 503u16, expected_allow: "GET, HEAD, POST" },
+            RouteInventoryCase { method: .Post, path: "/api/v1/suggest", target: "/api/v1/suggest", body: "\"night\"", content_type: "application/json", kind: "stub", expected_status: 503u16, expected_allow: "GET, HEAD, POST" },
+            RouteInventoryCase { method: .Get, path: "/docs", target: "/docs", body: "", content_type: "", kind: "omitted", expected_status: 404u16, expected_allow: "" },
+            RouteInventoryCase { method: .Get, path: "/openapi.json", target: "/openapi.json", body: "", content_type: "", kind: "omitted", expected_status: 404u16, expected_allow: "" },
+        ]
+        for i in 0..inventory.len() {
+            let c: RouteInventoryCase = inventory[i]
+            let req_id: str = "p45-${i}"
+            let resp: http.Response = route_inventory_call(c, req_id)
+            assert resp.status == c.expected_status
+            assert resp.header(REQUEST_ID_HEADER) == .Some(req_id.clone())
+            let body: str = response_text(resp)
+            if c.kind == "stub" {
+                assert body.contains("\"code\":\"feature_unavailable\"")
+                assert body.contains("\"details\":null")
+            } else if c.kind == "omitted" {
+                assert body == "{\"error\":{\"code\":\"not_found\",\"message\":\"route not found\",\"details\":null},\"request_id\":\"${req_id}\"}"
+            } else {
+                assert !body.contains("\"code\":\"feature_unavailable\"")
+                assert !body.contains("\"code\":\"method_not_allowed\"")
+            }
+            if c.kind != "omitted" {
+                let wrong_id: str = "p45-405-${i}"
+                let wrong: http.Response = app_call(.Delete, c.path, "X-Request-ID: ${wrong_id}\r\n")
+                assert wrong.status == 405u16
+                assert_error_headers(wrong, wrong_id)
+                assert wrong.header("Allow") == .Some(c.expected_allow.clone())
+                assert response_text(wrong) == "{\"error\":{\"code\":\"method_not_allowed\",\"message\":\"method not allowed\",\"details\":null},\"request_id\":\"${wrong_id}\"}"
+            }
+        }
+        let unknown: http.Response = app_call(.Get, "/api/v1/not-in-antra", "X-Request-ID: p45-unknown\r\n")
+        assert unknown.status == 404u16
+        assert_error_headers(unknown, "p45-unknown")
+        assert response_text(unknown) == "{\"error\":{\"code\":\"not_found\",\"message\":\"route not found\",\"details\":null},\"request_id\":\"p45-unknown\"}"
+    }
+}
