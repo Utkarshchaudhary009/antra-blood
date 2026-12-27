@@ -1136,6 +1136,17 @@ priv fn has_http_url_scheme(url: str) -> bool {
     value.starts_with("http://") || value.starts_with("https://")
 }
 
+priv fn unicode_char_count(s: str) -> u64 {
+    let count: u64 = 0u64
+    for i in 0..s.len() {
+        let b: u8 = s.byte(i)
+        if b & 192u8 != 128u8 {
+            count = count + 1u64
+        }
+    }
+    count
+}
+
 priv fn artwork_url_host(url: str) -> str {
     let lower: str = std.text.lower(url.trim())
     let rest: str = if lower.starts_with("https://") {
@@ -1222,6 +1233,9 @@ priv fn validate_artwork_query(
     if !has_http_url_scheme(url) {
         fail antra.errors.unsafe_request("artwork url must be http(s)")
     }
+    if url.contains("\\") {
+        fail antra.errors.unsafe_request("artwork url must not contain backslashes")
+    }
     let host: str = artwork_url_host(url)
     if !artwork_host_allowed(host, settings.artwork_hosts) {
         fail antra.errors.unsafe_request("artwork host '${host}' is not allowlisted")
@@ -1253,11 +1267,13 @@ priv fn validate_availability_query(req: http.Request) -> bool fails { antra.err
 priv fn validate_suggest_get_query(req: http.Request) -> bool fails { antra.errors.AppError } {
     let artist_raw: str = required_query_raw(req, "artist", "artist and song must not be blank")?
     let song_raw: str = required_query_raw(req, "song", "artist and song must not be blank")?
-    if artist_raw.len() > 200u64 || song_raw.len() > 200u64 {
-        fail antra.errors.bad_request("artist and song must be at most 200 characters")
-    }
-    if artist_raw.trim().len() == 0u64 || song_raw.trim().len() == 0u64 {
+    let artist: str = artist_raw.trim()
+    let song: str = song_raw.trim()
+    if artist.len() == 0u64 || song.len() == 0u64 {
         fail antra.errors.bad_request("artist and song must not be blank")
+    }
+    if unicode_char_count(artist) > 200u64 || unicode_char_count(song) > 200u64 {
+        fail antra.errors.bad_request("artist and song must be at most 200 characters")
     }
     true
 }
@@ -1281,11 +1297,12 @@ priv fn validate_suggest_post(body: [u8]) -> bool fails { antra.errors.AppError 
     }
     match parsed.as_str() {
         .Some(value) => {
-            if value.len() > 2000u64 {
-                fail antra.errors.bad_request("input must be at most 2000 characters")
-            }
-            if value.trim().len() == 0u64 {
+            let input: str = value.trim()
+            if input.len() == 0u64 {
                 fail antra.errors.bad_request("input must not be blank")
+            }
+            if unicode_char_count(input) > 2000u64 {
+                fail antra.errors.bad_request("input must be at most 2000 characters")
             }
         },
         .None => fail antra.errors.bad_request("input must be a string"),
@@ -2746,8 +2763,9 @@ test "artwork stub enforces scheme and host allowlist before feature unavailabil
             assert response_text(resp) == "{\"error\":{\"code\":\"feature_unavailable\",\"message\":\"${reason}\",\"details\":null},\"request_id\":\"${c.request_id}\"}"
         }
 
-        let errors: [StubErrorCase; 15] = [
+        let errors: [StubErrorCase; 16] = [
             StubErrorCase { target: "/api/v1/artwork", request_id: "p44-art-missing", code: "bad_request", message: "url is required" },
+            StubErrorCase { target: "/api/v1/artwork?url=https%3A%2F%2F127.0.0.1%5C%40mzstatic.com%2Fa.jpg", request_id: "p44-art-backslash", code: "unsafe_request", message: "artwork url must not contain backslashes" },
             StubErrorCase { target: "/api/v1/artwork?url=%20", request_id: "p44-art-blank", code: "bad_request", message: "url is required" },
             StubErrorCase { target: "/api/v1/artwork?url=https%3A%2F%2Fmzstatic.com%2Fa.jpg&size=15", request_id: "p44-art-low", code: "bad_request", message: "size must be an integer between 16 and 3000" },
             StubErrorCase { target: "/api/v1/artwork?url=https%3A%2F%2Fmzstatic.com%2Fa.jpg&size=3001", request_id: "p44-art-high", code: "bad_request", message: "size must be an integer between 16 and 3000" },
@@ -2784,9 +2802,13 @@ test "suggest GET and POST stubs validate inputs before feature unavailability" 
         std.sys.Env.Test.set("ANTRA_ENGINE_PATH", "/missing-engine")
         std.sys.Env.Test.set("ANTRA_API_RATE_LIMIT", "100")
         let reason: str = "feature is not yet ported to the Blood-native engine"
-        let success_get: [StubRouteCase; 2] = [
+        let unicode_artist: str = std.text.repeat("%C3%A9", 200u64)
+        let padded_artist: str = "%20${std.text.repeat("a", 200u64)}%20"
+        let success_get: [StubRouteCase; 4] = [
             StubRouteCase { target: "/api/v1/suggest?artist=Radiohead&song=Creep", request_id: "p44-sg-ok" },
             StubRouteCase { target: "/api/v1/suggest?artist=%20Radiohead%20&song=%20Creep%20", request_id: "p44-sg-trim" },
+            StubRouteCase { target: "/api/v1/suggest?artist=${unicode_artist}&song=Creep", request_id: "p44-sg-unicode" },
+            StubRouteCase { target: "/api/v1/suggest?artist=${padded_artist}&song=Creep", request_id: "p44-sg-padded" },
         ]
         for c in success_get {
             let resp: http.Response = app_call(.Get, c.target, "X-Request-ID: ${c.request_id}\r\n")
@@ -2800,6 +2822,13 @@ test "suggest GET and POST stubs validate inputs before feature unavailability" 
         assert response_text(post_ok) == "{\"error\":{\"code\":\"feature_unavailable\",\"message\":\"${reason}\",\"details\":null},\"request_id\":\"p44-sp-ok\"}"
         let post_trim: http.Response = app_call(.Post, "/api/v1/suggest", "Content-Type: application/json\r\nX-Request-ID: p44-sp-trim\r\n", "\"  ambient  \"")
         assert post_trim.status == 503u16
+        let unicode_2000: str = std.text.repeat("\\u00e9", 2000u64)
+        let post_unicode_body: str = "\"${unicode_2000}\""
+        let post_unicode: http.Response = app_call(.Post, "/api/v1/suggest", "Content-Type: application/json\r\nX-Request-ID: p44-sp-unicode\r\n", post_unicode_body)
+        assert post_unicode.status == 503u16
+        let post_padded_body: str = "\"  ${unicode_2000}  \""
+        let post_padded: http.Response = app_call(.Post, "/api/v1/suggest", "Content-Type: application/json\r\nX-Request-ID: p44-sp-padded\r\n", post_padded_body)
+        assert post_padded.status == 503u16
 
         let get_errors: [StubErrorCase; 4] = [
             StubErrorCase { target: "/api/v1/suggest", request_id: "p44-sg-missing", code: "bad_request", message: "artist and song must not be blank" },
@@ -2820,6 +2849,15 @@ test "suggest GET and POST stubs validate inputs before feature unavailability" 
         let long_song_resp: http.Response = app_call(.Get, "/api/v1/suggest?artist=A&song=${long_artist}", "X-Request-ID: p44-sg-long-s\r\n")
         assert long_song_resp.status == 400u16
         assert response_text(long_song_resp) == "{\"error\":{\"code\":\"bad_request\",\"message\":\"artist and song must be at most 200 characters\",\"details\":null},\"request_id\":\"p44-sg-long-s\"}"
+        let unicode_201: str = std.text.repeat("%C3%A9", 201u64)
+        let long_unicode_resp: http.Response = app_call(.Get, "/api/v1/suggest?artist=${unicode_201}&song=Creep", "X-Request-ID: p44-sg-long-unicode\r\n")
+        assert long_unicode_resp.status == 400u16
+        assert response_text(long_unicode_resp) == "{\"error\":{\"code\":\"bad_request\",\"message\":\"artist and song must be at most 200 characters\",\"details\":null},\"request_id\":\"p44-sg-long-unicode\"}"
+        let unicode_2001: str = std.text.repeat("\\u00e9", 2001u64)
+        let post_long_unicode_body: str = "\"${unicode_2001}\""
+        let long_unicode_post: http.Response = app_call(.Post, "/api/v1/suggest", "Content-Type: application/json\r\nX-Request-ID: p44-sp-long-unicode\r\n", post_long_unicode_body)
+        assert long_unicode_post.status == 400u16
+        assert response_text(long_unicode_post) == "{\"error\":{\"code\":\"bad_request\",\"message\":\"input must be at most 2000 characters\",\"details\":null},\"request_id\":\"p44-sp-long-unicode\"}"
 
         let post_errors: [StubErrorCase; 9] = [
             StubErrorCase { target: "", request_id: "p44-sp-empty", code: "bad_request", message: "request body must be valid JSON" },
