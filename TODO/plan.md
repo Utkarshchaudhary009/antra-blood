@@ -396,7 +396,7 @@ Mandatory gate for every phase PR:
   - Verify: tests for defaults, env overrides, invalid numeric fallback/bounds, and a redaction
     test proving tokens never appear in debug output or errors.
 
-- [ ] P47: Tunnel URL extraction.
+- [x] P47: Tunnel URL extraction.
   - Scope: parse `https://<subdomain>.trycloudflare.com` from cloudflared logs, rejecting malformed
     hosts and handling multiple occurrences. Files: `src/tunnel.blood`.
   - Verify: edge-case tests for prefix/suffix text, multiple URLs, hyphens/dots rules, lookalike
