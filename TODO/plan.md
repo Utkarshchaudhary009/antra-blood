@@ -415,7 +415,7 @@ Mandatory gate for every phase PR:
   - Verify: stub-client tests asserting method/path/body/headers, publish-once across loop
     iterations, skip outcome, retry count on 429, and failure outcome without secret logging.
 
-- [ ] P50: Local readiness and tunnel verification.
+- [x] P50: Local readiness and tunnel verification.
   - Scope: poll local service health until ready and probe tunnel URL until 2xx, with bounded
     attempts and injectable sleep/client. Files: `src/tunnel.blood`.
   - Verify: tests for immediate ready, delayed ready, timeout exhausted, non-2xx tunnel responses,
