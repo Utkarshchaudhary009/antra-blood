@@ -2207,3 +2207,122 @@ test "tag stub validates requests and gates disabled writes before feature unava
         assert response_text(with_prov) == "{\"error\":{\"code\":\"feature_unavailable\",\"message\":\"${unported}\",\"details\":null},\"request_id\":\"ft-provenance\"}"
     }
 }
+
+@derive(Copy, Eq)
+priv enum TraversalRoute {
+    Albums,
+    Songs,
+    Candidates,
+    DedupeAlbums,
+    DedupeSongs,
+    Cleanup,
+    Inspect,
+}
+
+priv struct TraversalRouteCase {
+    label: str
+    route: TraversalRoute
+}
+
+priv struct ConfinementAttack {
+    label: str
+    query_value: str
+    json_value: str
+}
+
+priv struct RootInputCase {
+    label: str
+    route: TraversalRoute
+    query_value: str
+    json_value: str
+    expected_status: u16
+    expected_part: str
+}
+
+priv fn traversal_call(
+    route: TraversalRoute,
+    request_id: str,
+    query_value: str,
+    json_value: str,
+) -> http.Response needs { http.App } {
+    let headers: str = "Content-Type: application/json\r\nX-Request-ID: ${request_id}\r\n"
+    match route {
+        .Albums => app_call(.Get, "/api/v1/library/duplicates/albums?root=${query_value}", "X-Request-ID: ${request_id}\r\n"),
+        .Songs => app_call(.Get, "/api/v1/library/duplicates/songs?root=${query_value}", "X-Request-ID: ${request_id}\r\n"),
+        .Candidates => app_call(.Get, "/api/v1/library/cleanup/candidates?root=${query_value}", "X-Request-ID: ${request_id}\r\n"),
+        .DedupeAlbums => app_call(.Post, "/api/v1/library/dedupe/albums", headers, "{\"root\":${json_value}}"),
+        .DedupeSongs => app_call(.Post, "/api/v1/library/dedupe/songs", headers, "{\"root\":${json_value}}"),
+        .Cleanup => app_call(.Post, "/api/v1/library/cleanup", headers, "{\"root\":${json_value}}"),
+        .Inspect => app_call(.Post, "/api/v1/files/inspect", headers, "{\"path\":${json_value}}"),
+    }
+}
+
+test "library and file routes reject confinement escapes and null or empty roots without side effects" {
+    provide { std.sys.Env.Test, std.sys.Clock.Fixed, std.sys.MemFs, AntraApp } {
+        std.sys.Env.Test.set("HOME", "/home/tester")
+        std.sys.Env.Test.set("ANTRA_ENGINE_PATH", "/missing-engine")
+        std.sys.Env.Test.set("ANTRA_LIBRARY_ROOT", "/lib")
+        std.sys.Env.Test.set("ANTRA_ALLOW_WRITES", "0")
+        std.sys.Env.Test.set("ANTRA_API_RATE_LIMIT", "200")
+        std.sys.Fs.make_dir_all("/lib/keep")?
+        std.sys.Fs.make_dir_all("/outside")?
+        std.sys.Fs.write("/lib/keep/keep.mp3", std.bytes.of_str("inside"))?
+        std.sys.Fs.write("/outside/secret.mp3", std.bytes.of_str("outside"))?
+        std.sys.Fs.symlink("/outside", "/lib/escape")?
+
+        let routes: [TraversalRouteCase; 7] = [
+            TraversalRouteCase { label: "albums", route: .Albums },
+            TraversalRouteCase { label: "songs", route: .Songs },
+            TraversalRouteCase { label: "candidates", route: .Candidates },
+            TraversalRouteCase { label: "dedupe-albums", route: .DedupeAlbums },
+            TraversalRouteCase { label: "dedupe-songs", route: .DedupeSongs },
+            TraversalRouteCase { label: "cleanup", route: .Cleanup },
+            TraversalRouteCase { label: "inspect", route: .Inspect },
+        ]
+        let attacks: [ConfinementAttack; 3] = [
+            ConfinementAttack { label: "traversal", query_value: "..%2Foutside", json_value: "\"../outside\"" },
+            ConfinementAttack { label: "symlink", query_value: "escape", json_value: "\"escape\"" },
+            ConfinementAttack { label: "absolute", query_value: "%2Foutside", json_value: "\"/outside\"" },
+        ]
+        for route in routes {
+            for attack in attacks {
+                let request_id: str = "p40-${route.label}-${attack.label}"
+                let resp: http.Response = traversal_call(route.route, request_id, attack.query_value, attack.json_value)
+                assert resp.status == 400u16
+                assert_error_headers(resp, request_id)
+                let body: str = response_text(resp)
+                assert body.contains("\"code\":\"unsafe_request\"")
+                assert !body.contains("/outside")
+            }
+        }
+        assert std.sys.Fs.read_text("/lib/keep/keep.mp3")? == "inside"
+        assert std.sys.Fs.read_text("/outside/secret.mp3")? == "outside"
+        assert response_text(app_call(.Get, "/api/v1/jobs", "X-Request-ID: p40-jobs\r\n")) == "{\"count\":0,\"jobs\":[]}"
+
+        let root_cases: [RootInputCase; 11] = [
+            RootInputCase { label: "albums-empty", route: .Albums, query_value: "", json_value: "\"\"", expected_status: 400u16, expected_part: "\"code\":\"unsafe_request\"" },
+            RootInputCase { label: "songs-empty", route: .Songs, query_value: "", json_value: "\"\"", expected_status: 400u16, expected_part: "\"code\":\"unsafe_request\"" },
+            RootInputCase { label: "candidates-empty", route: .Candidates, query_value: "", json_value: "\"\"", expected_status: 400u16, expected_part: "\"code\":\"unsafe_request\"" },
+            RootInputCase { label: "dedupe-albums-empty", route: .DedupeAlbums, query_value: "", json_value: "\"\"", expected_status: 400u16, expected_part: "\"code\":\"unsafe_request\"" },
+            RootInputCase { label: "dedupe-songs-empty", route: .DedupeSongs, query_value: "", json_value: "\"\"", expected_status: 400u16, expected_part: "\"code\":\"unsafe_request\"" },
+            RootInputCase { label: "cleanup-empty", route: .Cleanup, query_value: "", json_value: "\"\"", expected_status: 400u16, expected_part: "\"code\":\"unsafe_request\"" },
+            RootInputCase { label: "inspect-empty", route: .Inspect, query_value: "", json_value: "\"\"", expected_status: 400u16, expected_part: "\"message\":\"path is required\"" },
+            RootInputCase { label: "inspect-null", route: .Inspect, query_value: "", json_value: "null", expected_status: 400u16, expected_part: "\"message\":\"path must be a string\"" },
+            RootInputCase { label: "dedupe-albums-null", route: .DedupeAlbums, query_value: "", json_value: "null", expected_status: 202u16, expected_part: "\"poll_url\":\"/api/v1/jobs/" },
+            RootInputCase { label: "dedupe-songs-null", route: .DedupeSongs, query_value: "", json_value: "null", expected_status: 202u16, expected_part: "\"poll_url\":\"/api/v1/jobs/" },
+            RootInputCase { label: "cleanup-null", route: .Cleanup, query_value: "", json_value: "null", expected_status: 202u16, expected_part: "\"poll_url\":\"/api/v1/jobs/" },
+        ]
+        for c in root_cases {
+            let request_id: str = "p40-${c.label}"
+            let resp: http.Response = traversal_call(c.route, request_id, c.query_value, c.json_value)
+            assert resp.status == c.expected_status
+            let body: str = response_text(resp)
+            assert body.contains(c.expected_part)
+            if c.expected_status == 400u16 {
+                assert_error_headers(resp, request_id)
+            }
+        }
+        assert std.sys.Fs.read_text("/lib/keep/keep.mp3")? == "inside"
+        assert std.sys.Fs.read_text("/outside/secret.mp3")? == "outside"
+    }
+}

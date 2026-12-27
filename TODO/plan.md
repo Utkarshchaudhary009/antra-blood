@@ -344,7 +344,7 @@ Mandatory gate for every phase PR:
   - Verify: tests assert exact status/envelope for each route, malformed body still rejected as
     400 where Antra does, and no subprocess/engine call occurs.
 
-- [ ] P40: Library/files traversal regression suite.
+- [x] P40: Library/files traversal regression suite.
   - Scope: single table-driven regression over every library/file route attempting traversal,
     symlink escape, absolute outside root, and null/empty root. Files: tests only.
   - Verify: every route returns 400 `unsafe_request` (or documented equivalent) with no file
