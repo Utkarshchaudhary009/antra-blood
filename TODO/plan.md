@@ -337,7 +337,7 @@ Mandatory gate for every phase PR:
   - Verify: table-driven tests for each case, asserting status, code, and no path leakage outside
     root; large sparse fixture does not get fully loaded.
 
-- [ ] P39: Unported file feature stubs.
+- [x] P39: Unported file feature stubs.
   - Scope: `POST /api/v1/files/analyze`, `/files/lyrics`, and `/files/tag` return 503
     `feature_unavailable` with truthful reason; tag checks writes-disabled first or matches Antra
     order. Files: `src/features.blood`, `src/app.blood`.
