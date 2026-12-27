@@ -326,7 +326,7 @@ Mandatory gate for every phase PR:
   - Verify: FLAC/ID3 fixtures assert exact inspect JSON for present/absent artwork, lyrics, synced
     lyrics and metadata; files over 256 KiB still yield tags from the bounded prefix.
 
-- [ ] P37c: Embedded MP4/M4A inspect flags.
+- [x] P37c: Embedded MP4/M4A inspect flags.
   - Scope: populate embedded artwork, lyrics, album, title and artist in the file inspect summary
     for M4A and MP4 matching Antra. Files: `src/library.blood`.
   - Verify: MP4 fixture asserts exact inspect JSON for artwork, lyrics and metadata.
