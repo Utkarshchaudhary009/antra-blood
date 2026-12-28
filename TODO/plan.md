@@ -569,7 +569,7 @@ Upstream reference (`anandprtp/antra` @ `88503658` and `afterlife/app/`):
     429 cooldown rotation and recovery, and exact streamable source/format matrix (Apple ALAC/AAC,
     Qobuz FLAC, Tidal FLAC/AAC; Deezer/MP3 rejected for raw relay).
 
-- [ ] P64: Stream target builder and `/api/v1/track/download` relay.
+- [x] P64: Stream target builder and `/api/v1/track/download` relay.
   - Scope: map resolved `(TrackMetadata, adapter, result)` to a validated upstream
     `GET {base}/api/stream/{id}` target gated by P63's `can_stream_source(source, format)` matrix
     (strict mirror host allowlist, no SSRF, only `X-API-Key`/`User-Agent`/`Accept` sent upstream).
@@ -578,7 +578,8 @@ Upstream reference (`anandprtp/antra` @ `88503658` and `afterlife/app/`):
     `Last-Modified`, `Cache-Control`, plus sanitized `Content-Disposition`; `stream=false` or any
     non-relayable source/format returns truthful 503 `feature_unavailable` until local `ffmpeg`
     transcoding/tagging is ported). Retire P44's `/api/v1/track/download` stub and update the P45
-    route inventory test (11 → 10 stubs). Files: `src/resolver.blood`, `src/app.blood`.
+    route inventory test (10 → 9 stubs; plan text originally said 11 → 10). Files:
+    `src/resolver.blood`, `src/app.blood`.
   - Verify: stub-client tests for `stream=true` 200/206 relay headers, filename sanitization,
     stripped cookies/caller headers, host-allowlist rejection on crafted mirror URLs, non-relayable
     source/format and `stream=false` returning truthful 503, and 502/503 when no mirror is
