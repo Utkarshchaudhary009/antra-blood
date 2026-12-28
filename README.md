@@ -123,6 +123,18 @@ Credential variables are read only when their feature runs and have no committed
 
 Unregistered paths return 404 `not_found`; wrong methods on registered paths return 405 `method_not_allowed` with `Allow` and `details: null`. `/docs` and `/openapi.json` are advertised by `/` but intentionally not served (404); track this omission in the parity matrix.
 
+## Contract differences from reference Antra
+
+These differences from the Python FastAPI service are intentional and covered by tests:
+
+- **Validation errors**: malformed query/body values return 400 `bad_request` (or `unsafe_request`) in the standard error envelope; FastAPI/Pydantic returns 422 with a `detail` array. Unknown fields still follow the reference models where implemented.
+- **Trailing slashes**: paths with an unexpected trailing slash return 404; FastAPI issues a 307 redirect to the canonical route.
+- **CORS preflight**: `OPTIONS` preflight returns 204 with an empty body; Starlette's CORS middleware returns 200.
+- **Malformed job IDs**: IDs outside 1–128 alphanumerics return 400 before lookup; the reference passes any path segment to job lookup and returns 404 when absent.
+- **Synchronous jobs**: library write endpoints execute their work before responding, so `status` in the 202 body is already terminal and the SSE stream replays recorded events and closes. The reference returns `queued` immediately and runs work in a background thread pool.
+- **Library writes when disabled**: non-dry-run library writes with `ANTRA_ALLOW_WRITES` unset return immediate 403 `forbidden`; the reference accepts 202 and fails the background job.
+- **Engine and feature detection**: `/health` and `/api/v1/system/status` treat the configured engine path as an accessible directory and report only Blood-native features as available; Python feature-module imports are never performed. `ANTRA_ENGINE_PATH` therefore does not change which features are marked available beyond the `engine_found` gate.
+
 ## Parity gaps
 
 Native today: system routes, request context/CORS/rate limiting/error envelope, playlist formats/export/import, jobs and SSE, library duplicate/cleanup scans and write jobs, and file inspection with embedded FLAC/ID3/MP4 tags.

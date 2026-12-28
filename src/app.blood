@@ -2130,7 +2130,7 @@ test "job events route streams sse frames for a completed job and envelopes miss
         assert resp.header("X-Accel-Buffering") == .Some("no")
         assert resp.header(REQUEST_ID_HEADER) == .Some("events-1")
         assert resp.header("Access-Control-Allow-Origin") == .Some("*")
-        let expected: str = "data: {\"job_id\":\"eventjob1\",\"type\":\"queued\",\"status\":\"queued\",\"at_ns\":1000000000}\n\ndata: {\"job_id\":\"eventjob1\",\"type\":\"started\",\"status\":\"running\",\"at_ns\":1200000000}\n\ndata: {\"job_id\":\"eventjob1\",\"type\":\"finished\",\"status\":\"succeeded\",\"at_ns\":2700000000}\n\ndata: {\"job_id\":\"eventjob1\",\"type\":\"done\",\"result\":9,\"error\":null}\n\n"
+        let expected: str = "data: {\"job_id\":\"eventjob1\",\"type\":\"queued\",\"at\":1.0}\n\ndata: {\"job_id\":\"eventjob1\",\"type\":\"started\",\"at\":1.2}\n\ndata: {\"job_id\":\"eventjob1\",\"type\":\"finished\",\"status\":\"succeeded\",\"at\":2.7}\n\ndata: {\"job_id\":\"eventjob1\",\"type\":\"done\",\"result\":9,\"error\":null}\n\n"
         assert response_text(resp) == expected
         assert !response_text(resp).contains("SENTINEL")
 
@@ -2162,7 +2162,7 @@ test "job events route streams sse frames for a completed job and envelopes miss
         let active_resp: http.Response = app_call(.Get, "/api/v1/jobs/activejob1/events", "X-Request-ID: events-active\r\n")
         assert active_resp.status == 200u16
         assert active_resp.header("Content-Type") == .Some("text/event-stream")
-        let active_expected: str = "data: {\"job_id\":\"activejob1\",\"type\":\"queued\",\"status\":\"queued\",\"at_ns\":1000000000}\n\ndata: {\"job_id\":\"activejob1\",\"type\":\"started\",\"status\":\"running\",\"at_ns\":1200000000}\n\n"
+        let active_expected: str = "data: {\"job_id\":\"activejob1\",\"type\":\"queued\",\"at\":1.0}\n\ndata: {\"job_id\":\"activejob1\",\"type\":\"started\",\"at\":1.2}\n\n"
         assert response_text(active_resp) == active_expected
     }
 }

@@ -505,8 +505,10 @@ pub fn sse_stream(job: Job) -> str {
         let frame: std.json.ObjectBuilder = antra.jsonutil.obj()
         antra.jsonutil.put_str(mut frame, "job_id", job.id)
         antra.jsonutil.put_str(mut frame, "type", event.kind)
-        antra.jsonutil.put_str(mut frame, "status", status_str(event.status))
-        antra.jsonutil.put_i64(mut frame, "at_ns", event.at_ns)
+        if event.kind == "finished" {
+            antra.jsonutil.put_str(mut frame, "status", status_str(event.status))
+        }
+        antra.jsonutil.put_value(mut frame, "at", std.json.Value.from_f64(ns_to_seconds(event.at_ns)))
         out.push(sse_frame(antra.jsonutil.finish(move frame)))
     }
     if status_is_terminal(job.status) {
