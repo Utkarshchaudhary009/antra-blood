@@ -2650,3 +2650,1366 @@ test "spotify token and search failures map malformed and 5xx to 502" {
         }
     }
 }
+
+// ── P62: Track metadata resolver (Apple & Spotify URLs) ──────────────────────
+
+pub const ITUNES_LOOKUP_URL: str = "https://itunes.apple.com/lookup"
+pub const SPOTIFY_API_BASE_URL: str = "https://api.spotify.com/v1"
+priv const MAX_SPOTIFY_METADATA_PAGES: u64 = 20u64
+
+pub struct MetadataTrack {
+    pub title: str
+    pub artists: Vec<str>
+    pub album: str
+    pub artist_string: str
+    pub isrc: Option<str>
+    pub duration_ms: Option<i64>
+    pub track_number: Option<i64>
+    pub disc_number: Option<i64>
+    pub release_date: Option<str>
+    pub genres: Vec<str>
+    pub composer: Option<str>
+    pub spotify_url: Option<str>
+    pub artwork_url: Option<str>
+    pub source: str
+}
+
+pub struct MetadataResponse {
+    pub url: str
+    pub track_count: i64
+    pub playlist_name: Option<str>
+    pub playlist_owner: Option<str>
+    pub cover_art_url: Option<str>
+    pub tracks: Vec<MetadataTrack>
+}
+
+pub fn metadata_track_value(item: MetadataTrack) -> std.json.Value {
+    let o: std.json.ObjectBuilder = antra.jsonutil.obj()
+    antra.jsonutil.put_str(mut o, "title", item.title)
+    let artists: buf<std.json.Value> = antra.jsonutil.arr()
+    for artist in item.artists {
+        antra.jsonutil.push_str(mut artists, artist)
+    }
+    antra.jsonutil.put_value(mut o, "artists", antra.jsonutil.list(move artists))
+    antra.jsonutil.put_str(mut o, "album", item.album)
+    antra.jsonutil.put_str(mut o, "artist_string", item.artist_string)
+    match item.isrc {
+        .Some(value) => antra.jsonutil.put_str(mut o, "isrc", value),
+        .None => antra.jsonutil.put_null(mut o, "isrc"),
+    }
+    match item.duration_ms {
+        .Some(value) => antra.jsonutil.put_i64(mut o, "duration_ms", value),
+        .None => antra.jsonutil.put_null(mut o, "duration_ms"),
+    }
+    match item.track_number {
+        .Some(value) => antra.jsonutil.put_i64(mut o, "track_number", value),
+        .None => antra.jsonutil.put_null(mut o, "track_number"),
+    }
+    match item.disc_number {
+        .Some(value) => antra.jsonutil.put_i64(mut o, "disc_number", value),
+        .None => antra.jsonutil.put_null(mut o, "disc_number"),
+    }
+    match item.release_date {
+        .Some(value) => antra.jsonutil.put_str(mut o, "release_date", value),
+        .None => antra.jsonutil.put_null(mut o, "release_date"),
+    }
+    let genres: buf<std.json.Value> = antra.jsonutil.arr()
+    for genre in item.genres {
+        antra.jsonutil.push_str(mut genres, genre)
+    }
+    antra.jsonutil.put_value(mut o, "genres", antra.jsonutil.list(move genres))
+    match item.composer {
+        .Some(value) => antra.jsonutil.put_str(mut o, "composer", value),
+        .None => antra.jsonutil.put_null(mut o, "composer"),
+    }
+    match item.spotify_url {
+        .Some(value) => antra.jsonutil.put_str(mut o, "spotify_url", value),
+        .None => antra.jsonutil.put_null(mut o, "spotify_url"),
+    }
+    match item.artwork_url {
+        .Some(value) => antra.jsonutil.put_str(mut o, "artwork_url", value),
+        .None => antra.jsonutil.put_null(mut o, "artwork_url"),
+    }
+    antra.jsonutil.put_str(mut o, "source", item.source)
+    antra.jsonutil.finish(move o)
+}
+
+pub fn metadata_response_value(resp: MetadataResponse) -> std.json.Value {
+    let o: std.json.ObjectBuilder = antra.jsonutil.obj()
+    antra.jsonutil.put_str(mut o, "url", resp.url)
+    antra.jsonutil.put_i64(mut o, "track_count", resp.track_count)
+    match resp.playlist_name {
+        .Some(value) => antra.jsonutil.put_str(mut o, "playlist_name", value),
+        .None => antra.jsonutil.put_null(mut o, "playlist_name"),
+    }
+    match resp.playlist_owner {
+        .Some(value) => antra.jsonutil.put_str(mut o, "playlist_owner", value),
+        .None => antra.jsonutil.put_null(mut o, "playlist_owner"),
+    }
+    match resp.cover_art_url {
+        .Some(value) => antra.jsonutil.put_str(mut o, "cover_art_url", value),
+        .None => antra.jsonutil.put_null(mut o, "cover_art_url"),
+    }
+    let tracks: buf<std.json.Value> = antra.jsonutil.arr()
+    for track in resp.tracks {
+        antra.jsonutil.push_value(mut tracks, metadata_track_value(track))
+    }
+    antra.jsonutil.put_value(mut o, "tracks", antra.jsonutil.list(move tracks))
+    antra.jsonutil.finish(move o)
+}
+
+@derive(std.Eq)
+pub enum MetadataTarget {
+    AppleSong { storefront: str, id: str }
+    AppleAlbum { storefront: str, id: str }
+    ApplePlaylist { storefront: str, id: str }
+    SpotifyTrack { id: str }
+    SpotifyAlbum { id: str }
+    SpotifyPlaylist { id: str }
+}
+
+priv fn is_two_letter_storefront(seg: str) -> bool {
+    if seg.len() != 2u64 {
+        return false
+    }
+    let a: u8 = ascii_lower_byte(seg.byte(0u64))
+    let b: u8 = ascii_lower_byte(seg.byte(1u64))
+    a >= 97u8 && a <= 122u8 && b >= 97u8 && b <= 122u8
+}
+
+priv fn is_spotify_id(id: str) -> bool {
+    if id.len() == 0u64 || id.len() > 64u64 {
+        return false
+    }
+    for i in 0..id.len() {
+        let b: u8 = id.byte(i)
+        let ok: bool = (b >= 48u8 && b <= 57u8)
+            || (b >= 65u8 && b <= 90u8)
+            || (b >= 97u8 && b <= 122u8)
+        if !ok {
+            return false
+        }
+    }
+    true
+}
+
+priv fn is_apple_playlist_id(id: str) -> bool {
+    if !id.starts_with("pl.") || id.len() <= 3u64 || id.len() > 128u64 {
+        return false
+    }
+    for i in 3..id.len() {
+        let b: u8 = id.byte(i)
+        let ok: bool = (b >= 48u8 && b <= 57u8)
+            || (b >= 65u8 && b <= 90u8)
+            || (b >= 97u8 && b <= 122u8)
+            || b == 45u8
+        if !ok {
+            return false
+        }
+    }
+    true
+}
+
+priv fn query_value_raw(query: str, key: str) -> Option<str> {
+    if query.len() == 0u64 {
+        return .None
+    }
+    for part in query.split("&") {
+        let eq: u64 = part.find("=") ?? part.len()
+        if eq < part.len() {
+            let k: str = part[0..eq].clone()
+            if k == key {
+                return .Some(part[eq + 1u64..part.len()].clone())
+            }
+        }
+    }
+    .None
+}
+
+priv fn split_path_segments(path: str) -> Vec<str> {
+    let out: Vec<str> = Vec.new()
+    for part in path.split("/") {
+        if part.len() > 0u64 {
+            out.push(part.clone())
+        }
+    }
+    out
+}
+
+priv fn parse_apple_target(path: str, query: str) -> MetadataTarget fails { antra.errors.AppError } {
+    let segs: Vec<str> = split_path_segments(path)
+    if segs.len() < 2u64 {
+        fail antra.errors.bad_request("invalid Apple Music URL")
+    }
+    let idx: u64 = 0u64
+    let storefront: str = "us"
+    if is_two_letter_storefront(segs[0u64]) {
+        storefront = std.text.ascii_lower_str(segs[0u64])
+        idx = 1u64
+    }
+    if idx + 1u64 >= segs.len() {
+        fail antra.errors.bad_request("invalid Apple Music URL")
+    }
+    let kind: str = std.text.ascii_lower_str(segs[idx])
+    let last_id: str = segs[segs.len() - 1u64].clone()
+    let remaining: u64 = segs.len() - idx
+    if kind == "album" {
+        if (remaining != 2u64 && remaining != 3u64) || !all_digits(last_id) {
+            fail antra.errors.bad_request("invalid Apple Music album URL")
+        }
+        match query_value_raw(query, "i") {
+            .Some(track_id) => {
+                if !all_digits(track_id) {
+                    fail antra.errors.bad_request("invalid Apple Music track id")
+                }
+                MetadataTarget.AppleSong { storefront, id: track_id }
+            },
+            .None => MetadataTarget.AppleAlbum { storefront, id: last_id },
+        }
+    } else if kind == "song" {
+        if (remaining != 2u64 && remaining != 3u64) || !all_digits(last_id) {
+            fail antra.errors.bad_request("invalid Apple Music song URL")
+        }
+        MetadataTarget.AppleSong { storefront, id: last_id }
+    } else if kind == "playlist" {
+        if (remaining != 2u64 && remaining != 3u64) || !is_apple_playlist_id(last_id) {
+            fail antra.errors.bad_request("invalid Apple Music playlist URL")
+        }
+        MetadataTarget.ApplePlaylist { storefront, id: last_id }
+    } else {
+        fail antra.errors.bad_request("unsupported Apple Music URL type")
+    }
+}
+
+priv fn parse_spotify_target(path: str) -> MetadataTarget fails { antra.errors.AppError } {
+    let segs: Vec<str> = split_path_segments(path)
+    let idx: u64 = 0u64
+    if segs.len() > 0u64 && std.text.ascii_lower_str(segs[0u64]).starts_with("intl-") {
+        idx = 1u64
+    }
+    if segs.len() - idx != 2u64 {
+        fail antra.errors.bad_request("invalid Spotify URL")
+    }
+    let kind: str = std.text.ascii_lower_str(segs[idx])
+    let id: str = segs[idx + 1u64].clone()
+    if !is_spotify_id(id) {
+        fail antra.errors.bad_request("invalid Spotify id")
+    }
+    if kind == "track" {
+        MetadataTarget.SpotifyTrack { id }
+    } else if kind == "album" {
+        MetadataTarget.SpotifyAlbum { id }
+    } else if kind == "playlist" {
+        MetadataTarget.SpotifyPlaylist { id }
+    } else {
+        fail antra.errors.bad_request("unsupported Spotify URL type")
+    }
+}
+
+pub fn parse_metadata_url(raw_url: str) -> MetadataTarget fails { antra.errors.AppError } {
+    let trimmed: str = raw_url.trim().clone()
+    if trimmed.len() == 0u64 {
+        fail antra.errors.bad_request("url is required")
+    }
+    for i in 0..trimmed.len() {
+        let b: u8 = trimmed.byte(i)
+        if b <= 32u8 || b == 127u8 || b == 92u8 {
+            fail antra.errors.bad_request("url is invalid")
+        }
+    }
+    let sep: u64 = trimmed.find("://") ?? trimmed.len()
+    if sep == 0u64 || sep + 3u64 >= trimmed.len() {
+        fail antra.errors.bad_request("url must use http or https")
+    }
+    let scheme: str = std.text.ascii_lower_str(trimmed[0..sep].clone())
+    if scheme != "https" && scheme != "http" {
+        fail antra.errors.bad_request("url must use http or https")
+    }
+    let rest: str = trimmed[sep + 3u64..trimmed.len()].clone()
+    let authority_end: u64 = rest.len()
+    let i: u64 = 0u64
+    let scanning: bool = true
+    while i < rest.len() && scanning {
+        let b: u8 = rest.byte(i)
+        if b == 47u8 || b == 63u8 || b == 35u8 {
+            authority_end = i
+            scanning = false
+        } else {
+            i = i + 1u64
+        }
+    }
+    let authority: str = rest[0..authority_end].clone()
+    if authority.len() == 0u64 || authority.contains("@") {
+        fail antra.errors.bad_request("url is invalid")
+    }
+    let host: str = ""
+    let colon: u64 = authority.find(":") ?? authority.len()
+    if colon < authority.len() {
+        let port: str = authority[colon + 1u64..authority.len()].clone()
+        let ok_port: bool = (scheme == "https" && port == "443")
+            || (scheme == "http" && port == "80")
+        if !ok_port {
+            fail antra.errors.bad_request("unsupported metadata URL host")
+        }
+        host = std.text.ascii_lower_str(authority[0..colon].clone())
+    } else {
+        host = std.text.ascii_lower_str(authority)
+    }
+    let tail: str = rest[authority_end..rest.len()].clone()
+    let frag: u64 = tail.find("#") ?? tail.len()
+    let no_frag: str = tail[0..frag].clone()
+    let qpos: u64 = no_frag.find("?") ?? no_frag.len()
+    let path: str = no_frag[0..qpos].clone()
+    let query: str = if qpos + 1u64 < no_frag.len() {
+        no_frag[qpos + 1u64..no_frag.len()].clone()
+    } else {
+        ""
+    }
+    if host == "music.apple.com" {
+        parse_apple_target(path, query)?
+    } else if host == "open.spotify.com" {
+        parse_spotify_target(path)?
+    } else {
+        fail antra.errors.bad_request("unsupported metadata URL host")
+    }
+}
+
+priv fn join_strings(items: Vec<str>, sep: str) -> str {
+    let out: str = ""
+    for i in 0..items.len() {
+        if i > 0u64 {
+            out.push(sep)
+        }
+        out.push(items[i])
+    }
+    out
+}
+
+priv fn split_apple_artists(artist_name: str) -> Vec<str> {
+    let trimmed: str = artist_name.trim().clone()
+    if trimmed.len() == 0u64 {
+        let fallback: Vec<str> = Vec.new()
+        fallback.push("Unknown Artist")
+        return fallback
+    }
+    let out: Vec<str> = Vec.new()
+    let n: u64 = trimmed.len()
+    let start: u64 = 0u64
+    let i: u64 = 0u64
+    while i < n {
+        let b: u8 = trimmed.byte(i)
+        if b == 44u8 || b == 38u8 {
+            let piece: str = trimmed[start..i].trim().clone()
+            if piece.len() > 0u64 {
+                out.push(piece)
+            }
+            i = i + 1u64
+            start = i
+            continue
+        }
+        let sep_len: u64 = 0u64
+        if b == 32u8 {
+            if ascii_prefix_ci(trimmed, i, n, " and ") {
+                sep_len = 5u64
+            } else if ascii_prefix_ci(trimmed, i, n, " feat. ") {
+                sep_len = 7u64
+            } else if ascii_prefix_ci(trimmed, i, n, " feat ") {
+                sep_len = 6u64
+            } else if ascii_prefix_ci(trimmed, i, n, " ft. ") {
+                sep_len = 5u64
+            } else if ascii_prefix_ci(trimmed, i, n, " ft ") {
+                sep_len = 4u64
+            }
+        }
+        if sep_len > 0u64 {
+            let piece: str = trimmed[start..i].trim().clone()
+            if piece.len() > 0u64 {
+                out.push(piece)
+            }
+            i = i + sep_len
+            start = i
+            continue
+        }
+        i = i + 1u64
+    }
+    if start < n {
+        let piece: str = trimmed[start..n].trim().clone()
+        if piece.len() > 0u64 {
+            out.push(piece)
+        }
+    }
+    if out.len() == 0u64 {
+        out.push(trimmed)
+    }
+    out
+}
+
+priv fn upscale_itunes_artwork_size(url: str, size_text: str) -> str {
+    if !url.ends_with("bb.jpg") {
+        return url.clone()
+    }
+    let slash: u64 = 0u64
+    for i in 0..url.len() {
+        if url.byte(i) == 47u8 {
+            slash = i
+        }
+    }
+    if url.len() == 0u64 || url.byte(slash) != 47u8 || slash + 1u64 >= url.len() {
+        return url.clone()
+    }
+    let segment: str = url[slash + 1u64..url.len()].clone()
+    if segment.len() <= 6u64 {
+        return url.clone()
+    }
+    let core: str = segment[0..segment.len() - 6u64].clone()
+    let split: u64 = core.find("x") ?? core.len()
+    if split == core.len() {
+        return url.clone()
+    }
+    let left: str = core[0..split].clone()
+    let right: str = core[split + 1u64..core.len()].clone()
+    if !all_digits(left) || !all_digits(right) {
+        return url.clone()
+    }
+    "${url[0..slash + 1u64].clone()}${size_text}x${size_text}bb.jpg"
+}
+
+priv fn itunes_metadata_artwork(raw: Option<str>) -> Option<str> {
+    match raw {
+        .Some(url) => {
+            let trimmed: str = url.trim().clone()
+            if trimmed.len() == 0u64 {
+                .None
+            } else {
+                .Some(upscale_itunes_artwork_size(trimmed, "1200"))
+            }
+        },
+        .None => .None,
+    }
+}
+
+priv fn normalize_release_date(raw: Option<str>) -> Option<str> {
+    match raw {
+        .Some(text) => {
+            let trimmed: str = text.trim().clone()
+            if trimmed.len() >= 10u64
+                && itunes_year(.Some(trimmed.clone())) is .Some(_)
+                && trimmed.byte(4u64) == 45u8
+                && trimmed.byte(7u64) == 45u8
+            {
+                .Some(trimmed[0..10u64].clone())
+            } else if trimmed.len() >= 4u64 && itunes_year(.Some(trimmed.clone())) is .Some(_) {
+                .Some(trimmed[0..4u64].clone())
+            } else {
+                .None
+            }
+        },
+        .None => .None,
+    }
+}
+
+priv fn fetch_itunes_lookup_rows(
+    id: str,
+    storefront: str,
+) -> buf<std.json.Value> needs { antra.upstream.UpstreamHttp } fails { antra.errors.AppError } {
+    let url: str = "${ITUNES_LOOKUP_URL}?id=${id}&entity=song&country=${storefront}"
+    let response: antra.upstream.UpstreamResponse =
+        antra.upstream.UpstreamHttp.send(antra.upstream.UpstreamRequest.get(url))?
+    if response.status < 200u16 || response.status >= 300u16 {
+        fail antra.errors.upstream_error(
+            "upstream metadata request failed with HTTP ${response.status}")
+    }
+    let text: str = response.text()?
+    if text.trim().len() == 0u64 {
+        fail antra.errors.upstream_error("upstream metadata response was empty")
+    }
+    let parsed: std.json.Value = try {
+        std.json.Value.parse(text)?
+    } catch {
+        std.json.Bad { .. } => fail antra.errors.upstream_error(
+            "upstream metadata response was not valid JSON"),
+    }
+    if !parsed.is_object() {
+        fail antra.errors.upstream_error("upstream metadata response must be a JSON object")
+    }
+    let results: std.json.Value = match json_field(parsed, "results") {
+        .Some(value) => value,
+        .None => fail antra.errors.upstream_error(
+            "upstream metadata response is missing results"),
+    }
+    match results {
+        .List { items } => items,
+        _ => fail antra.errors.upstream_error(
+            "upstream metadata response results must be an array"),
+    }
+}
+
+priv fn decode_apple_metadata_track(
+    row: std.json.Value,
+    fallback_album: str,
+    fallback_artwork: Option<str>,
+    fallback_release_date: Option<str>,
+    fallback_genre: Option<str>,
+) -> Option<MetadataTrack> {
+    let title: str = json_string(row, "trackName") ?? ""
+    let artist_raw: str = json_string(row, "artistName") ?? ""
+    if title.len() == 0u64 || artist_raw.len() == 0u64 {
+        return .None
+    }
+    let artists: Vec<str> = split_apple_artists(artist_raw)
+    let artist_string: str = join_strings(artists, ", ")
+    let raw_album: str = json_string(row, "collectionName") ?? ""
+    let album: str = if raw_album.len() > 0u64 { raw_album } else { fallback_album.clone() }
+    let artwork: Option<str> = match itunes_metadata_artwork(json_string(row, "artworkUrl100")) {
+        .Some(u) => .Some(u),
+        .None => fallback_artwork.clone(),
+    }
+    let release_date: Option<str> = match normalize_release_date(json_string(row, "releaseDate")) {
+        .Some(d) => .Some(d),
+        .None => fallback_release_date.clone(),
+    }
+    let genres: Vec<str> = Vec.new()
+    match json_string(row, "primaryGenreName") {
+        .Some(g) => if g.trim().len() > 0u64 { genres.push(g.trim().clone()) },
+        .None => match fallback_genre {
+            .Some(g) => if g.trim().len() > 0u64 { genres.push(g.trim().clone()) },
+            .None => (),
+        },
+    }
+    let isrc: Option<str> = match json_string(row, "isrc") {
+        .Some(v) => if v.trim().len() > 0u64 { .Some(v.trim().clone()) } else { .None },
+        .None => .None,
+    }
+    .Some(MetadataTrack {
+        title,
+        artists,
+        album,
+        artist_string,
+        isrc,
+        duration_ms: json_i64(row, "trackTimeMillis"),
+        track_number: json_i64(row, "trackNumber"),
+        disc_number: json_i64(row, "discNumber"),
+        release_date,
+        genres,
+        composer: .None,
+        spotify_url: .None,
+        artwork_url: artwork,
+        source: "apple",
+    })
+}
+
+priv fn resolve_apple_metadata(
+    raw_url: str,
+    id: str,
+    storefront: str,
+    is_album: bool,
+) -> MetadataResponse needs { antra.upstream.UpstreamHttp } fails { antra.errors.AppError } {
+    let rows: buf<std.json.Value> = fetch_itunes_lookup_rows(id, storefront)?
+    let tracks: Vec<MetadataTrack> = Vec.new()
+    let collection_name: str = ""
+    let collection_artwork: Option<str> = .None
+    let collection_release_date: Option<str> = .None
+    let collection_genre: Option<str> = .None
+    for i in 0..std.buf.len(rows) {
+        let row: std.json.Value = std.buf.get(rows, i)
+        if !row.is_object() {
+            fail antra.errors.upstream_error(
+                "upstream metadata result must be a JSON object")
+        }
+        let wrapper: str = json_string(row, "wrapperType") ?? ""
+        if wrapper == "collection" {
+            let cname: str = json_string(row, "collectionName") ?? ""
+            if cname.len() > 0u64 {
+                collection_name = cname
+            }
+            if collection_artwork is .None {
+                collection_artwork = itunes_metadata_artwork(json_string(row, "artworkUrl100"))
+            }
+            if collection_release_date is .None {
+                collection_release_date = normalize_release_date(json_string(row, "releaseDate"))
+            }
+            if collection_genre is .None {
+                collection_genre = json_string(row, "primaryGenreName")
+            }
+        }
+    }
+    for i in 0..std.buf.len(rows) {
+        let row: std.json.Value = std.buf.get(rows, i)
+        let wrapper: str = json_string(row, "wrapperType") ?? ""
+        let kind: str = json_string(row, "kind") ?? ""
+        if wrapper == "track" && kind == "song" {
+            match decode_apple_metadata_track(
+                row,
+                collection_name,
+                collection_artwork,
+                collection_release_date,
+                collection_genre,
+            ) {
+                .Some(track) => tracks.push(track),
+                .None => (),
+            }
+        }
+    }
+    if tracks.len() == 0u64 && storefront != "us" {
+        return resolve_apple_metadata(raw_url, id, "us", is_album)?
+    }
+    let cover_art_url: Option<str> = if collection_artwork is .Some(_) {
+        collection_artwork
+    } else if tracks.len() > 0u64 {
+        tracks[0u64].artwork_url.clone()
+    } else {
+        .None
+    }
+    let playlist_name: Option<str> = if is_album && collection_name.len() > 0u64 {
+        .Some(collection_name)
+    } else {
+        .None
+    }
+    MetadataResponse {
+        url: raw_url.clone(),
+        track_count: tracks.len().to_i64(),
+        playlist_name,
+        playlist_owner: .None,
+        cover_art_url,
+        tracks,
+    }
+}
+
+priv fn fetch_itunes_release_date_fill(
+    title: str,
+    artists: Vec<str>,
+    duration_ms: Option<i64>,
+) -> Option<str> needs { antra.upstream.UpstreamHttp } {
+    let query: str = if artists.len() > 0u64 {
+        "${artists[0u64]} ${title}"
+    } else {
+        title.clone()
+    }
+    let rows: buf<std.json.Value> = try {
+        fetch_itunes_rows(query, "song", 5u64)?
+    } catch {
+        antra.errors.AppError { .. } => return .None,
+    }
+    let expected_s: f64 = match duration_ms {
+        .Some(ms) => if ms > 0i64 { ms.to_f64() / 1000.0 } else { 0.0 },
+        .None => 0.0,
+    }
+    let best_score: f64 = 0.0
+    let best_date: Option<str> = .None
+    for i in 0..std.buf.len(rows) {
+        let row: std.json.Value = std.buf.get(rows, i)
+        if !row.is_object() {
+            continue
+        }
+        let cand_title: str = json_string(row, "trackName") ?? ""
+        let cand_artist: str = json_string(row, "artistName") ?? ""
+        let cand_date: Option<str> = normalize_release_date(json_string(row, "releaseDate"))
+        if cand_title.len() == 0u64 || cand_date is .None {
+            continue
+        }
+        if expected_s > 0.0 {
+            match json_i64(row, "trackTimeMillis") {
+                .Some(cand_ms) => {
+                    if cand_ms > 0i64 && !duration_close(expected_s, cand_ms.to_f64() / 1000.0, 10.0) {
+                        continue
+                    }
+                },
+                .None => (),
+            }
+        }
+        let score: f64 = score_similarity(title, artists, cand_title, cand_artist)
+        if score >= 0.70 && score > best_score {
+            best_score = score
+            best_date = cand_date
+        }
+    }
+    best_date
+}
+
+priv fn fill_missing_release_date(
+    move track: MetadataTrack,
+) -> MetadataTrack needs { antra.upstream.UpstreamHttp } {
+    if itunes_year(track.release_date) is .Some(_) {
+        return track
+    }
+    match fetch_itunes_release_date_fill(
+        track.title,
+        track.artists,
+        track.duration_ms,
+    ) {
+        .Some(date) => {
+            let MetadataTrack {
+                title,
+                artists,
+                album,
+                artist_string,
+                isrc,
+                duration_ms,
+                track_number,
+                disc_number,
+                release_date: _,
+                genres,
+                composer,
+                spotify_url,
+                artwork_url,
+                source,
+            } = move track
+            MetadataTrack {
+                title,
+                artists,
+                album,
+                artist_string,
+                isrc,
+                duration_ms,
+                track_number,
+                disc_number,
+                release_date: .Some(date),
+                genres,
+                composer,
+                spotify_url,
+                artwork_url,
+                source,
+            }
+        },
+        .None => track,
+    }
+}
+
+priv fn spotify_metadata_get_json(
+    url: str,
+    credentials: SpotifyCredentials,
+    cache: SpotifyTokenCache,
+    now_ns: u64,
+) -> std.json.Value needs { antra.upstream.UpstreamHttp } fails { antra.errors.AppError } {
+    let token: str = match fetch_spotify_token(credentials, cache, now_ns)? {
+        .Some(value) => value,
+        .None => fail antra.errors.upstream_error(
+            "upstream Spotify authentication or rate limit failed"),
+    }
+    let request: antra.upstream.UpstreamRequest =
+        antra.upstream.UpstreamRequest.get(url).with_bearer(token)
+    let response: antra.upstream.UpstreamResponse =
+        antra.upstream.UpstreamHttp.send(request)?
+    if response.status == 401u16 {
+        invalidate_spotify_token(cache, token)
+        fail antra.errors.upstream_error(
+            "upstream Spotify request failed with HTTP 401")
+    }
+    if response.status == 403u16 || response.status == 429u16 {
+        fail antra.errors.upstream_error(
+            "upstream Spotify request failed with HTTP ${response.status}")
+    }
+    if response.status < 200u16 || response.status >= 300u16 {
+        fail antra.errors.upstream_error(
+            "upstream metadata request failed with HTTP ${response.status}")
+    }
+    let text: str = response.text()?
+    if text.trim().len() == 0u64 {
+        fail antra.errors.upstream_error("upstream metadata response was empty")
+    }
+    let parsed: std.json.Value = try {
+        std.json.Value.parse(text)?
+    } catch {
+        std.json.Bad { .. } => fail antra.errors.upstream_error(
+            "upstream metadata response was not valid JSON"),
+    }
+    if !parsed.is_object() {
+        fail antra.errors.upstream_error("upstream metadata response must be a JSON object")
+    }
+    parsed
+}
+
+priv fn spotify_artist_list(row: std.json.Value) -> Vec<str> {
+    let out: Vec<str> = Vec.new()
+    match json_list(row, "artists") {
+        .Some(items) => {
+            for i in 0..std.buf.len(items) {
+                let item: std.json.Value = std.buf.get(items, i)
+                let name: str = json_string(item, "name") ?? ""
+                if name.trim().len() > 0u64 {
+                    out.push(name.trim().clone())
+                }
+            }
+        },
+        .None => (),
+    }
+    out
+}
+
+priv fn spotify_genre_list(row: std.json.Value) -> Vec<str> {
+    let out: Vec<str> = Vec.new()
+    match json_list(row, "genres") {
+        .Some(items) => {
+            for i in 0..std.buf.len(items) {
+                let item: std.json.Value = std.buf.get(items, i)
+                match item.as_str() {
+                    .Some(name) => if name.trim().len() > 0u64 {
+                        out.push(name.trim().clone())
+                    },
+                    .None => (),
+                }
+            }
+        },
+        .None => (),
+    }
+    out
+}
+
+priv fn spotify_isrc(row: std.json.Value) -> Option<str> {
+    match json_field(row, "external_ids") {
+        .Some(ids) => match json_string(ids, "isrc") {
+            .Some(value) => if value.trim().len() > 0u64 { .Some(value.trim().clone()) } else { .None },
+            .None => .None,
+        },
+        .None => .None,
+    }
+}
+
+priv fn decode_spotify_metadata_track(
+    row: std.json.Value,
+    fallback_album: str,
+    fallback_artwork: Option<str>,
+    fallback_release_date: Option<str>,
+    fallback_genres: Vec<str>,
+) -> Option<MetadataTrack> {
+    let title: str = json_string(row, "name") ?? ""
+    if title.trim().len() == 0u64 {
+        return .None
+    }
+    let id: str = json_string(row, "id") ?? ""
+    let artists: Vec<str> = spotify_artist_list(row)
+    let artist_string: str = join_strings(artists, ", ")
+    let album_name: str = fallback_album.clone()
+    let artwork: Option<str> = fallback_artwork.clone()
+    let release_date: Option<str> = fallback_release_date.clone()
+    match json_field(row, "album") {
+        .Some(album) => {
+            if album.is_object() {
+                let aname: str = json_string(album, "name") ?? ""
+                if aname.len() > 0u64 {
+                    album_name = aname
+                }
+                match spotify_image(album) {
+                    .Some(img) => artwork = .Some(img),
+                    .None => (),
+                }
+                match normalize_release_date(json_string(album, "release_date")) {
+                    .Some(d) => release_date = .Some(d),
+                    .None => (),
+                }
+            }
+        },
+        .None => (),
+    }
+    let genres: Vec<str> = spotify_genre_list(row)
+    if genres.len() == 0u64 {
+        genres = fallback_genres.clone()
+    }
+    let spotify_url: Option<str> = if id.len() > 0u64 {
+        .Some(spotify_external_url(row, "track", id))
+    } else {
+        match json_field(row, "external_urls") {
+            .Some(urls) => json_string(urls, "spotify"),
+            .None => .None,
+        }
+    }
+    .Some(MetadataTrack {
+        title: title.trim().clone(),
+        artists,
+        album: album_name,
+        artist_string,
+        isrc: spotify_isrc(row),
+        duration_ms: json_i64(row, "duration_ms"),
+        track_number: json_i64(row, "track_number"),
+        disc_number: json_i64(row, "disc_number"),
+        release_date,
+        genres,
+        composer: .None,
+        spotify_url,
+        artwork_url: artwork,
+        source: "spotify",
+    })
+}
+
+priv fn safe_spotify_next_url(container: std.json.Value) -> Option<str> {
+    match json_string(container, "next") {
+        .Some(url) => {
+            if url.starts_with("https://api.spotify.com/") {
+                .Some(url)
+            } else {
+                .None
+            }
+        },
+        .None => .None,
+    }
+}
+
+priv fn resolve_spotify_track_metadata(
+    raw_url: str,
+    id: str,
+    credentials: SpotifyCredentials,
+    cache: SpotifyTokenCache,
+    now_ns: u64,
+) -> MetadataResponse needs { antra.upstream.UpstreamHttp } fails { antra.errors.AppError } {
+    let market_encoded: str = ""
+    std.url.encode_component(mut market_encoded, credentials.market)
+    let api_url: str = "${SPOTIFY_API_BASE_URL}/tracks/${id}?market=${market_encoded}"
+    let parsed: std.json.Value = spotify_metadata_get_json(api_url, credentials, cache, now_ns)?
+    let tracks: Vec<MetadataTrack> = Vec.new()
+    let cover_art_url: Option<str> = .None
+    let empty_genres: Vec<str> = Vec.new()
+    match decode_spotify_metadata_track(parsed, "", .None, .None, empty_genres) {
+        .Some(track) => {
+            let filled: MetadataTrack = fill_missing_release_date(move track)
+            cover_art_url = filled.artwork_url.clone()
+            tracks.push(filled)
+        },
+        .None => (),
+    }
+    MetadataResponse {
+        url: raw_url.clone(),
+        track_count: tracks.len().to_i64(),
+        playlist_name: .None,
+        playlist_owner: .None,
+        cover_art_url,
+        tracks,
+    }
+}
+
+priv fn resolve_spotify_album_metadata(
+    raw_url: str,
+    id: str,
+    credentials: SpotifyCredentials,
+    cache: SpotifyTokenCache,
+    now_ns: u64,
+) -> MetadataResponse needs { antra.upstream.UpstreamHttp } fails { antra.errors.AppError } {
+    let market_encoded: str = ""
+    std.url.encode_component(mut market_encoded, credentials.market)
+    let api_url: str = "${SPOTIFY_API_BASE_URL}/albums/${id}?market=${market_encoded}"
+    let parsed: std.json.Value = spotify_metadata_get_json(api_url, credentials, cache, now_ns)?
+    let album_name: str = json_string(parsed, "name") ?? ""
+    let album_artwork: Option<str> = spotify_image(parsed)
+    let album_release_date: Option<str> = normalize_release_date(json_string(parsed, "release_date"))
+    let album_genres: Vec<str> = spotify_genre_list(parsed)
+    let tracks: Vec<MetadataTrack> = Vec.new()
+    let next_url: Option<str> = .None
+    match json_field(parsed, "tracks") {
+        .Some(container) => {
+            if container.is_object() {
+                match json_list(container, "items") {
+                    .Some(items) => {
+                        for i in 0..std.buf.len(items) {
+                            let item: std.json.Value = std.buf.get(items, i)
+                            if item.is_object() {
+                                match decode_spotify_metadata_track(
+                                    item,
+                                    album_name,
+                                    album_artwork,
+                                    album_release_date,
+                                    album_genres,
+                                ) {
+                                    .Some(track) => tracks.push(fill_missing_release_date(move track)),
+                                    .None => (),
+                                }
+                            }
+                        }
+                    },
+                    .None => (),
+                }
+                next_url = safe_spotify_next_url(container)
+            }
+        },
+        .None => (),
+    }
+    let pages: u64 = 1u64
+    while next_url is .Some(page_url) && pages < MAX_SPOTIFY_METADATA_PAGES {
+        let page: std.json.Value = spotify_metadata_get_json(page_url, credentials, cache, now_ns)?
+        next_url = safe_spotify_next_url(page)
+        match json_list(page, "items") {
+            .Some(items) => {
+                for i in 0..std.buf.len(items) {
+                    let item: std.json.Value = std.buf.get(items, i)
+                    if item.is_object() {
+                        match decode_spotify_metadata_track(
+                            item,
+                            album_name,
+                            album_artwork,
+                            album_release_date,
+                            album_genres,
+                        ) {
+                            .Some(track) => tracks.push(fill_missing_release_date(move track)),
+                            .None => (),
+                        }
+                    }
+                }
+            },
+            .None => (),
+        }
+        pages = pages + 1u64
+    }
+    let playlist_name: Option<str> = if album_name.len() > 0u64 {
+        .Some(album_name)
+    } else {
+        .None
+    }
+    MetadataResponse {
+        url: raw_url.clone(),
+        track_count: tracks.len().to_i64(),
+        playlist_name,
+        playlist_owner: .None,
+        cover_art_url: album_artwork,
+        tracks,
+    }
+}
+
+priv fn append_spotify_playlist_items(
+    mut tracks: Vec<MetadataTrack>,
+    container: std.json.Value,
+) needs { antra.upstream.UpstreamHttp } {
+    let empty_genres: Vec<str> = Vec.new()
+    match json_list(container, "items") {
+        .Some(items) => {
+            for i in 0..std.buf.len(items) {
+                let entry: std.json.Value = std.buf.get(items, i)
+                if !entry.is_object() {
+                    continue
+                }
+                match json_field(entry, "track") {
+                    .Some(item) => {
+                        if item.is_object() {
+                            match decode_spotify_metadata_track(
+                                item,
+                                "",
+                                .None,
+                                .None,
+                                empty_genres,
+                            ) {
+                                .Some(track) => tracks.push(fill_missing_release_date(move track)),
+                                .None => (),
+                            }
+                        }
+                    },
+                    .None => (),
+                }
+            }
+        },
+        .None => (),
+    }
+}
+
+priv fn resolve_spotify_playlist_metadata(
+    raw_url: str,
+    id: str,
+    credentials: SpotifyCredentials,
+    cache: SpotifyTokenCache,
+    now_ns: u64,
+) -> MetadataResponse needs { antra.upstream.UpstreamHttp } fails { antra.errors.AppError } {
+    let market_encoded: str = ""
+    std.url.encode_component(mut market_encoded, credentials.market)
+    let api_url: str = "${SPOTIFY_API_BASE_URL}/playlists/${id}?market=${market_encoded}"
+    let parsed: std.json.Value = spotify_metadata_get_json(api_url, credentials, cache, now_ns)?
+    let playlist_name: Option<str> = match json_string(parsed, "name") {
+        .Some(name) => if name.trim().len() > 0u64 { .Some(name.trim().clone()) } else { .None },
+        .None => .None,
+    }
+    let playlist_owner: Option<str> = match json_field(parsed, "owner") {
+        .Some(owner) => {
+            let display: str = json_string(owner, "display_name") ?? ""
+            if display.trim().len() > 0u64 {
+                .Some(display.trim().clone())
+            } else {
+                let oid: str = json_string(owner, "id") ?? ""
+                if oid.trim().len() > 0u64 { .Some(oid.trim().clone()) } else { .None }
+            }
+        },
+        .None => .None,
+    }
+    let cover_art_url: Option<str> = spotify_image(parsed)
+    let tracks: Vec<MetadataTrack> = Vec.new()
+    let next_url: Option<str> = .None
+    match json_field(parsed, "tracks") {
+        .Some(container) => {
+            if container.is_object() {
+                append_spotify_playlist_items(mut tracks, container)
+                next_url = safe_spotify_next_url(container)
+            }
+        },
+        .None => (),
+    }
+    let pages: u64 = 1u64
+    while next_url is .Some(page_url) && pages < MAX_SPOTIFY_METADATA_PAGES {
+        let page: std.json.Value = spotify_metadata_get_json(page_url, credentials, cache, now_ns)?
+        next_url = safe_spotify_next_url(page)
+        append_spotify_playlist_items(mut tracks, page)
+        pages = pages + 1u64
+    }
+    MetadataResponse {
+        url: raw_url.clone(),
+        track_count: tracks.len().to_i64(),
+        playlist_name,
+        playlist_owner,
+        cover_art_url,
+        tracks,
+    }
+}
+
+pub fn resolve_metadata(
+    raw_url: str,
+    settings: antra.config.Settings,
+    cache: SpotifyTokenCache,
+    now_ns: u64,
+) -> MetadataResponse needs { antra.upstream.UpstreamHttp } fails { antra.errors.AppError } {
+    let target: MetadataTarget = parse_metadata_url(raw_url)?
+    match target {
+        .AppleSong { storefront, id } => resolve_apple_metadata(raw_url, id, storefront, false)?,
+        .AppleAlbum { storefront, id } => resolve_apple_metadata(raw_url, id, storefront, true)?,
+        .ApplePlaylist { storefront: _, id: _ } => fail antra.errors.feature_unavailable(
+            "Apple Music playlist metadata requires a developer token"),
+        .SpotifyTrack { id } => {
+            let credentials: SpotifyCredentials = match spotify_credentials(settings) {
+                .Some(value) => value,
+                .None => fail antra.errors.feature_unavailable(
+                    "Spotify credentials are not configured"),
+            }
+            resolve_spotify_track_metadata(raw_url, id, credentials, cache, now_ns)?
+        },
+        .SpotifyAlbum { id } => {
+            let credentials: SpotifyCredentials = match spotify_credentials(settings) {
+                .Some(value) => value,
+                .None => fail antra.errors.feature_unavailable(
+                    "Spotify credentials are not configured"),
+            }
+            resolve_spotify_album_metadata(raw_url, id, credentials, cache, now_ns)?
+        },
+        .SpotifyPlaylist { id } => {
+            let credentials: SpotifyCredentials = match spotify_credentials(settings) {
+                .Some(value) => value,
+                .None => fail antra.errors.feature_unavailable(
+                    "Spotify credentials are not configured"),
+            }
+            resolve_spotify_playlist_metadata(raw_url, id, credentials, cache, now_ns)?
+        },
+    }
+}
+
+// ── P62 Tests ────────────────────────────────────────────────────────────────
+
+const APPLE_SONG_LOOKUP_FIXTURE: str = "{\"resultCount\":1,\"results\":[{\"wrapperType\":\"track\",\"kind\":\"song\",\"trackId\":6781024437,\"trackName\":\"Bohemian Rhapsody\",\"artistName\":\"Queen\",\"collectionName\":\"A Night At The Opera\",\"trackTimeMillis\":355155,\"trackNumber\":11,\"discNumber\":1,\"primaryGenreName\":\"Rock\",\"releaseDate\":\"1975-10-31T12:00:00Z\",\"artworkUrl100\":\"https://is1-ssl.mzstatic.com/image/thumb/a/b/c.jpg/100x100bb.jpg\"}]}"
+const APPLE_ALBUM_LOOKUP_FIXTURE: str = "{\"resultCount\":3,\"results\":[{\"wrapperType\":\"collection\",\"collectionId\":1440818890,\"collectionName\":\"A Night At The Opera\",\"artistName\":\"Queen\",\"primaryGenreName\":\"Rock\",\"releaseDate\":\"1975-11-21T08:00:00Z\",\"artworkUrl100\":\"https://is1-ssl.mzstatic.com/image/thumb/alb/100x100bb.jpg\"},{\"wrapperType\":\"track\",\"kind\":\"song\",\"trackId\":1,\"trackName\":\"Death On Two Legs\",\"artistName\":\"Queen\",\"collectionName\":\"A Night At The Opera\",\"trackTimeMillis\":223000,\"trackNumber\":1,\"discNumber\":1,\"releaseDate\":\"1975-11-21T08:00:00Z\"},{\"wrapperType\":\"track\",\"kind\":\"song\",\"trackId\":2,\"trackName\":\"Lazing On A Sunday Afternoon\",\"artistName\":\"Future, Metro Boomin & The Weeknd\",\"trackTimeMillis\":67000,\"trackNumber\":2,\"discNumber\":1}]}"
+const SPOTIFY_TRACK_METADATA_FIXTURE: str = "{\"id\":\"4uLU6hMCjMI75M1A2tKUQC\",\"name\":\"Never Gonna Give You Up\",\"artists\":[{\"name\":\"Rick Astley\"}],\"album\":{\"name\":\"Whenever You Need Somebody\",\"release_date\":\"1987-07-27\",\"images\":[{\"url\":\"https://i.scdn.co/image/cover.jpg\"}]},\"external_ids\":{\"isrc\":\"GBARL9300135\"},\"external_urls\":{\"spotify\":\"https://open.spotify.com/track/4uLU6hMCjMI75M1A2tKUQC\"},\"duration_ms\":213573,\"track_number\":1,\"disc_number\":1,\"genres\":[]}"
+const SPOTIFY_TRACK_NO_YEAR_FIXTURE: str = "{\"id\":\"noyear123\",\"name\":\"Bohemian Rhapsody\",\"artists\":[{\"name\":\"Queen\"}],\"album\":{\"name\":\"A Night At The Opera\",\"release_date\":\"\",\"images\":[{\"url\":\"https://i.scdn.co/image/queen.jpg\"}]},\"external_ids\":{\"isrc\":\"GBUM71029604\"},\"external_urls\":{\"spotify\":\"https://open.spotify.com/track/noyear123\"},\"duration_ms\":355000,\"track_number\":11,\"disc_number\":1}"
+const SPOTIFY_ALBUM_METADATA_FIXTURE: str = "{\"id\":\"alb123\",\"name\":\"A Night At The Opera\",\"release_date\":\"1975-11-21\",\"genres\":[\"Rock\"],\"images\":[{\"url\":\"https://i.scdn.co/image/alb.jpg\"}],\"tracks\":{\"items\":[{\"id\":\"t1\",\"name\":\"Death On Two Legs\",\"artists\":[{\"name\":\"Queen\"}],\"duration_ms\":223000,\"track_number\":1,\"disc_number\":1,\"external_urls\":{\"spotify\":\"https://open.spotify.com/track/t1\"}},{\"id\":\"t2\",\"name\":\"Bohemian Rhapsody\",\"artists\":[{\"name\":\"Queen\"}],\"duration_ms\":355000,\"track_number\":11,\"disc_number\":1,\"external_urls\":{\"spotify\":\"https://open.spotify.com/track/t2\"}}],\"next\":null}}"
+const SPOTIFY_PLAYLIST_METADATA_FIXTURE: str = "{\"id\":\"pl123\",\"name\":\"Late Night Mix\",\"owner\":{\"display_name\":\"Antra Curator\",\"id\":\"curator\"},\"images\":[{\"url\":\"https://i.scdn.co/image/pl.jpg\"}],\"tracks\":{\"items\":[{\"track\":null},{\"track\":{\"id\":\"p1\",\"name\":\"Starlight\",\"artists\":[{\"name\":\"Muse\"}],\"album\":{\"name\":\"Black Holes\",\"release_date\":\"2006-07-03\",\"images\":[{\"url\":\"https://i.scdn.co/image/muse.jpg\"}]},\"external_ids\":{\"isrc\":\"GBAHT0600043\"},\"external_urls\":{\"spotify\":\"https://open.spotify.com/track/p1\"},\"duration_ms\":240000,\"track_number\":2,\"disc_number\":1}}],\"next\":null}}"
+
+test "parse_metadata_url routes apple and spotify URLs and rejects invalid inputs" {
+    assert parse_metadata_url("https://music.apple.com/us/album/bohemian-rhapsody/6781024026?uo=4&i=6781024437")?
+        == MetadataTarget.AppleSong { storefront: "us", id: "6781024437" }
+    assert parse_metadata_url("https://music.apple.com/gb/song/bohemian-rhapsody/6781024437")?
+        == MetadataTarget.AppleSong { storefront: "gb", id: "6781024437" }
+    assert parse_metadata_url("https://music.apple.com/jp/album/1440818890?uo=4")?
+        == MetadataTarget.AppleAlbum { storefront: "jp", id: "1440818890" }
+    assert parse_metadata_url("https://music.apple.com/us/playlist/top-100/pl.f4d106fed2bd41149")?
+        == MetadataTarget.ApplePlaylist { storefront: "us", id: "pl.f4d106fed2bd41149" }
+    assert parse_metadata_url("https://open.spotify.com/track/4uLU6hMCjMI75M1A2tKUQC?si=abc")?
+        == MetadataTarget.SpotifyTrack { id: "4uLU6hMCjMI75M1A2tKUQC" }
+    assert parse_metadata_url("https://open.spotify.com/intl-en/album/12345ABC")?
+        == MetadataTarget.SpotifyAlbum { id: "12345ABC" }
+    assert parse_metadata_url("https://open.spotify.com/playlist/37i9dQZF1DXcBWIGoYBM5M")?
+        == MetadataTarget.SpotifyPlaylist { id: "37i9dQZF1DXcBWIGoYBM5M" }
+
+    let bad_urls: [str; 6] = [
+        "https://example.com/track/123",
+        "ftp://music.apple.com/us/song/123",
+        "https://music.apple.com/us/browse",
+        "https://music.apple.com/us/album/notanumber",
+        "https://open.spotify.com/artist/4uLU6hMCjMI75M1A2tKUQC",
+        "https://open.spotify.com/track/bad-id!",
+    ]
+    for bad in bad_urls {
+        let res: Result<MetadataTarget, antra.errors.AppError> = try {
+            .Ok(parse_metadata_url(bad)?)
+        } catch {
+            err => .Err(err),
+        }
+        match res {
+            .Ok(_) => assert false,
+            .Err(err) => {
+                assert err.status == 400u16
+                assert err.code == "bad_request"
+            },
+        }
+    }
+}
+
+test "resolve_metadata handles apple song and album lookups" {
+    provide { antra.upstream.StubUpstreamHttp } {
+        let settings: antra.config.Settings = spotify_test_settings("", "", "US")
+        let cache: SpotifyTokenCache = new_spotify_token_cache()
+        defer release_spotify_token_cache(move cache)
+
+        stub_json_response(200u16, APPLE_SONG_LOOKUP_FIXTURE)
+        let song_url: str = "https://music.apple.com/us/album/bohemian-rhapsody/6781024026?i=6781024437"
+        let song: MetadataResponse = resolve_metadata(song_url, settings, cache, 0u64)?
+        assert song.url == song_url
+        assert song.track_count == 1i64
+        assert song.playlist_name == .None
+        assert song.cover_art_url == .Some("https://is1-ssl.mzstatic.com/image/thumb/a/b/c.jpg/1200x1200bb.jpg")
+        assert song.tracks[0u64].title == "Bohemian Rhapsody"
+        assert song.tracks[0u64].artist_string == "Queen"
+        assert song.tracks[0u64].release_date == .Some("1975-10-31")
+        assert song.tracks[0u64].track_number == .Some(11i64)
+        assert song.tracks[0u64].source == "apple"
+        assert antra.upstream.UpstreamStubCtrl.call_at(0u64).url
+            == "https://itunes.apple.com/lookup?id=6781024437&entity=song&country=us"
+
+        stub_json_response(200u16, APPLE_ALBUM_LOOKUP_FIXTURE)
+        let album_url: str = "https://music.apple.com/gb/album/a-night-at-the-opera/1440818890"
+        let album: MetadataResponse = resolve_metadata(album_url, settings, cache, 0u64)?
+        assert album.track_count == 2i64
+        assert album.playlist_name == .Some("A Night At The Opera")
+        assert album.cover_art_url == .Some("https://is1-ssl.mzstatic.com/image/thumb/alb/1200x1200bb.jpg")
+        assert album.tracks[1u64].album == "A Night At The Opera"
+        assert album.tracks[1u64].release_date == .Some("1975-11-21")
+        assert album.tracks[1u64].artists.len() == 3u64
+        assert album.tracks[1u64].artists[0u64] == "Future"
+        assert album.tracks[1u64].artists[1u64] == "Metro Boomin"
+        assert album.tracks[1u64].artists[2u64] == "The Weeknd"
+        assert album.tracks[1u64].artwork_url == .Some("https://is1-ssl.mzstatic.com/image/thumb/alb/1200x1200bb.jpg")
+        assert antra.upstream.UpstreamStubCtrl.call_at(1u64).url
+            == "https://itunes.apple.com/lookup?id=1440818890&entity=song&country=gb"
+
+        let playlist_res: Result<MetadataResponse, antra.errors.AppError> = try {
+            .Ok(resolve_metadata("https://music.apple.com/us/playlist/top/pl.abc123", settings, cache, 0u64)?)
+        } catch {
+            err => .Err(err),
+        }
+        match playlist_res {
+            .Ok(_) => assert false,
+            .Err(err) => {
+                assert err.status == 503u16
+                assert err.code == "feature_unavailable"
+            },
+        }
+        assert antra.upstream.UpstreamStubCtrl.call_count() == 2u64
+    }
+}
+
+test "resolve_metadata handles spotify track album playlist and missing year fill" {
+    provide { antra.upstream.StubUpstreamHttp } {
+        let unset_settings: antra.config.Settings = spotify_test_settings("", "", "US")
+        let unset_cache: SpotifyTokenCache = new_spotify_token_cache()
+        defer release_spotify_token_cache(move unset_cache)
+        let missing_creds: Result<MetadataResponse, antra.errors.AppError> = try {
+            .Ok(resolve_metadata("https://open.spotify.com/track/4uLU6hMCjMI75M1A2tKUQC", unset_settings, unset_cache, 0u64)?)
+        } catch {
+            err => .Err(err),
+        }
+        match missing_creds {
+            .Ok(_) => assert false,
+            .Err(err) => {
+                assert err.status == 503u16
+                assert err.code == "feature_unavailable"
+                assert err.message == "Spotify credentials are not configured"
+            },
+        }
+        assert antra.upstream.UpstreamStubCtrl.call_count() == 0u64
+
+        let settings: antra.config.Settings = spotify_test_settings("cid-p62", "csec-p62", "US")
+        let cache: SpotifyTokenCache = new_spotify_token_cache()
+        defer release_spotify_token_cache(move cache)
+
+        stub_json_response(200u16, SPOTIFY_TOKEN_FIXTURE)
+        stub_json_response(200u16, SPOTIFY_TRACK_METADATA_FIXTURE)
+        let track_resp: MetadataResponse = resolve_metadata(
+            "https://open.spotify.com/track/4uLU6hMCjMI75M1A2tKUQC",
+            settings,
+            cache,
+            1_000_000_000u64,
+        )?
+        assert track_resp.track_count == 1i64
+        assert track_resp.cover_art_url == .Some("https://i.scdn.co/image/cover.jpg")
+        assert track_resp.tracks[0u64].title == "Never Gonna Give You Up"
+        assert track_resp.tracks[0u64].isrc == .Some("GBARL9300135")
+        assert track_resp.tracks[0u64].release_date == .Some("1987-07-27")
+        assert track_resp.tracks[0u64].spotify_url == .Some("https://open.spotify.com/track/4uLU6hMCjMI75M1A2tKUQC")
+        assert track_resp.tracks[0u64].source == "spotify"
+
+        stub_json_response(200u16, SPOTIFY_ALBUM_METADATA_FIXTURE)
+        let album_resp: MetadataResponse = resolve_metadata(
+            "https://open.spotify.com/album/alb123",
+            settings,
+            cache,
+            2_000_000_000u64,
+        )?
+        assert album_resp.track_count == 2i64
+        assert album_resp.playlist_name == .Some("A Night At The Opera")
+        assert album_resp.cover_art_url == .Some("https://i.scdn.co/image/alb.jpg")
+        assert album_resp.tracks[0u64].album == "A Night At The Opera"
+        assert album_resp.tracks[0u64].release_date == .Some("1975-11-21")
+        assert album_resp.tracks[0u64].genres.len() == 1u64
+        assert album_resp.tracks[0u64].genres[0u64] == "Rock"
+
+        stub_json_response(200u16, SPOTIFY_PLAYLIST_METADATA_FIXTURE)
+        let pl_resp: MetadataResponse = resolve_metadata(
+            "https://open.spotify.com/playlist/pl123",
+            settings,
+            cache,
+            3_000_000_000u64,
+        )?
+        assert pl_resp.track_count == 1i64
+        assert pl_resp.playlist_name == .Some("Late Night Mix")
+        assert pl_resp.playlist_owner == .Some("Antra Curator")
+        assert pl_resp.cover_art_url == .Some("https://i.scdn.co/image/pl.jpg")
+        assert pl_resp.tracks[0u64].title == "Starlight"
+        assert pl_resp.tracks[0u64].isrc == .Some("GBAHT0600043")
+
+        // Missing release year triggers best-effort iTunes search fill.
+        stub_json_response(200u16, SPOTIFY_TRACK_NO_YEAR_FIXTURE)
+        stub_json_response(200u16, APPLE_SONG_LOOKUP_FIXTURE)
+        let filled: MetadataResponse = resolve_metadata(
+            "https://open.spotify.com/track/noyear123",
+            settings,
+            cache,
+            4_000_000_000u64,
+        )?
+        assert filled.tracks[0u64].release_date == .Some("1975-10-31")
+        assert antra.upstream.UpstreamStubCtrl.call_at(5u64).url
+            == "https://itunes.apple.com/search?term=Queen%20Bohemian%20Rhapsody&entity=song&limit=5&media=music"
+
+        // If iTunes fill fails, metadata still succeeds with release_date = None.
+        stub_json_response(200u16, SPOTIFY_TRACK_NO_YEAR_FIXTURE)
+        stub_json_response(500u16, "{}")
+        let unfilled: MetadataResponse = resolve_metadata(
+            "https://open.spotify.com/track/noyear123",
+            settings,
+            cache,
+            5_000_000_000u64,
+        )?
+        assert unfilled.tracks[0u64].release_date == .None
+    }
+}
+
+test "resolve_metadata maps spotify auth failures to secret-free 502" {
+    provide { antra.upstream.StubUpstreamHttp } {
+        let secret: str = "sentinel-meta-secret-xyz"
+        let settings: antra.config.Settings = spotify_test_settings("sentinel-meta-id", secret, "US")
+        let cache: SpotifyTokenCache = new_spotify_token_cache()
+        defer release_spotify_token_cache(move cache)
+
+        stub_json_response(200u16, SPOTIFY_TOKEN_FIXTURE)
+        stub_json_response(401u16, "{\"error\":\"${secret}\"}")
+        let res: Result<MetadataResponse, antra.errors.AppError> = try {
+            .Ok(resolve_metadata("https://open.spotify.com/track/abc123", settings, cache, 0u64)?)
+        } catch {
+            err => .Err(err),
+        }
+        match res {
+            .Ok(_) => assert false,
+            .Err(err) => {
+                assert err.status == 502u16
+                assert err.code == "upstream_error"
+                assert !err.message.contains(secret)
+            },
+        }
+    }
+}
