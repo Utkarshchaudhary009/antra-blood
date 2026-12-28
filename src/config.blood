@@ -10,6 +10,10 @@ pub struct Settings {
     pub rate_limit_per_minute: i64
     pub max_artwork_bytes: i64
     pub request_timeout_seconds: i64
+    pub upstream_hosts: Vec<str>
+    pub upstream_timeout_seconds: i64
+    pub upstream_max_response_bytes: i64
+    pub upstream_max_redirects: i64
     pub opencode_base_url: str
     pub opencode_model: str
     pub opencode_server_username: str
@@ -42,6 +46,11 @@ priv fn env_int(name: str, fallback: i64) -> i64 needs { std.sys.Env } {
 priv fn env_positive_int(name: str, fallback: i64) -> i64 needs { std.sys.Env } {
     let value: i64 = env_int(name, fallback)
     if value > 0i64 { value } else { fallback }
+}
+
+priv fn env_nonnegative_int(name: str, fallback: i64) -> i64 needs { std.sys.Env } {
+    let value: i64 = env_int(name, fallback)
+    if value >= 0i64 { value } else { fallback }
 }
 
 priv fn env_list(name: str, fallback: Vec<str>) -> Vec<str> needs { std.sys.Env } {
@@ -127,6 +136,14 @@ priv fn default_cors_origins() -> Vec<str> {
     out
 }
 
+priv fn default_upstream_hosts() -> Vec<str> {
+    let out: Vec<str> = Vec.new()
+    out.push("itunes.apple.com")
+    out.push("api.spotify.com")
+    out.push("accounts.spotify.com")
+    out
+}
+
 priv fn default_artwork_hosts() -> Vec<str> {
     let out: Vec<str> = Vec.new()
     out.push("mzstatic.com")
@@ -150,6 +167,10 @@ pub fn load() -> Settings needs { std.sys.Env } {
         rate_limit_per_minute: env_int("ANTRA_API_RATE_LIMIT", 120i64),
         max_artwork_bytes: env_int("ANTRA_API_MAX_ARTWORK_BYTES", 8388608i64),
         request_timeout_seconds: env_int("ANTRA_API_REQUEST_TIMEOUT", 60i64),
+        upstream_hosts: env_list("ANTRA_API_UPSTREAM_HOSTS", default_upstream_hosts()),
+        upstream_timeout_seconds: env_positive_int("ANTRA_API_UPSTREAM_TIMEOUT", 20i64),
+        upstream_max_response_bytes: env_positive_int("ANTRA_API_UPSTREAM_MAX_BYTES", 8388608i64),
+        upstream_max_redirects: env_nonnegative_int("ANTRA_API_UPSTREAM_MAX_REDIRECTS", 3i64),
         opencode_base_url: env_url("OPENCODE_BASE_URL", "http://127.0.0.1:4096"),
         opencode_model: env_trimmed("OPENCODE_MODEL", ""),
         opencode_server_username: env_trimmed_or("OPENCODE_SERVER_USERNAME", "opencode"),
@@ -194,6 +215,13 @@ test "defaults match the reference contract" {
         assert s.rate_limit_per_minute == 120i64
         assert s.max_artwork_bytes == 8388608i64
         assert s.request_timeout_seconds == 60i64
+        assert s.upstream_hosts.len() == 3u64
+        assert s.upstream_hosts[0u64] == "itunes.apple.com"
+        assert s.upstream_hosts[1u64] == "api.spotify.com"
+        assert s.upstream_hosts[2u64] == "accounts.spotify.com"
+        assert s.upstream_timeout_seconds == 20i64
+        assert s.upstream_max_response_bytes == 8388608i64
+        assert s.upstream_max_redirects == 3i64
         assert s.opencode_base_url == "http://127.0.0.1:4096"
         assert s.opencode_model.len() == 0u64
         assert s.opencode_server_username == "opencode"
@@ -264,6 +292,29 @@ test "invalid and overflowing ints fall back" {
         assert load().max_artwork_bytes == -1i64
         std.sys.Env.Test.set("ANTRA_API_REQUEST_TIMEOUT", " not-an-int ")
         assert load().request_timeout_seconds == 60i64
+    }
+}
+
+test "upstream settings parse limits and fall back on invalid values" {
+    provide { std.sys.Env.Test } {
+        std.sys.Env.Test.set("ANTRA_API_UPSTREAM_HOSTS", " ITunes.Apple.Com , api.spotify.com, ,")
+        std.sys.Env.Test.set("ANTRA_API_UPSTREAM_TIMEOUT", "7")
+        std.sys.Env.Test.set("ANTRA_API_UPSTREAM_MAX_BYTES", "4096")
+        std.sys.Env.Test.set("ANTRA_API_UPSTREAM_MAX_REDIRECTS", "0")
+        let s: Settings = load()
+        assert s.upstream_hosts.len() == 2u64
+        assert s.upstream_hosts[0u64] == "ITunes.Apple.Com"
+        assert s.upstream_hosts[1u64] == "api.spotify.com"
+        assert s.upstream_timeout_seconds == 7i64
+        assert s.upstream_max_response_bytes == 4096i64
+        assert s.upstream_max_redirects == 0i64
+        std.sys.Env.Test.set("ANTRA_API_UPSTREAM_TIMEOUT", "0")
+        std.sys.Env.Test.set("ANTRA_API_UPSTREAM_MAX_BYTES", "-1")
+        std.sys.Env.Test.set("ANTRA_API_UPSTREAM_MAX_REDIRECTS", "-2")
+        let fallback: Settings = load()
+        assert fallback.upstream_timeout_seconds == 20i64
+        assert fallback.upstream_max_response_bytes == 8388608i64
+        assert fallback.upstream_max_redirects == 3i64
     }
 }
 

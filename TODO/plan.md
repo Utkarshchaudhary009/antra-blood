@@ -497,7 +497,7 @@ Upstream reference (`anandprtp/antra` @ `88503658` and `afterlife/app/`):
   native formats and safe forwarded headers (`Range`, `Accept-Ranges`, `Content-Length`,
   `Content-Range`, `ETag`, `Last-Modified`, `Cache-Control`).
 
-- [ ] P58: Upstream HTTP client & SSRF-safe outbound policy.
+- [x] P58: Upstream HTTP client & SSRF-safe outbound policy.
   - Scope: injectable `UpstreamHttp` service, live `ClientFetch` adapter (HTTPS-only by default,
     explicit host allowlist, connect/read timeouts, bounded response bytes, no redirect loops), and
     stub layer for offline tests; no credentials logged. Files: `src/upstream.blood`,

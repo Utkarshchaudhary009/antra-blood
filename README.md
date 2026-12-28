@@ -35,6 +35,10 @@ Service settings (`src/config.blood`). Secrets are shown by name only and are ne
 | `ANTRA_API_RATE_LIMIT` | `120` requests per 60-second sliding window per client |
 | `ANTRA_API_MAX_ARTWORK_BYTES` | `8388608` |
 | `ANTRA_API_REQUEST_TIMEOUT` | `60` |
+| `ANTRA_API_UPSTREAM_HOSTS` | `itunes.apple.com,api.spotify.com,accounts.spotify.com` (exact HTTPS host allowlist) |
+| `ANTRA_API_UPSTREAM_TIMEOUT` | `20` (positive only) |
+| `ANTRA_API_UPSTREAM_MAX_BYTES` | `8388608` (positive only) |
+| `ANTRA_API_UPSTREAM_MAX_REDIRECTS` | `3` (non-negative; `0` disables redirects) |
 | `OPENCODE_BASE_URL` | `http://127.0.0.1:4096` |
 | `OPENCODE_MODEL` | empty (`null` in config snapshot) |
 | `OPENCODE_SERVER_USERNAME` | `opencode` |
