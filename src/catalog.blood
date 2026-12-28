@@ -2160,6 +2160,11 @@ priv fn test_settings() -> antra.config.Settings {
         spotify_client_id: "",
         spotify_client_secret: "",
         spotify_market: "US",
+        tidal_mirror_url: "",
+        qobuz_mirror_url: "",
+        deezer_mirror_url: "",
+        apple_mirror_url: "",
+        mirror_api_key: "",
     }
 }
 
