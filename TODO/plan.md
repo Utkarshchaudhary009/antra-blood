@@ -448,7 +448,7 @@ Mandatory gate for every phase PR:
   - Verify: unit tests use stub client; E2E fake-cloudflared run exits 0, captures URL artifact,
     publishes once, and missing-required-env exits non-zero with actionable message.
 
-- [ ] P55: GitHub Actions tunnel workflow rewrite.
+- [x] P55: GitHub Actions tunnel workflow rewrite.
   - Scope: replace Python/Node workflow steps with Blood install + build + `antra tunnel`
     background supervision, URL artifact upload, concurrency cancel, timeout, pinned action refs,
     no secrets in logs. Files: `.github/workflows/afterlife-tunnel.yml`.
