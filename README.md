@@ -77,7 +77,7 @@ Credential variables are read only when their feature runs and have no committed
 
 ## HTTP contract
 
-- CORS: configured origins, `X-Request-ID` exposed, all methods and headers allowed, no credentials. `OPTIONS` preflight returns 200 with an empty body.
+- CORS: configured origins, `X-Request-ID` exposed, all methods and headers allowed, no credentials. `OPTIONS` preflight returns 204 with an empty body.
 - Request IDs: a non-blank `X-Request-ID` up to 128 bytes without CR/LF is echoed; otherwise a fresh id is generated. Every response, including errors, carries `X-Request-ID`.
 - Rate limits: `/api/v1/*` is limited per client key except health routes; `/health`, `/`, and preflight are unlimited. A limited request returns 429 with `details.retry_after_seconds` (rounded up, at least 1).
 - Errors use `{"error":{"code":"code","message":"message","details":null},"request_id":"id"}`. `details` is `null` unless supplied (for example the rate-limit retry seconds).
@@ -109,11 +109,11 @@ Credential variables are read only when their feature runs and have no committed
 | POST | `/api/v1/files/analyze` | 400/503 | Validates body, then 503 `feature_unavailable` (`files`). |
 | POST | `/api/v1/files/lyrics` | 400/503 | Validates body, then 503 `feature_unavailable` (`lyrics`). |
 | POST | `/api/v1/files/tag` | 400/403/503 | Validates body, checks `allow_writes` (403 when disabled), then 503 `feature_unavailable` (`tagger`). |
-| GET | `/api/v1/search` | 400/503 | Validates query, then 503 `feature_unavailable` (`search`). |
-| GET | `/api/v1/artists/search` | 400/503 | Validates query, then 503 `feature_unavailable` (`search`). |
-| GET | `/api/v1/discography` | 400/503 | Validates query, then 503 `feature_unavailable` (`discography`). |
-| GET | `/api/v1/discovery` | 400/503 | Validates query, then 503 `feature_unavailable` (`discovery`). |
-| GET | `/api/v1/discovery/genres` | 400/503 | Validates query, then 503 `feature_unavailable` (`discovery`). |
+| GET | `/api/v1/search` | 503 | 503 `feature_unavailable` (`search`); query is not validated yet. |
+| GET | `/api/v1/artists/search` | 503 | 503 `feature_unavailable` (`search`); query is not validated yet. |
+| GET | `/api/v1/discography` | 503 | 503 `feature_unavailable` (`discography`); query is not validated yet. |
+| GET | `/api/v1/discovery` | 503 | 503 `feature_unavailable` (`discovery`); query is not validated yet. |
+| GET | `/api/v1/discovery/genres` | 503 | 503 `feature_unavailable` (`discovery`); query is not validated yet. |
 | GET | `/api/v1/track/metadata` | 400/503 | Validates `url` and booleans, then 503 `feature_unavailable` (`metadata`). |
 | GET | `/api/v1/artwork` | 400/503 | Validates scheme/host allowlist and size, then 503 `feature_unavailable` (`metadata`). |
 | GET | `/api/v1/track/download` | 400/503 | Validates `url`, `format`, and `stream`, then 503 `feature_unavailable` (`metadata`). |
@@ -127,7 +127,7 @@ Unregistered paths return 404 `not_found`; wrong methods on registered paths ret
 
 Native today: system routes, request context/CORS/rate limiting/error envelope, playlist formats/export/import, jobs and SSE, library duplicate/cleanup scans and write jobs, and file inspection with embedded FLAC/ID3/MP4 tags.
 
-Unported behavior returns truthful `503 feature_unavailable` after request validation instead of guessing or calling an engine. Gaps against the reference Antra contract:
+Unported behavior returns truthful `503 feature_unavailable` instead of guessing or calling an engine. File, metadata, artwork, availability, and suggest stubs validate their inputs first; the five catalog routes return 503 without query validation. Gaps against the reference Antra contract:
 
 - **search** (`GET /api/v1/search`, `GET /api/v1/artists/search`): 503 `feature_unavailable`; no Spotify or Apple iTunes lookup yet.
 - **metadata** (`GET /api/v1/track/metadata`, `GET /api/v1/artwork`): 503 `feature_unavailable`; no Apple/Spotify resolver, artwork fetch, or URL metadata extraction yet.
