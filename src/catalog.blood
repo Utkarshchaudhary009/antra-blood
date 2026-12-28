@@ -595,12 +595,41 @@ pub fn strip_designator_segments(title: str) -> str {
     }
 }
 
+priv fn strip_parentheticals(text: str) -> str {
+    let out: str = ""
+    let n: u64 = text.len()
+    let last: u64 = 0u64
+    let i: u64 = 0u64
+    while i < n {
+        let b: u8 = text.byte(i)
+        if b == 40u8 || b == 91u8 {
+            let close: u8 = if b == 40u8 { 41u8 } else { 93u8 }
+            let j: u64 = i + 1u64
+            while j < n && text.byte(j) != close {
+                j = j + 1u64
+            }
+            if j < n {
+                out.push(text[last..i].clone())
+                i = j + 1u64
+                last = i
+                continue
+            }
+        }
+        i = i + 1u64
+    }
+    if last < n {
+        out.push(text[last..n].clone())
+    }
+    out
+}
+
 priv fn artist_tokens(value: str) -> Vec<str> {
     let out: Vec<str> = Vec.new()
     if value.len() == 0u64 {
         return out
     }
-    let chunks: Vec<str> = value.replace("&", ",").replace("/", ",").split(",")
+    let cleaned: str = strip_parentheticals(value)
+    let chunks: Vec<str> = cleaned.replace("&", ",").replace("/", ",").split(",")
     for chunk in chunks {
         let tokens: Vec<str> = word_tokens(chunk)
         let current: str = ""
@@ -1017,6 +1046,10 @@ test "artist match handles buried acts and whole-word boundaries" {
     collab.push("B")
     assert approx(artist_match_score(collab, "B"), 1.0)
     assert approx(artist_match_score(one_artist("A"), ""), 0.0)
+    let piano: Vec<str> = one_artist("Piano")
+    assert artist_match_score(piano, "Wrong Artist (Piano)") < 0.45
+    assert artist_match_score(piano, "Wrong Artist [Piano]") < 0.45
+    assert score_similarity("Song", piano, "Song", "Wrong Artist (Piano)") <= WRONG_ARTIST_CAP
     assert is_tribute_artist("Piano Tribute Players", one_artist("Drake"))
     assert !is_tribute_artist("Piano Tribute Players", one_artist("Piano Tribute Players"))
 }
