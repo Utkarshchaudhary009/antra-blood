@@ -514,7 +514,7 @@ Upstream reference (`anandprtp/antra` @ `88503658` and `afterlife/app/`):
   - Verify: table-driven tests for exact/remix/cover/collab scoring, duration gates, JSON golden
     shapes, and deterministic ordering with tie-breakers.
 
-- [ ] P60: Apple iTunes public catalog search.
+- [x] P60: Apple iTunes public catalog search.
   - Scope: query `https://itunes.apple.com/search` (no auth) for `song`, `album`, and `artist`
     kinds, normalize into `CatalogItem` rows with `source: "apple"`, and wire
     `GET /api/v1/search` and `GET /api/v1/artists/search` for Apple queries (plus honest fallback

@@ -113,8 +113,8 @@ Credential variables are read only when their feature runs and have no committed
 | POST | `/api/v1/files/analyze` | 400/503 | Validates body, then 503 `feature_unavailable` (`files`). |
 | POST | `/api/v1/files/lyrics` | 400/503 | Validates body, then 503 `feature_unavailable` (`lyrics`). |
 | POST | `/api/v1/files/tag` | 400/403/503 | Validates body, checks `allow_writes` (403 when disabled), then 503 `feature_unavailable` (`tagger`). |
-| GET | `/api/v1/search` | 503 | 503 `feature_unavailable` (`search`); query is not validated yet. |
-| GET | `/api/v1/artists/search` | 503 | 503 `feature_unavailable` (`search`); query is not validated yet. |
+| GET | `/api/v1/search` | 200/400/502 | Validates required `q`, `kind` (`song`/`album`/`artist`), `source` (`apple`/`spotify`), and `limit` (1–100, default 25); queries the Apple iTunes public catalog, sorts by `match_score`, and returns `source`; unconfigured Spotify falls back to Apple (`source: "apple"`). Upstream HTTP/JSON failures return 502 `upstream_error`. |
+| GET | `/api/v1/artists/search` | 200/400/502 | Validates required `q` and `source` (`apple`/`spotify`, default `spotify`); queries Apple iTunes artists (limit 8), sorts by `match_score`, and reports `source` with the same Apple fallback and 502 mapping. |
 | GET | `/api/v1/discography` | 503 | 503 `feature_unavailable` (`discography`); query is not validated yet. |
 | GET | `/api/v1/discovery` | 503 | 503 `feature_unavailable` (`discovery`); query is not validated yet. |
 | GET | `/api/v1/discovery/genres` | 503 | 503 `feature_unavailable` (`discovery`); query is not validated yet. |
@@ -141,11 +141,11 @@ These differences from the Python FastAPI service are intentional and covered by
 
 ## Parity gaps
 
-Native today: system routes, request context/CORS/rate limiting/error envelope, playlist formats/export/import, jobs and SSE, library duplicate/cleanup scans and write jobs, and file inspection with embedded FLAC/ID3/MP4 tags.
+Native today: system routes, request context/CORS/rate limiting/error envelope, playlist formats/export/import, jobs and SSE, library duplicate/cleanup scans and write jobs, file inspection with embedded FLAC/ID3/MP4 tags, and Apple iTunes catalog search with honest source fallback.
 
-Unported behavior returns truthful `503 feature_unavailable` instead of guessing or calling an engine. File, metadata, artwork, availability, and suggest stubs validate their inputs first; the five catalog routes return 503 without query validation. Gaps against the reference Antra contract:
+Unported behavior returns truthful `503 feature_unavailable` instead of guessing or calling an engine. File, metadata, artwork, availability, and suggest stubs validate their inputs first; the three remaining catalog stubs (discography and discovery) return 503 without query validation. Gaps against the reference Antra contract:
 
-- **search** (`GET /api/v1/search`, `GET /api/v1/artists/search`): 503 `feature_unavailable`; no Spotify or Apple iTunes lookup yet.
+- **Spotify catalog search** (`source=spotify`): no Spotify OAuth token/catalog client yet; search requests currently fall back to the Apple iTunes public catalog and report `source: "apple"` on returned rows.
 - **metadata** (`GET /api/v1/track/metadata`, `GET /api/v1/artwork`): 503 `feature_unavailable`; no Apple/Spotify resolver, artwork fetch, or URL metadata extraction yet.
 - **stream/download** (`GET /api/v1/track/download`): 503 `feature_unavailable`; no source resolver waterfall, mirror relay, or local `ffmpeg` transcode/tag path yet.
 - **discography** (`GET /api/v1/discography`): 503 `feature_unavailable`; no Apple artist discography fetch.
