@@ -425,41 +425,557 @@ pub fn apple_search_artists(
     out
 }
 
+pub const SPOTIFY_TOKEN_URL: str = "https://accounts.spotify.com/api/token"
+pub const SPOTIFY_SEARCH_URL: str = "https://api.spotify.com/v1/search"
+
+pub struct SpotifyCredentials {
+    pub client_id: str
+    pub client_secret: str
+    pub market: str
+}
+
+pub struct CatalogSearchOutcome {
+    pub source: str
+    pub items: Vec<CatalogItem>
+}
+
+priv struct SpotifyCachedToken {
+    client_id: str
+    client_secret: str
+    token: str
+    expires_at_ns: u64
+}
+
+priv struct SpotifyTokenState {
+    token: Option<SpotifyCachedToken>
+}
+
+pub struct SpotifyTokenCache {
+    state: std.sync.Shared<std.sync.Mutex<SpotifyTokenState>>
+}
+
+pub fn new_spotify_token_cache() -> SpotifyTokenCache {
+    SpotifyTokenCache {
+        state: std.sync.Shared.new_mutex<SpotifyTokenState>(SpotifyTokenState { token: .None }),
+    }
+}
+
+pub fn release_spotify_token_cache(move cache: SpotifyTokenCache) {
+    std.sync.Shared.release_mutex(move cache.state)
+}
+
+pub fn spotify_credentials(settings: antra.config.Settings) -> Option<SpotifyCredentials> {
+    let id: str = settings.spotify_client_id.trim().clone()
+    let secret: str = settings.spotify_client_secret.trim().clone()
+    if id.len() == 0u64 || secret.len() == 0u64 {
+        return .None
+    }
+    let raw_market: str = settings.spotify_market.trim().clone()
+    let market: str = if raw_market.len() == 0u64 { "US" } else { raw_market }
+    .Some(SpotifyCredentials { client_id: id, client_secret: secret, market })
+}
+
+priv fn spotify_fallback_status(status: u16) -> bool {
+    status == 401u16 || status == 403u16 || status == 429u16
+}
+
+priv fn cached_spotify_token(
+    cache: SpotifyTokenCache,
+    credentials: SpotifyCredentials,
+    now_ns: u64,
+) -> Option<str> {
+    std.sync.Shared.with_mutex<SpotifyTokenState, Option<str>>(
+        cache.state,
+        |mut state: SpotifyTokenState| -> Option<str> {
+            match state.token {
+                .Some(entry) => {
+                    if entry.client_id == credentials.client_id
+                        && entry.client_secret == credentials.client_secret
+                        && entry.expires_at_ns > now_ns
+                    {
+                        .Some(entry.token.clone())
+                    } else {
+                        .None
+                    }
+                },
+                .None => .None,
+            }
+        },
+    )
+}
+
+priv fn store_spotify_token(
+    cache: SpotifyTokenCache,
+    credentials: SpotifyCredentials,
+    token: str,
+    expires_at_ns: u64,
+) {
+    let _: () = std.sync.Shared.with_mutex<SpotifyTokenState, ()>(
+        cache.state,
+        |mut state: SpotifyTokenState| -> () {
+            state.token = .Some(SpotifyCachedToken {
+                client_id: credentials.client_id.clone(),
+                client_secret: credentials.client_secret.clone(),
+                token: token.clone(),
+                expires_at_ns,
+            })
+        },
+    )
+}
+
+priv fn invalidate_spotify_token(cache: SpotifyTokenCache, token: str) {
+    let _: () = std.sync.Shared.with_mutex<SpotifyTokenState, ()>(
+        cache.state,
+        |mut state: SpotifyTokenState| -> () {
+            match state.token {
+                .Some(entry) => if entry.token == token {
+                    state.token = .None
+                },
+                .None => (),
+            }
+        },
+    )
+}
+
+priv fn fetch_spotify_token(
+    credentials: SpotifyCredentials,
+    cache: SpotifyTokenCache,
+    now_ns: u64,
+) -> Option<str> needs { antra.upstream.UpstreamHttp } fails { antra.errors.AppError } {
+    match cached_spotify_token(cache, credentials, now_ns) {
+        .Some(token) => return .Some(token),
+        .None => (),
+    }
+    let pair: str = "${credentials.client_id}:${credentials.client_secret}"
+    let encoded: str = std.enc.base64_str(std.bytes.of_str(pair), .Standard)
+    let request: antra.upstream.UpstreamRequest =
+        antra.upstream.UpstreamRequest.post(
+            SPOTIFY_TOKEN_URL,
+            std.bytes.of_str("grant_type=client_credentials"),
+        )
+        .with_header("Authorization", "Basic ${encoded}")
+        .with_header("Content-Type", "application/x-www-form-urlencoded")
+    let response: antra.upstream.UpstreamResponse =
+        antra.upstream.UpstreamHttp.send(request)?
+    if spotify_fallback_status(response.status) {
+        return .None
+    }
+    if response.status < 200u16 || response.status >= 300u16 {
+        fail antra.errors.upstream_error(
+            "upstream catalog request failed with HTTP ${response.status}")
+    }
+    let text: str = response.text()?
+    if text.trim().len() == 0u64 {
+        fail antra.errors.upstream_error("upstream catalog response was empty")
+    }
+    let parsed: std.json.Value = try {
+        std.json.Value.parse(text)?
+    } catch {
+        std.json.Bad { .. } => fail antra.errors.upstream_error(
+            "upstream catalog response was not valid JSON"),
+    }
+    if !parsed.is_object() {
+        fail antra.errors.upstream_error("upstream catalog response must be a JSON object")
+    }
+    let token: str = json_string(parsed, "access_token") ?? ""
+    if token.trim().len() == 0u64 {
+        fail antra.errors.upstream_error(
+            "upstream Spotify token response is missing access_token")
+    }
+    let expires_raw: i64 = json_i64(parsed, "expires_in") ?? 3600i64
+    if expires_raw <= 0i64 {
+        fail antra.errors.upstream_error(
+            "upstream Spotify token response has invalid expires_in")
+    }
+    let ttl_seconds: u64 = if expires_raw > 31_536_000i64 {
+        31_536_000u64
+    } else {
+        expires_raw.to_u64()
+    }
+    let expires_at_ns: u64 = now_ns + ttl_seconds * 1_000_000_000u64
+    store_spotify_token(cache, credentials, token, expires_at_ns)
+    .Some(token)
+}
+
+pub fn spotify_search_url(query: str, kind: str, limit: u64, market: str) -> str {
+    let encoded: str = ""
+    std.url.encode_component(mut encoded, query)
+    let media_type: str = if kind == "album" {
+        "album"
+    } else if kind == "artist" {
+        "artist"
+    } else {
+        "track"
+    }
+    let trimmed_market: str = market.trim().clone()
+    let market_value: str = if trimmed_market.len() == 0u64 { "US" } else { trimmed_market }
+    let market_encoded: str = ""
+    std.url.encode_component(mut market_encoded, market_value)
+    "${SPOTIFY_SEARCH_URL}?q=${encoded}&type=${media_type}&limit=${limit}&market=${market_encoded}"
+}
+
+priv fn json_bool(root: std.json.Value, key: str) -> Option<bool> {
+    match json_field(root, key) {
+        .Some(value) => match value.as_bool() {
+            .Some(flag) => .Some(flag),
+            .None => .None,
+        },
+        .None => .None,
+    }
+}
+
+priv fn json_list(root: std.json.Value, key: str) -> Option<buf<std.json.Value>> {
+    match json_field(root, key) {
+        .Some(value) => match value {
+            .List { items } => .Some(items),
+            _ => .None,
+        },
+        .None => .None,
+    }
+}
+
+priv fn spotify_artist_names(row: std.json.Value) -> str {
+    let out: str = ""
+    match json_list(row, "artists") {
+        .Some(items) => {
+            for i in 0..std.buf.len(items) {
+                let item: std.json.Value = std.buf.get(items, i)
+                let name: str = json_string(item, "name") ?? ""
+                if name.len() > 0u64 {
+                    if out.len() > 0u64 {
+                        out.push(", ")
+                    }
+                    out.push(name)
+                }
+            }
+        },
+        .None => (),
+    }
+    out
+}
+
+priv fn spotify_image(row: std.json.Value) -> Option<str> {
+    match json_list(row, "images") {
+        .Some(images) => {
+            for i in 0..std.buf.len(images) {
+                let image: std.json.Value = std.buf.get(images, i)
+                let url: str = json_string(image, "url") ?? ""
+                if url.len() > 0u64 {
+                    return .Some(url)
+                }
+            }
+            .None
+        },
+        .None => .None,
+    }
+}
+
+priv fn spotify_external_url(row: std.json.Value, kind: str, id: str) -> str {
+    match json_field(row, "external_urls") {
+        .Some(urls) => {
+            let url: str = json_string(urls, "spotify") ?? ""
+            if url.len() > 0u64 {
+                return url
+            }
+        },
+        .None => (),
+    }
+    "https://open.spotify.com/${kind}/${id}"
+}
+
+priv fn decode_spotify_song(row: std.json.Value, query: str) -> Option<CatalogItem> {
+    let title: str = json_string(row, "name") ?? ""
+    let id: str = json_string(row, "id") ?? ""
+    if title.len() == 0u64 || id.len() == 0u64 {
+        return .None
+    }
+    let artists: str = spotify_artist_names(row)
+    let album_name: str = ""
+    let release_date: Option<str> = .None
+    let artwork: Option<str> = .None
+    match json_field(row, "album") {
+        .Some(album) => {
+            album_name = json_string(album, "name") ?? ""
+            release_date = json_string(album, "release_date")
+            artwork = spotify_image(album)
+        },
+        .None => (),
+    }
+    .Some(CatalogItem {
+        kind: "song",
+        id: id.clone(),
+        title: title.clone(),
+        artists: artists.clone(),
+        album: album_name,
+        artwork_url: artwork,
+        duration_ms: json_i64(row, "duration_ms"),
+        is_explicit: json_bool(row, "explicit"),
+        year: itunes_year(release_date),
+        track_count: .None,
+        match_score: search_match_score(query, artists, title),
+        url: spotify_external_url(row, "track", id),
+        source: "spotify",
+    })
+}
+
+priv fn decode_spotify_album(row: std.json.Value, query: str) -> Option<CatalogItem> {
+    let title: str = json_string(row, "name") ?? ""
+    let id: str = json_string(row, "id") ?? ""
+    if title.len() == 0u64 || id.len() == 0u64 {
+        return .None
+    }
+    let artists: str = spotify_artist_names(row)
+    .Some(CatalogItem {
+        kind: "album",
+        id: id.clone(),
+        title: title.clone(),
+        artists: artists.clone(),
+        album: "",
+        artwork_url: spotify_image(row),
+        duration_ms: .None,
+        is_explicit: .None,
+        year: itunes_year(json_string(row, "release_date")),
+        track_count: json_i64(row, "total_tracks"),
+        match_score: search_match_score(query, artists, title),
+        url: spotify_external_url(row, "album", id),
+        source: "spotify",
+    })
+}
+
+priv fn decode_spotify_artist(row: std.json.Value, query: str) -> Option<CatalogItem> {
+    let name: str = json_string(row, "name") ?? ""
+    let id: str = json_string(row, "id") ?? ""
+    if name.len() == 0u64 || id.len() == 0u64 {
+        return .None
+    }
+    let score: f64 = round_three(string_similarity(normalize(query), normalize(name)))
+    .Some(CatalogItem {
+        kind: "artist",
+        id: id.clone(),
+        title: name.clone(),
+        artists: name,
+        album: "",
+        artwork_url: spotify_image(row),
+        duration_ms: .None,
+        is_explicit: .None,
+        year: .None,
+        track_count: .None,
+        match_score: score,
+        url: spotify_external_url(row, "artist", id),
+        source: "spotify",
+    })
+}
+
+priv fn fetch_spotify_rows(
+    query: str,
+    kind: str,
+    limit: u64,
+    credentials: SpotifyCredentials,
+    cache: SpotifyTokenCache,
+    now_ns: u64,
+) -> Option<buf<std.json.Value>> needs { antra.upstream.UpstreamHttp } fails { antra.errors.AppError } {
+    let token: str = match fetch_spotify_token(credentials, cache, now_ns)? {
+        .Some(value) => value,
+        .None => return .None,
+    }
+    let url: str = spotify_search_url(query, kind, limit, credentials.market)
+    let request: antra.upstream.UpstreamRequest =
+        antra.upstream.UpstreamRequest.get(url).with_bearer(token)
+    let response: antra.upstream.UpstreamResponse =
+        antra.upstream.UpstreamHttp.send(request)?
+    if response.status == 401u16 {
+        invalidate_spotify_token(cache, token)
+        return .None
+    }
+    if response.status == 403u16 || response.status == 429u16 {
+        return .None
+    }
+    if response.status < 200u16 || response.status >= 300u16 {
+        fail antra.errors.upstream_error(
+            "upstream catalog request failed with HTTP ${response.status}")
+    }
+    let text: str = response.text()?
+    if text.trim().len() == 0u64 {
+        fail antra.errors.upstream_error("upstream catalog response was empty")
+    }
+    let parsed: std.json.Value = try {
+        std.json.Value.parse(text)?
+    } catch {
+        std.json.Bad { .. } => fail antra.errors.upstream_error(
+            "upstream catalog response was not valid JSON"),
+    }
+    if !parsed.is_object() {
+        fail antra.errors.upstream_error("upstream catalog response must be a JSON object")
+    }
+    let container_key: str = if kind == "album" {
+        "albums"
+    } else if kind == "artist" {
+        "artists"
+    } else {
+        "tracks"
+    }
+    let container: std.json.Value = match json_field(parsed, container_key) {
+        .Some(value) => value,
+        .None => fail antra.errors.upstream_error(
+            "upstream catalog response is missing results"),
+    }
+    let items_value: std.json.Value = match json_field(container, "items") {
+        .Some(value) => value,
+        .None => fail antra.errors.upstream_error(
+            "upstream catalog response is missing results"),
+    }
+    match items_value {
+        .List { items } => .Some(items),
+        _ => fail antra.errors.upstream_error(
+            "upstream catalog response results must be an array"),
+    }
+}
+
+priv fn spotify_search(
+    query: str,
+    kind: str,
+    limit: u64,
+    settings: antra.config.Settings,
+    cache: SpotifyTokenCache,
+    now_ns: u64,
+) -> Option<Vec<CatalogItem>> needs { antra.upstream.UpstreamHttp } fails { antra.errors.AppError } {
+    let credentials: SpotifyCredentials = match spotify_credentials(settings) {
+        .Some(value) => value,
+        .None => return .None,
+    }
+    let rows: buf<std.json.Value> = match fetch_spotify_rows(
+        query,
+        kind,
+        limit,
+        credentials,
+        cache,
+        now_ns,
+    )? {
+        .Some(items) => items,
+        .None => return .None,
+    }
+    let out: Vec<CatalogItem> = Vec.new()
+    for i in 0..std.buf.len(rows) {
+        let row: std.json.Value = std.buf.get(rows, i)
+        if !row.is_object() {
+            fail antra.errors.upstream_error(
+                "upstream catalog result must be a JSON object")
+        }
+        let decoded: Option<CatalogItem> = if kind == "artist" {
+            decode_spotify_artist(row, query)
+        } else if kind == "album" {
+            decode_spotify_album(row, query)
+        } else {
+            decode_spotify_song(row, query)
+        }
+        match decoded {
+            .Some(item) => out.push(item),
+            .None => (),
+        }
+    }
+    .Some(out)
+}
+
+pub fn search_catalog_outcome(
+    query: str,
+    kind: str,
+    source: str,
+    limit: u64,
+    settings: antra.config.Settings,
+    cache: SpotifyTokenCache,
+    now_ns: u64,
+) -> CatalogSearchOutcome needs { antra.upstream.UpstreamHttp } fails { antra.errors.AppError } {
+    let trimmed: str = query.trim().clone()
+    if trimmed.len() == 0u64 {
+        return CatalogSearchOutcome { source: source.clone(), items: Vec.new() }
+    }
+    let normalized_kind: str = if kind == "album" {
+        "album"
+    } else if kind == "artist" {
+        "artist"
+    } else {
+        "song"
+    }
+    if source == "spotify" {
+        match spotify_search(
+            trimmed,
+            normalized_kind,
+            limit,
+            settings,
+            cache,
+            now_ns,
+        )? {
+            .Some(items) => {
+                sort_catalog_items(mut items)
+                return CatalogSearchOutcome { source: "spotify", items }
+            },
+            .None => (),
+        }
+    }
+    if normalized_kind == "artist" {
+        let artists: Vec<CatalogItem> = apple_search_artists(trimmed, limit)?
+        sort_catalog_items(mut artists)
+        return CatalogSearchOutcome { source: "apple", items: artists }
+    }
+    let rows: Vec<CatalogItem> = apple_search(trimmed, normalized_kind, limit)?
+    sort_catalog_items(mut rows)
+    CatalogSearchOutcome { source: "apple", items: rows }
+}
+
 pub fn search_catalog(
     query: str,
     kind: str,
     source: str,
     limit: u64,
+    settings: antra.config.Settings,
+    cache: SpotifyTokenCache,
+    now_ns: u64,
 ) -> Vec<CatalogItem> needs { antra.upstream.UpstreamHttp } fails { antra.errors.AppError } {
-    let _ = source
+    search_catalog_outcome(query, kind, source, limit, settings, cache, now_ns)?.items
+}
+
+pub fn search_artists_outcome(
+    query: str,
+    source: str,
+    limit: u64,
+    settings: antra.config.Settings,
+    cache: SpotifyTokenCache,
+    now_ns: u64,
+) -> CatalogSearchOutcome needs { antra.upstream.UpstreamHttp } fails { antra.errors.AppError } {
     let trimmed: str = query.trim().clone()
     if trimmed.len() == 0u64 {
-        return Vec.new()
+        return CatalogSearchOutcome { source: source.clone(), items: Vec.new() }
     }
-    if kind == "artist" {
-        let artists: Vec<CatalogItem> = apple_search_artists(trimmed, limit)?
-        sort_catalog_items(mut artists)
-        return artists
+    if source == "spotify" {
+        match spotify_search(
+            trimmed,
+            "artist",
+            limit,
+            settings,
+            cache,
+            now_ns,
+        )? {
+            .Some(items) => {
+                sort_catalog_items(mut items)
+                return CatalogSearchOutcome { source: "spotify", items }
+            },
+            .None => (),
+        }
     }
-    let normalized_kind: str = if kind == "album" { "album" } else { "song" }
-    let rows: Vec<CatalogItem> = apple_search(trimmed, normalized_kind, limit)?
+    let rows: Vec<CatalogItem> = apple_search_artists(trimmed, limit)?
     sort_catalog_items(mut rows)
-    rows
+    CatalogSearchOutcome { source: "apple", items: rows }
 }
 
 pub fn search_artists(
     query: str,
     source: str,
     limit: u64,
+    settings: antra.config.Settings,
+    cache: SpotifyTokenCache,
+    now_ns: u64,
 ) -> Vec<CatalogItem> needs { antra.upstream.UpstreamHttp } fails { antra.errors.AppError } {
-    let _ = source
-    let trimmed: str = query.trim().clone()
-    if trimmed.len() == 0u64 {
-        return Vec.new()
-    }
-    let rows: Vec<CatalogItem> = apple_search_artists(trimmed, limit)?
-    sort_catalog_items(mut rows)
-    rows
+    search_artists_outcome(query, source, limit, settings, cache, now_ns)?.items
 }
 
 pub fn normalize(text: str) -> str {
@@ -1618,6 +2134,56 @@ test "sort_catalog_items orders by score then deterministic tie breakers" {
 }
 
 
+priv fn test_settings() -> antra.config.Settings {
+    antra.config.Settings {
+        engine_path: "/tmp/antra",
+        library_root: "/tmp/lib",
+        allow_writes: false,
+        cors_origins: Vec.new(),
+        rate_limit_per_minute: 120i64,
+        max_artwork_bytes: 8388608i64,
+        request_timeout_seconds: 60i64,
+        upstream_hosts: Vec.new(),
+        upstream_timeout_seconds: 20i64,
+        upstream_max_response_bytes: 8388608i64,
+        upstream_max_redirects: 3i64,
+        opencode_base_url: "",
+        opencode_model: "",
+        opencode_server_username: "opencode",
+        opencode_server_password: "",
+        opencode_timeout_seconds: 90i64,
+        ollama_base_url: "",
+        ollama_api_key: "",
+        ollama_model: "",
+        ollama_timeout_seconds: 120i64,
+        artwork_hosts: Vec.new(),
+        spotify_client_id: "",
+        spotify_client_secret: "",
+        spotify_market: "US",
+    }
+}
+
+priv fn spotify_test_settings(client_id: str, client_secret: str, market: str) -> antra.config.Settings {
+    let settings: antra.config.Settings = test_settings()
+    settings.spotify_client_id = client_id.clone()
+    settings.spotify_client_secret = client_secret.clone()
+    settings.spotify_market = market.clone()
+    settings
+}
+
+priv fn upstream_body_text(req: antra.upstream.UpstreamRequest) -> str fails { std.Malformed } {
+    std.text.from_utf8_slice(req.body.view_of())?
+}
+
+priv fn upstream_header_value(req: antra.upstream.UpstreamRequest, name: str) -> str {
+    for pair in req.headers {
+        if pair.0 == name {
+            return pair.1.clone()
+        }
+    }
+    ""
+}
+
 priv fn stub_json_response(status: u16, body: str) needs { antra.upstream.UpstreamStubCtrl } {
     let headers: http.ClientHeaders = http.ClientHeaders.new()
     headers.set("Content-Type", "application/json") ?? ()
@@ -1649,7 +2215,9 @@ test "itunes helpers clean URLs upscale artwork and parse years" {
 test "apple song search decodes rows and sorts by match score" {
     provide { antra.upstream.StubUpstreamHttp } {
         stub_json_response(200u16, SONG_SEARCH_FIXTURE)
-        let items: Vec<CatalogItem> = search_catalog("bohemian rhapsody", "song", "apple", 25u64)?
+        let cache: SpotifyTokenCache = new_spotify_token_cache()
+        defer release_spotify_token_cache(move cache)
+        let items: Vec<CatalogItem> = search_catalog("bohemian rhapsody", "song", "apple", 25u64, test_settings(), cache, 0u64)?
         assert items.len() == 2u64
         assert items[0u64].kind == "song"
         assert items[0u64].id == "6781024437"
@@ -1699,7 +2267,9 @@ test "apple album search decodes albums and drops nameless rows" {
 test "apple artist search decodes and sorts artists with deterministic links" {
     provide { antra.upstream.StubUpstreamHttp } {
         stub_json_response(200u16, ARTIST_SEARCH_FIXTURE)
-        let items: Vec<CatalogItem> = search_catalog("queen", "artist", "apple", 8u64)?
+        let cache: SpotifyTokenCache = new_spotify_token_cache()
+        defer release_spotify_token_cache(move cache)
+        let items: Vec<CatalogItem> = search_catalog("queen", "artist", "apple", 8u64, test_settings(), cache, 0u64)?
         assert items.len() == 2u64
         assert items[0u64].kind == "artist"
         assert items[0u64].id == "3296287"
@@ -1720,14 +2290,17 @@ test "apple artist search decodes and sorts artists with deterministic links" {
 test "apple search accepts empty results and sorts through dispatch helpers" {
     provide { antra.upstream.StubUpstreamHttp } {
         stub_json_response(200u16, "{\"resultCount\":0,\"results\":[]}")
-        let empty: Vec<CatalogItem> = search_catalog("nothing", "song", "apple", 25u64)?
+        let cache: SpotifyTokenCache = new_spotify_token_cache()
+        defer release_spotify_token_cache(move cache)
+        let settings: antra.config.Settings = test_settings()
+        let empty: Vec<CatalogItem> = search_catalog("nothing", "song", "apple", 25u64, settings, cache, 0u64)?
         assert empty.len() == 0u64
         stub_json_response(200u16, SONG_SEARCH_FIXTURE)
-        let fallback: Vec<CatalogItem> = search_catalog("bohemian rhapsody", "song", "spotify", 25u64)?
+        let fallback: Vec<CatalogItem> = search_catalog("bohemian rhapsody", "song", "spotify", 25u64, settings, cache, 0u64)?
         assert fallback.len() == 2u64
         assert fallback[0u64].source == "apple"
         stub_json_response(200u16, ARTIST_SEARCH_FIXTURE)
-        let artists: Vec<CatalogItem> = search_catalog("queen", "artist", "apple", 8u64)?
+        let artists: Vec<CatalogItem> = search_catalog("queen", "artist", "apple", 8u64, settings, cache, 0u64)?
         assert artists.len() == 2u64
         assert artists[0u64].title == "Queen"
     }
@@ -1776,9 +2349,304 @@ test "apple search maps malformed upstream JSON and transport failures to 502" {
 
 test "apple search validates filters and skips blank queries without calling upstream" {
     provide { antra.upstream.StubUpstreamHttp } {
+        let cache: SpotifyTokenCache = new_spotify_token_cache()
+        defer release_spotify_token_cache(move cache)
+        let settings: antra.config.Settings = test_settings()
         assert apple_search("   ", "song", 25u64)?.len() == 0u64
-        assert search_catalog("", "artist", "spotify", 25u64)?.len() == 0u64
-        assert search_artists(" ", "apple", 8u64)?.len() == 0u64
+        assert search_catalog("", "artist", "spotify", 25u64, settings, cache, 0u64)?.len() == 0u64
+        assert search_artists(" ", "apple", 8u64, settings, cache, 0u64)?.len() == 0u64
         assert antra.upstream.UpstreamStubCtrl.call_count() == 0u64
+    }
+}
+
+const SPOTIFY_TOKEN_FIXTURE: str = "{\"access_token\":\"tok-one\",\"token_type\":\"Bearer\",\"expires_in\":3600}"
+
+const SPOTIFY_SONG_FIXTURE: str = "{\"tracks\":{\"items\":[{\"id\":\"track-lower\",\"name\":\"Bohemian Like You\",\"artists\":[{\"name\":\"The Dandy Warhols\"},{\"name\":\"Guest\"}],\"album\":{\"name\":\"Thirteen Tales\",\"release_date\":\"2000-07-13\",\"images\":[]},\"duration_ms\":260000,\"explicit\":true,\"external_urls\":{\"spotify\":\"https://open.spotify.com/track/track-lower\"}},{\"id\":\"track-bohemian\",\"name\":\"Bohemian Rhapsody\",\"artists\":[{\"name\":\"Queen\"}],\"album\":{\"name\":\"A Night At The Opera (Deluxe Edition)\",\"release_date\":\"1975-10-31\",\"images\":[{\"url\":\"https://i.scdn.co/image/ab67616d0000b273a.jpg\",\"height\":640,\"width\":640}]},\"duration_ms\":355155,\"explicit\":false,\"external_urls\":{\"spotify\":\"https://open.spotify.com/track/track-bohemian\"}},{\"id\":\"missing-name\",\"name\":\"\",\"artists\":[]}]}}"
+
+const SPOTIFY_ALBUM_FIXTURE: str = "{\"albums\":{\"items\":[{\"id\":\"album-night\",\"name\":\"A Night At The Opera\",\"artists\":[{\"name\":\"Queen\"}],\"release_date\":\"1975-11-21\",\"total_tracks\":12,\"images\":[{\"url\":\"https://i.scdn.co/image/album.jpg\"}],\"external_urls\":{\"spotify\":\"https://open.spotify.com/album/album-night\"}},{\"id\":\"album-empty\",\"name\":\"\",\"artists\":[]}]}}"
+
+const SPOTIFY_ARTIST_FIXTURE: str = "{\"artists\":{\"items\":[{\"id\":\"artist-qotsa\",\"name\":\"Queens of the Stone Age\",\"images\":[{\"url\":\"https://i.scdn.co/image/qotsa.jpg\"}]},{\"id\":\"artist-queen\",\"name\":\"Queen\",\"images\":[],\"external_urls\":{\"spotify\":\"https://open.spotify.com/artist/artist-queen\"}},{\"id\":\"artist-empty\",\"name\":\"\"}]}}"
+
+test "spotify helpers build URLs and require both credentials" {
+    assert spotify_search_url("a b", "song", 25u64, "US") == "https://api.spotify.com/v1/search?q=a%20b&type=track&limit=25&market=US"
+    assert spotify_search_url("x", "album", 5u64, "") == "https://api.spotify.com/v1/search?q=x&type=album&limit=5&market=US"
+    assert spotify_search_url("x", "artist", 8u64, "IN") == "https://api.spotify.com/v1/search?q=x&type=artist&limit=8&market=IN"
+    assert spotify_credentials(test_settings()) is .None
+    let missing_secret: antra.config.Settings = spotify_test_settings(" client ", "", "US")
+    assert spotify_credentials(missing_secret) is .None
+    let missing_id: antra.config.Settings = spotify_test_settings("", " secret ", "US")
+    assert spotify_credentials(missing_id) is .None
+    let complete: antra.config.Settings = spotify_test_settings(" client ", " secret ", " ")
+    match spotify_credentials(complete) {
+        .Some(creds) => {
+            assert creds.client_id == "client"
+            assert creds.client_secret == "secret"
+            assert creds.market == "US"
+        },
+        .None => assert false,
+    }
+}
+
+test "spotify song search decodes track fields and source" {
+    provide { antra.upstream.StubUpstreamHttp } {
+        let cache: SpotifyTokenCache = new_spotify_token_cache()
+        defer release_spotify_token_cache(move cache)
+        let settings: antra.config.Settings = spotify_test_settings("spotify-client", "spotify-secret", "US")
+        stub_json_response(200u16, SPOTIFY_TOKEN_FIXTURE)
+        stub_json_response(200u16, SPOTIFY_SONG_FIXTURE)
+        let outcome: CatalogSearchOutcome = search_catalog_outcome(
+            "bohemian rhapsody", "song", "spotify", 25u64, settings, cache, 5_000_000_000u64,
+        )?
+        assert outcome.source == "spotify"
+        let items: Vec<CatalogItem> = outcome.items
+        assert items.len() == 2u64
+        assert items[0u64].kind == "song"
+        assert items[0u64].id == "track-bohemian"
+        assert items[0u64].title == "Bohemian Rhapsody"
+        assert items[0u64].artists == "Queen"
+        assert items[0u64].album == "A Night At The Opera (Deluxe Edition)"
+        assert (items[0u64].duration_ms ?? 0i64) == 355155i64
+        assert (items[0u64].is_explicit ?? true) == false
+        assert (items[0u64].year ?? 0i64) == 1975i64
+        assert (items[0u64].artwork_url ?? "") == "https://i.scdn.co/image/ab67616d0000b273a.jpg"
+        assert items[0u64].url == "https://open.spotify.com/track/track-bohemian"
+        assert items[0u64].source == "spotify"
+        assert approx(items[0u64].match_score, 1.0)
+        assert items[1u64].id == "track-lower"
+        assert items[1u64].artists == "The Dandy Warhols, Guest"
+        assert (items[1u64].is_explicit ?? false) == true
+        assert items[1u64].artwork_url is .None
+        assert items[1u64].match_score < items[0u64].match_score
+        let encoded: str = antra.jsonutil.encode(catalog_item_value(items[0u64]))
+        assert !encoded.contains("spotify-secret")
+        assert !encoded.contains("spotify-client")
+    }
+}
+
+test "spotify album and artist search normalize results" {
+    provide { antra.upstream.StubUpstreamHttp } {
+        let album_cache: SpotifyTokenCache = new_spotify_token_cache()
+        defer release_spotify_token_cache(move album_cache)
+        let settings: antra.config.Settings = spotify_test_settings("spotify-client", "spotify-secret", "US")
+        stub_json_response(200u16, SPOTIFY_TOKEN_FIXTURE)
+        stub_json_response(200u16, SPOTIFY_ALBUM_FIXTURE)
+        let albums: CatalogSearchOutcome = search_catalog_outcome(
+            "a night at the opera", "album", "spotify", 25u64, settings, album_cache, 0u64,
+        )?
+        assert albums.source == "spotify"
+        let album_items: Vec<CatalogItem> = albums.items
+        assert album_items.len() == 1u64
+        assert album_items[0u64].kind == "album"
+        assert album_items[0u64].id == "album-night"
+        assert album_items[0u64].title == "A Night At The Opera"
+        assert album_items[0u64].artists == "Queen"
+        assert album_items[0u64].album == ""
+        assert (album_items[0u64].track_count ?? 0i64) == 12i64
+        assert (album_items[0u64].year ?? 0i64) == 1975i64
+        assert album_items[0u64].duration_ms is .None
+        assert album_items[0u64].is_explicit is .None
+        assert (album_items[0u64].artwork_url ?? "") == "https://i.scdn.co/image/album.jpg"
+        assert album_items[0u64].url == "https://open.spotify.com/album/album-night"
+        assert album_items[0u64].source == "spotify"
+
+        let artist_cache: SpotifyTokenCache = new_spotify_token_cache()
+        defer release_spotify_token_cache(move artist_cache)
+        stub_json_response(200u16, SPOTIFY_TOKEN_FIXTURE)
+        stub_json_response(200u16, SPOTIFY_ARTIST_FIXTURE)
+        let artists: CatalogSearchOutcome = search_artists_outcome(
+            "queen", "spotify", 8u64, settings, artist_cache, 0u64,
+        )?
+        assert artists.source == "spotify"
+        let artist_items: Vec<CatalogItem> = artists.items
+        assert artist_items.len() == 2u64
+        assert artist_items[0u64].kind == "artist"
+        assert artist_items[0u64].id == "artist-queen"
+        assert artist_items[0u64].title == "Queen"
+        assert artist_items[0u64].artists == "Queen"
+        assert artist_items[0u64].album == ""
+        assert artist_items[0u64].artwork_url is .None
+        assert artist_items[0u64].year is .None
+        assert artist_items[0u64].url == "https://open.spotify.com/artist/artist-queen"
+        assert artist_items[0u64].source == "spotify"
+        assert approx(artist_items[0u64].match_score, 1.0)
+        assert artist_items[1u64].id == "artist-qotsa"
+        assert artist_items[1u64].url == "https://open.spotify.com/artist/artist-qotsa"
+        assert (artist_items[1u64].artwork_url ?? "") == "https://i.scdn.co/image/qotsa.jpg"
+        assert artist_items[1u64].match_score < artist_items[0u64].match_score
+    }
+}
+
+test "spotify token fetch caches by credential and expires with injected clock" {
+    provide { antra.upstream.StubUpstreamHttp } {
+        let cache: SpotifyTokenCache = new_spotify_token_cache()
+        defer release_spotify_token_cache(move cache)
+        let settings: antra.config.Settings = spotify_test_settings("spotify-client", "spotify-secret", "US")
+        let start_ns: u64 = 5_000_000_000u64
+        let expiry_ns: u64 = 3_605_000_000_000u64
+
+        stub_json_response(200u16, SPOTIFY_TOKEN_FIXTURE)
+        stub_json_response(200u16, SPOTIFY_SONG_FIXTURE)
+        let first: Vec<CatalogItem> = search_catalog(
+            "bohemian rhapsody", "song", "spotify", 25u64, settings, cache, start_ns,
+        )?
+        assert first.len() == 2u64
+        assert first[0u64].source == "spotify"
+        assert antra.upstream.UpstreamStubCtrl.call_count() == 2u64
+        let token_call: antra.upstream.UpstreamRequest = antra.upstream.UpstreamStubCtrl.call_at(0u64)
+        assert token_call.method == "POST"
+        assert token_call.url == "https://accounts.spotify.com/api/token"
+        let expected_basic: str = std.enc.base64_str(
+            std.bytes.of_str("spotify-client:spotify-secret"), .Standard,
+        )
+        let auth: str = upstream_header_value(token_call, "Authorization")
+        assert auth == "Basic ${expected_basic}"
+        assert !auth.contains("spotify-secret")
+        assert upstream_header_value(token_call, "Content-Type") == "application/x-www-form-urlencoded"
+        assert upstream_body_text(token_call)? == "grant_type=client_credentials"
+        let search_call: antra.upstream.UpstreamRequest = antra.upstream.UpstreamStubCtrl.call_at(1u64)
+        assert search_call.method == "GET"
+        assert search_call.url == "https://api.spotify.com/v1/search?q=bohemian%20rhapsody&type=track&limit=25&market=US"
+        assert upstream_header_value(search_call, "Authorization") == "Bearer tok-one"
+
+        stub_json_response(200u16, SPOTIFY_SONG_FIXTURE)
+        let cached: Vec<CatalogItem> = search_catalog(
+            "bohemian rhapsody", "song", "spotify", 25u64, settings, cache, expiry_ns - 1u64,
+        )?
+        assert cached.len() == 2u64
+        assert antra.upstream.UpstreamStubCtrl.call_count() == 3u64
+        let reused: antra.upstream.UpstreamRequest = antra.upstream.UpstreamStubCtrl.call_at(2u64)
+        assert reused.url == "https://api.spotify.com/v1/search?q=bohemian%20rhapsody&type=track&limit=25&market=US"
+        assert upstream_header_value(reused, "Authorization") == "Bearer tok-one"
+
+        stub_json_response(200u16, "{\"access_token\":\"tok-two\",\"expires_in\":3600,\"token_type\":\"Bearer\"}")
+        stub_json_response(200u16, SPOTIFY_SONG_FIXTURE)
+        let expired: Vec<CatalogItem> = search_catalog(
+            "bohemian rhapsody", "song", "spotify", 25u64, settings, cache, expiry_ns,
+        )?
+        assert expired.len() == 2u64
+        assert antra.upstream.UpstreamStubCtrl.call_count() == 5u64
+        let refresh: antra.upstream.UpstreamRequest = antra.upstream.UpstreamStubCtrl.call_at(3u64)
+        assert refresh.method == "POST"
+        assert refresh.url == "https://accounts.spotify.com/api/token"
+        let refreshed_search: antra.upstream.UpstreamRequest = antra.upstream.UpstreamStubCtrl.call_at(4u64)
+        assert upstream_header_value(refreshed_search, "Authorization") == "Bearer tok-two"
+    }
+}
+
+test "spotify falls back to apple on token and search 401 403 429" {
+    provide { antra.upstream.StubUpstreamHttp } {
+        let settings: antra.config.Settings = spotify_test_settings("spotify-client", "spotify-secret", "US")
+        let statuses: [u16; 3] = [401u16, 403u16, 429u16]
+        let base: u64 = 0u64
+        for status in statuses {
+            let cache: SpotifyTokenCache = new_spotify_token_cache()
+            defer release_spotify_token_cache(move cache)
+            stub_json_response(status, "{}")
+            stub_json_response(200u16, SONG_SEARCH_FIXTURE)
+            let outcome: CatalogSearchOutcome = search_catalog_outcome(
+                "bohemian rhapsody", "song", "spotify", 25u64, settings, cache, 0u64,
+            )?
+            assert outcome.source == "apple"
+            assert outcome.items.len() == 2u64
+            assert outcome.items[0u64].source == "apple"
+            let token_call: antra.upstream.UpstreamRequest = antra.upstream.UpstreamStubCtrl.call_at(base)
+            assert token_call.url == "https://accounts.spotify.com/api/token"
+            let apple_call: antra.upstream.UpstreamRequest = antra.upstream.UpstreamStubCtrl.call_at(base + 1u64)
+            assert apple_call.url.starts_with("https://itunes.apple.com/search?term=bohemian%20rhapsody")
+            base = base + 2u64
+        }
+        for status in statuses {
+            let cache: SpotifyTokenCache = new_spotify_token_cache()
+            defer release_spotify_token_cache(move cache)
+            stub_json_response(200u16, SPOTIFY_TOKEN_FIXTURE)
+            stub_json_response(status, "{}")
+            stub_json_response(200u16, SONG_SEARCH_FIXTURE)
+            let outcome: CatalogSearchOutcome = search_catalog_outcome(
+                "bohemian rhapsody", "song", "spotify", 25u64, settings, cache, 0u64,
+            )?
+            assert outcome.source == "apple"
+            assert outcome.items.len() == 2u64
+            assert outcome.items[0u64].source == "apple"
+            let token_call: antra.upstream.UpstreamRequest = antra.upstream.UpstreamStubCtrl.call_at(base)
+            assert token_call.url == "https://accounts.spotify.com/api/token"
+            let api_call: antra.upstream.UpstreamRequest = antra.upstream.UpstreamStubCtrl.call_at(base + 1u64)
+            assert api_call.url.starts_with("https://api.spotify.com/v1/search?")
+            let apple_call: antra.upstream.UpstreamRequest = antra.upstream.UpstreamStubCtrl.call_at(base + 2u64)
+            assert apple_call.url.starts_with("https://itunes.apple.com/search?term=bohemian%20rhapsody")
+            base = base + 3u64
+        }
+    }
+}
+
+test "spotify token and search failures map malformed and 5xx to 502" {
+    provide { antra.upstream.StubUpstreamHttp } {
+        let settings: antra.config.Settings = spotify_test_settings("spotify-client", "spotify-secret", "US")
+        let token_cache: SpotifyTokenCache = new_spotify_token_cache()
+        defer release_spotify_token_cache(move token_cache)
+        stub_json_response(500u16, "{}")
+        let token_status: Result<Vec<CatalogItem>, antra.errors.AppError> = try {
+            .Ok(search_catalog("q", "song", "spotify", 5u64, settings, token_cache, 0u64)?)
+        } catch {
+            err => .Err(err),
+        }
+        match token_status {
+            .Ok(_) => assert false,
+            .Err(err) => {
+                assert err.status == 502u16
+                assert err.code == "upstream_error"
+                assert err.message == "upstream catalog request failed with HTTP 500"
+            },
+        }
+
+        let malformed_cache: SpotifyTokenCache = new_spotify_token_cache()
+        defer release_spotify_token_cache(move malformed_cache)
+        stub_json_response(200u16, "{\"token_type\":\"Bearer\"}")
+        let malformed_token: Result<Vec<CatalogItem>, antra.errors.AppError> = try {
+            .Ok(search_catalog("q", "song", "spotify", 5u64, settings, malformed_cache, 0u64)?)
+        } catch {
+            err => .Err(err),
+        }
+        match malformed_token {
+            .Ok(_) => assert false,
+            .Err(err) => {
+                assert err.status == 502u16
+                assert err.code == "upstream_error"
+                assert err.message == "upstream Spotify token response is missing access_token"
+            },
+        }
+
+        let search_cache: SpotifyTokenCache = new_spotify_token_cache()
+        defer release_spotify_token_cache(move search_cache)
+        stub_json_response(200u16, SPOTIFY_TOKEN_FIXTURE)
+        stub_json_response(500u16, "{}")
+        let search_status: Result<Vec<CatalogItem>, antra.errors.AppError> = try {
+            .Ok(search_catalog("q", "song", "spotify", 5u64, settings, search_cache, 0u64)?)
+        } catch {
+            err => .Err(err),
+        }
+        match search_status {
+            .Ok(_) => assert false,
+            .Err(err) => {
+                assert err.status == 502u16
+                assert err.code == "upstream_error"
+            },
+        }
+
+        let body_cache: SpotifyTokenCache = new_spotify_token_cache()
+        defer release_spotify_token_cache(move body_cache)
+        stub_json_response(200u16, SPOTIFY_TOKEN_FIXTURE)
+        stub_json_response(200u16, "{\"tracks\":\"bad\"}")
+        let bad_body: Result<Vec<CatalogItem>, antra.errors.AppError> = try {
+            .Ok(search_catalog("q", "song", "spotify", 5u64, settings, body_cache, 0u64)?)
+        } catch {
+            err => .Err(err),
+        }
+        match bad_body {
+            .Ok(_) => assert false,
+            .Err(err) => {
+                assert err.status == 502u16
+                assert err.code == "upstream_error"
+            },
+        }
     }
 }
