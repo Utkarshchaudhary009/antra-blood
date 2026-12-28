@@ -44,6 +44,8 @@ Mandatory gate for every phase PR:
 - [ ] M7: Blood tunnel workflow orchestrator (`antra tunnel`), tests, and GitHub Actions workflow.
 - [x] M8: README, parity matrix, live smoke verification, and final audit.
 - [ ] M9: Native catalog search, track metadata, and download/stream relay (promoted from `TODO/ideas.md`).
+- [ ] M10: Working backend parity for the download engine/sources, metadata enrichment/tagging,
+  library organizer, catalog/discovery/availability/artwork, lyrics, and analyzer (six phases).
 
 ## Phase breakdown (one PR per phase)
 
@@ -602,3 +604,133 @@ Upstream reference (`anandprtp/antra` @ `88503658` and `afterlife/app/`):
   - Verify: `blood check`, `blood lint`, `blood test`, `blood build`; documented live Apple
     search probe output and explicit remaining gaps (Deezer decryption, YouTube/yt-dlp,
     ffmpeg transcode/tag embedding, Spotify `sp_dc` Partner GraphQL).
+
+### M10 — Working backend parity (six capability phases)
+
+Upstream reference: `anandprtp/antra` @ `88503658` (backend engine, sources, organizer, tagger,
+lyrics, analyzer) and `afterlife/app/` (HTTP contract). Desktop UI, themes, player, account
+screens, queue UI, podcast/My Library app flows, packaging, and AI `suggest` are explicitly out
+of scope; only backend capabilities usable through the HTTP API, CLI, and library files are kept.
+
+**M10 definition of done (applies to every phase below):**
+
+- Each phase lands a **working** implementation of its capability, not a no-op, mock, or
+  `503 feature_unavailable` placeholder for its target surface. Every target stub is retired in
+  the phase that implements it, relevant keys in the fixed 12-key `src/features.blood` registry
+  are flipped to `native: true` (updating P41/P42 assertions in the same PR), and the P45 route
+  inventory test is updated in the same PR.
+- No phase adds Python, Node, or any other service runtime. Pure Blood implementations are
+  preferred; if a phase requires an optional external tool (e.g. `ffmpeg`/`ffprobe`, `fpcalc`)
+  or credentials, it must detect availability explicitly, return an actionable truthful error
+  when absent, and never fabricate analysis, transcoding, or tag results.
+- Every phase has Blood tests asserting observable behavior on real or synthetic fixtures
+  (emitted bytes, file headers, tag round-trips, JSON shapes, status codes, error paths), plus
+  an opt-in live smoke check for network-facing behavior. Follow the delivery rules above:
+  if a phase would exceed ~300 changed lines or ~1 hour, split it into sub-phases (e.g. P67a,
+  P67b) **before** implementation while keeping these six capability areas intact.
+
+- [ ] P67: Download engine and source adapters (working end-to-end non-streaming pipeline).
+  - Scope: extend `src/resolver.blood` and add `src/download.blood` implementing
+    resolve → download → validate → transcode → tag → organize with retries, bounded disk/memory,
+    atomic writes, cross-source fallback, and per-adapter reliability stats. Expand env-gated
+    allowlisted source adapters beyond `apple`/`qobuz_mirror`/`tidal_mirror` to cover Amazon,
+    Deezer mirror, JioSaavn, YouTube/yt-dlp, Soulseek/slskd, direct Qobuz/Tidal, and `hifi`
+    pool where credentials/endpoints are configured (no bundled secrets or private hosts).
+    Implement priority tiers, same-tier rotation, 30s 429 cooldown, `FALLBACK_FLOOR = 0.60`,
+    highest bit-depth/sample-rate selection, strict Qobuz 24-bit mode, explicit-version
+    preference, output formats (`source`, `flac`, `alac`, `m4a`, `aac`, `mp3`, `lossless-16`,
+    `lossless-24`, `alac-16`, `alac-24`), lossless-chain protection against fake lossless,
+    and post-download verification (duration/size/container/truncation checks, FLAC decode
+    probe, Chromaprint/`fpcalc` preview fingerprint comparison when available). Wire
+    `GET /api/v1/track/download` with `stream=false`/absent to produce a real file and
+    `antra download` to use the same pipeline; stream relay from P64 stays intact.
+    Files: `src/resolver.blood`, `src/download.blood`, `src/config.blood`, `src/app.blood`,
+    `src/main.blood`.
+  - Verify: fixture/stub tests for each output format and adapter tier (exact emitted bytes or
+    probed codec/sample rate, fallback on 429/failure, floor rejection, strict-format refusal),
+    validation failure and truncation detection, bounded/temporary-file cleanup, secret-free
+    errors, and an opt-in live configured-mirror download smoke test.
+
+- [ ] P68: Metadata enrichment and real tag writing (working auto-tagger).
+  - Scope: add `src/tagger.blood` and extend `src/catalog.blood` with broader URL extraction
+    (Apple playlists, Amazon, Tidal, Qobuz, Deezer, YouTube Music, SoundCloud, Odesli,
+    MusicBrainz, Spotify `sp_dc` Partner GraphQL / web-page fallback), large playlist/album
+    paging, ISRC cache/enrichment, Deezer/MusicBrainz genre fill, album/disc-total enrichment,
+    and actually apply `fetch_lyrics` / `enrich_album_data` query flags. Write real tags into
+    ID3v2, FLAC/Vorbis, and MP4/M4A containers (title, artists, album, album artist, track,
+    disc, date/year, genre, composer, label, ISRC, barcode, ISWC, embedded cover, plain and
+    synced lyrics, Antra provenance) with per-tag toggles, date rendering, legacy ID3v1 option,
+    cover sizing, text transforms (casing, album-version stripping, dedupe artists, featured
+    artists, separator, Various Artists), retagging of existing files without redownloading,
+    overwrite recovery stash, tag-failure reporting, sidecar generation (`.lrc`, `.txt`, `.cue`,
+    `.nfo`, `.json`, cover art, `.m3u`), and safe post-download hook argv templating with
+    timeout. Wire `POST /api/v1/files/tag` and integrate with P67's pipeline; flip `tagger`
+    to `native: true` and retire its stub.
+    Files: `src/tagger.blood`, `src/catalog.blood`, `src/config.blood`, `src/app.blood`,
+    `src/features.blood`, `src/resolver.blood`.
+  - Verify: synthetic FLAC/MP3/MP4 fixture round-trips read back through `/api/v1/files/inspect`
+    asserting every written tag, cover and lyric/synced-lyric bytes, sidecar contents, retag and
+    stash recovery, per-tag toggle and text-transform cases, 403 writes-disabled and validation
+    error cases, and hook argv/timeout safety.
+
+- [ ] P69: Library organizer and maintenance (working naming, identity index, state).
+  - Scope: extend `src/library.blood` with template-based single-track, album-track, and folder
+    naming across all 13 tokens (`{title}`, `{artist}`, `{album_artist}`, `{album}`, `{year}`,
+    `{track}`, `{disc}`, `{genre}`, `{composer}`, `{isrc}`, `{codec}`, `{bitrate}`, `{quality}`),
+    multi-disc modes (prefix, 101/201 offset, track-only, disc folders), track padding,
+    illegal-character/whitespace policies, flat-library root, conflict modes (`skip`,
+    `overwrite`, `tag_only`, rename), persistent identity index keyed by ISRC/track ID/title+artist
+    for pre-download duplicate prevention and smart-dedup vs full-albums mode, `.antra_state.json`
+    state tracking, playlist folder storage/renumbering/orphan pruning, `.m3u` manifest rewriting,
+    and sidecar move/delete lifecycle during dedupe and organize operations. Use P67/P68's
+    download and tag results as the organizer's inputs while preserving root confinement.
+    Files: `src/library.blood`, `src/config.blood`, `src/app.blood`.
+  - Verify: deterministic template rendering tests for all tokens and disc/conflict modes,
+    identity-index rebuild and smart-dedup moving sidecars and rewriting `.m3u`, path traversal
+    and symlink escape rejection, dry-run vs write behavior, and restart persistence tests.
+
+- [ ] P70: Catalog, discovery, availability, and artwork proxy (working HTTP surfaces).
+  - Scope: add `src/discovery.blood` and extend `src/catalog.blood` to implement artist
+    discography grouped by release type with paging (Apple, Amazon, Spotify with `sp_dc`
+    fallback), discovery charts/home feed and genre facets (Apple plus optional Spotify),
+    regional album availability lookup (markets, label, UPC, confirmed track counts), and
+    `GET /api/v1/artwork` proxy with size rewrite for Apple thumbnails, host allowlist,
+    image content-type validation, bounded bytes, timeout, and 24h cache. Extend URL metadata
+    extraction to Amazon/Tidal/Qobuz/Deezer/YouTube hosts; retire the `discography`,
+    `discovery`, `availability`, and artwork stubs and flip those three feature keys to
+    `native: true`.
+    Files: `src/discovery.blood`, `src/catalog.blood`, `src/config.blood`, `src/app.blood`,
+    `src/features.blood`.
+  - Verify: stub/live tests for discography grouping and paging, discovery genres/charts,
+    availability market counts, artwork exact JPEG/PNG bytes and size rewrite, cache hit/miss,
+    and rejection of disallowed hosts, non-image content types, oversized responses, and malformed
+    upstream JSON (502 `upstream_error`); update P45 route inventory (9 → 4 stubs).
+
+- [ ] P71: Complete lyrics waterfall and lyric embedding (working provider chain).
+  - Scope: extend `src/lyrics.blood` beyond the free P62b chain with boidu, Apple mirror lyrics
+    (TTML → LRC), Deezer mirror lyrics, optional Genius/Musixmatch API keys, and a bounded
+    lyrics cache; add LRC lint/validation/stripping, embedded and sidecar lyric reading,
+    synced-first plausibility checks, and integration with P68 tag embedding and `.lrc`/`.txt`
+    sidecar writing. Flip `lyrics` to `native: true` and keep `POST /api/v1/files/lyrics`
+    returning the exact `LyricsResponse` shape with truthful empty results.
+    Files: `src/lyrics.blood`, `src/config.blood`, `src/app.blood`, `src/features.blood`,
+    `src/tagger.blood`.
+  - Verify: fixture/stub tests for TTML conversion, word-tag flattening, overrun rejection,
+    provider failover, cache hit/miss, credential gating and secret-free errors, embedded/sidecar
+    lyric round-trip into tagged fixtures, plus an opt-in live provider smoke check.
+
+- [ ] P72: Analyzer, ReplayGain, and audio verification (working measurements).
+  - Scope: add `src/analyzer.blood` implementing real spectrogram PNG generation, peak/RMS dBFS,
+    true peak dBTP, integrated LUFS, loudness range (LRA), frequency cutoff detection, quality
+    badges (`Fake Lossless`, `Likely Transcode`, `Suspect Quality`), and batch analysis; add
+    ReplayGain 2.0 track/album measurement and `REPLAYGAIN_*` tag writing through P68's tagger;
+    wire Chromaprint/`fpcalc` fingerprint comparison against 30s store previews and FLAC decode
+    probe/truncation/size/duration checks. Wire `POST /api/v1/files/analyze`, flip `files` and
+    `loudness` to `native: true`, and retire the last analyzer stub (leaving only `suggest`).
+    Files: `src/analyzer.blood`, `src/tagger.blood`, `src/config.blood`, `src/app.blood`,
+    `src/features.blood`.
+  - Verify: synthetic sine/sweep/noise fixture tests asserting deterministic dominant frequency,
+    bounded RMS/LUFS values, PNG header/dimensions, cutoff and quality-badge decisions,
+    ReplayGain tag round-trips, and pass/fail verification on truncated or corrupt files;
+    explicit actionable error when optional external tools are absent; update P45 route inventory
+    (4 → 2 stubs) and README parity matrix.
