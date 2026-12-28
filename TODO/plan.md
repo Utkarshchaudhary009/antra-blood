@@ -42,7 +42,7 @@ Mandatory gate for every phase PR:
 - [ ] M5: Native library duplicate/cleanup scans and file inspection.
 - [ ] M6: Feature-status table and truthful 503 `feature_unavailable` stubs.
 - [ ] M7: Blood tunnel workflow orchestrator (`antra tunnel`), tests, and GitHub Actions workflow.
-- [ ] M8: README, parity matrix, live smoke verification, and final audit.
+- [x] M8: README, parity matrix, live smoke verification, and final audit.
 - [ ] M9: Native catalog search, track metadata, and download/stream relay (promoted from `TODO/ideas.md`).
 
 ## Phase breakdown (one PR per phase)
@@ -467,7 +467,7 @@ Mandatory gate for every phase PR:
   - Verify: read-through against `src/config.blood` defaults and route inventory; secret scan of
     README; every stubbed feature appears in gaps with its 503 behavior.
 
-- [ ] P57: Contract diff and final verification PR.
+- [x] P57: Contract diff and final verification PR.
   - Scope: compare every route/method/status/JSON shape against Antra source/tests; fix remaining
     mismatches in small follow-ups or record them in README; run full gate and live smoke; update
     `decisions.tsv` with final evidence and tick M8. Files: `README.md`, `TODO/plan.md`,
