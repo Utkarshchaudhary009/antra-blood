@@ -18,6 +18,9 @@ Checks used on every change: `blood check`, `blood lint`, `blood test`, `blood b
 | --- | --- |
 | `antra serve [--port N]` | Bind `127.0.0.1` and serve HTTP. Port precedence: `--port N`, then `PORT`, then `ANTRA_API_PORT`, then `8080`. Invalid or out-of-range values fall through; a trailing `--port` without a value exits 2. Bind failure prints one stderr line and exits 1. |
 | `antra tunnel` | Read tunnel config, wait for local health, spawn cloudflared, extract and verify the public URL, write `tunnel-url.txt`, publish once to `POST {API_BASE}/api/v1/tunnel-url`, run keepalive, and request the next workflow run. Missing required env exits 2 with an actionable message. |
+| `antra search [--source apple\|spotify] [--kind song\|album\|artist] [--limit 1..100] [--format table\|json] [--json] <query>` | Query Apple iTunes or Spotify Web API (with client-credentials credentials and Apple fallback), print a table or JSON, and exit 2 on usage/validation errors or 1 on runtime/upstream errors. |
+| `antra metadata [--format table\|json] [--json] <url>` | Resolve Apple Music/iTunes or Spotify track/album/playlist metadata; exit 2 on unsupported or malformed URLs and 1 on runtime/missing-credential errors. |
+| `antra download [--source apple\|qobuz_mirror\|tidal_mirror] [--format FORMAT] [-o PATH] [--json] <url>` | Resolve metadata, search configured mirrors, and relay the raw stream into a new file (exclusive create, no overwrite, rejects traversal/unresolved `-o` paths). Non-streaming, non-relayable formats, and unconfigured mirrors exit 1 before writing; `--format` defaults to `source`. |
 | `antra version`, `antra --version` | Print `1.0.0` and exit 0. |
 | `antra help`, `antra --help`, `antra -h`, no arguments | Print usage and exit 0. |
 | unknown command | Print an error and usage to stderr and exit 2. |
@@ -35,13 +38,18 @@ Service settings (`src/config.blood`). Secrets are shown by name only and are ne
 | `ANTRA_API_RATE_LIMIT` | `120` requests per 60-second sliding window per client |
 | `ANTRA_API_MAX_ARTWORK_BYTES` | `8388608` |
 | `ANTRA_API_REQUEST_TIMEOUT` | `60` |
-| `ANTRA_API_UPSTREAM_HOSTS` | `itunes.apple.com,api.spotify.com,accounts.spotify.com` (exact HTTPS host allowlist) |
+| `ANTRA_API_UPSTREAM_HOSTS` | `itunes.apple.com,api.spotify.com,accounts.spotify.com,lrclib.net,lrc.red,lyricsplus.binimum.org,lyricsplus.prjktla.my.id` (exact HTTPS host allowlist) |
 | `ANTRA_API_UPSTREAM_TIMEOUT` | `20` (positive only) |
 | `ANTRA_API_UPSTREAM_MAX_BYTES` | `8388608` (positive only) |
 | `ANTRA_API_UPSTREAM_MAX_REDIRECTS` | `3` (non-negative; `0` disables redirects) |
 | `SPOTIFY_CLIENT_ID` | empty (optional Spotify catalog search; absent values use Apple fallback) |
 | `SPOTIFY_CLIENT_SECRET` | empty (never logged or included in `/api/v1/system/config`) |
 | `SPOTIFY_MARKET` | `US` (trimmed; blank falls back to `US`) |
+| `APPLE_MIRROR_URL` | empty (optional HTTPS Apple streaming mirror base; add its host to the upstream allowlist) |
+| `QOBUZ_MIRROR_URL` | empty (optional HTTPS Qobuz mirror base) |
+| `TIDAL_MIRROR_URL` | empty (optional HTTPS Tidal mirror base) |
+| `DEEZER_MIRROR_URL` | empty (configured mirror base; Deezer relay/decryption remains unported) |
+| `ANTRA_MIRROR_API_KEY` | empty (mirror `X-API-Key`; falls back to `ANTRA_API_KEY`; never logged) |
 | `OPENCODE_BASE_URL` | `http://127.0.0.1:4096` |
 | `OPENCODE_MODEL` | empty (`null` in config snapshot) |
 | `OPENCODE_SERVER_USERNAME` | `opencode` |
@@ -80,7 +88,13 @@ Tunnel settings (`src/tunnel.blood`). `API_BASE` must be `https://`; tokens are 
 | `TUNNEL_PUBLISH_MAX_RETRIES` | `3` (bounds `1..10`) |
 | `TUNNEL_REQUEST_TIMEOUT_S` | `30` (bounds `1..300`) |
 
-Credential variables are read only when their feature runs and have no committed value: `SPOTIFY_CLIENT_ID`, `SPOTIFY_CLIENT_SECRET`, `OPENCODE_SERVER_PASSWORD`, `OLLAMA_API_KEY`, `TUNNEL_UPDATE_TOKEN`, `GH_TOKEN`, `GITHUB_TOKEN`.
+Credential variables are read only when their feature runs and have no committed value: `SPOTIFY_CLIENT_ID`, `SPOTIFY_CLIENT_SECRET`, `ANTRA_MIRROR_API_KEY`, `ANTRA_API_KEY`, `OPENCODE_SERVER_PASSWORD`, `OLLAMA_API_KEY`, `TUNNEL_UPDATE_TOKEN`, `GH_TOKEN`, `GITHUB_TOKEN`.
+
+Optional live network smoke check (skipped unless explicitly enabled):
+
+```sh
+ANTRA_LIVE_SMOKE=1 blood test -k "opt-in live Apple"
+```
 
 ## HTTP contract
 
@@ -114,16 +128,16 @@ Credential variables are read only when their feature runs and have no committed
 | POST | `/api/v1/library/cleanup` | 202/400/403 | Accepted job (dry run by default); non-dry-run requires writes. |
 | POST | `/api/v1/files/inspect` | 200/400/404 | Confined stat plus sidecar and embedded FLAC/ID3/MP4 metadata summary. |
 | POST | `/api/v1/files/analyze` | 400/503 | Validates body, then 503 `feature_unavailable` (`files`). |
-| POST | `/api/v1/files/lyrics` | 400/503 | Validates body, then 503 `feature_unavailable` (`lyrics`). |
+| POST | `/api/v1/files/lyrics` | 200/400 | Validates a JSON track payload (title, artist, optional album/duration/ISRC), tries the free synced-first provider waterfall (LRCLIB exact/search/simplified, lrc.red ISRC, LyricsPlus primary/fallback), and returns `plain`, `synced`, `has_timing`, and `line_count` (honest empty result when nothing plausible is found). |
 | POST | `/api/v1/files/tag` | 400/403/503 | Validates body, checks `allow_writes` (403 when disabled), then 503 `feature_unavailable` (`tagger`). |
 | GET | `/api/v1/search` | 200/400/502 | Validates required `q`, `kind` (`song`/`album`/`artist`), `source` (`apple`/`spotify`), and `limit` (1–100, default 25); queries Apple iTunes, or Spotify Web API with env-gated client-credentials OAuth when configured, sorts by `match_score`, and reports `source`; missing credentials and upstream 401/403/429 fall back to Apple (`source: "apple"`). Other upstream HTTP/JSON failures return 502 `upstream_error`. |
 | GET | `/api/v1/artists/search` | 200/400/502 | Validates required `q` and `source` (`apple`/`spotify`, default `spotify`); queries Spotify or Apple iTunes artists (limit 8), sorts by `match_score`, and reports `source` with the same OAuth caching, Apple fallback, and 502 mapping. |
 | GET | `/api/v1/discography` | 503 | 503 `feature_unavailable` (`discography`); query is not validated yet. |
 | GET | `/api/v1/discovery` | 503 | 503 `feature_unavailable` (`discovery`); query is not validated yet. |
 | GET | `/api/v1/discovery/genres` | 503 | 503 `feature_unavailable` (`discovery`); query is not validated yet. |
-| GET | `/api/v1/track/metadata` | 400/503 | Validates `url` and booleans, then 503 `feature_unavailable` (`metadata`). |
-| GET | `/api/v1/artwork` | 400/503 | Validates scheme/host allowlist and size, then 503 `feature_unavailable` (`metadata`). |
-| GET | `/api/v1/track/download` | 400/503 | Validates `url`, `format`, and `stream`, then 503 `feature_unavailable` (`metadata`). |
+| GET | `/api/v1/track/metadata` | 200/400/502/503 | Resolves `url` for Apple Music/iTunes songs/albums (iTunes lookup) and Spotify tracks/albums/playlists (env-gated client-credentials OAuth). Unsupported hosts return 400; missing Spotify credentials and Apple playlists return 503 `feature_unavailable`; upstream failures return 502 `upstream_error`. |
+| GET | `/api/v1/artwork` | 400/503 | Validates scheme/host allowlist and size, then 503 `feature_unavailable` (`metadata`); the artwork proxy itself is not ported. |
+| GET | `/api/v1/track/download` | 200/206/400/502/503 | Resolves metadata, searches configured mirror adapters (`apple`, `qobuz_mirror`, `tidal_mirror`), and with `stream=true` relays Range-capable raw bytes from an allowlisted HTTPS mirror with sanitized filename and safe forwarded headers. Non-streaming, non-relayable formats, and unconfigured mirrors return 503; mirror/upstream failures return 502. |
 | GET | `/api/v1/availability` | 400/503 | Validates `url`, then 503 `feature_unavailable` (`availability`). |
 | GET | `/api/v1/suggest` | 400/503 | Validates `artist` and `song`, then 503 `feature_unavailable` (`search`). |
 | POST | `/api/v1/suggest` | 400/503 | Validates JSON string input, then 503 `feature_unavailable` (`search`). |
@@ -144,18 +158,18 @@ These differences from the Python FastAPI service are intentional and covered by
 
 ## Parity gaps
 
-Native today: system routes, request context/CORS/rate limiting/error envelope, playlist formats/export/import, jobs and SSE, library duplicate/cleanup scans and write jobs, file inspection with embedded FLAC/ID3/MP4 tags, Apple iTunes catalog search, and optional Spotify Web API catalog search with cached client-credentials tokens and honest source fallback.
+Native today: system routes, request context/CORS/rate limiting/error envelope, playlist formats/export/import, jobs and SSE, library duplicate/cleanup scans and write jobs, file inspection with embedded FLAC/ID3/MP4 tags, Apple iTunes catalog search, optional Spotify Web API catalog search with cached client-credentials tokens and honest source fallback, Apple/Spotify track metadata resolution, synced-first free lyrics providers, source resolver + mirror searches with raw stream relay for configured Apple/Qobuz/Tidal mirrors, and the CLI `search`, `metadata`, and `download` commands.
 
-Unported behavior returns truthful `503 feature_unavailable` instead of guessing or calling an engine. File, metadata, artwork, availability, and suggest stubs validate their inputs first; the three remaining catalog stubs (discography and discovery) return 503 without query validation. Gaps against the reference Antra contract:
+Unported behavior returns truthful `503 feature_unavailable` instead of guessing or calling an engine. Artwork, availability, suggest, discography/discovery, files analyze/tag, and tagger stubs validate their inputs where applicable first; the remaining catalog stubs (discography and discovery) return 503 without query validation. Gaps against the reference Antra contract:
 
-- **Spotify catalog edge cases**: client-credentials search is supported when credentials are configured; calls with missing credentials or upstream 401/403/429 fall back to Apple iTunes and report `source: "apple"`. Spotify `sp_dc` partner GraphQL and user-scoped flows remain unported.
-- **metadata** (`GET /api/v1/track/metadata`, `GET /api/v1/artwork`): 503 `feature_unavailable`; no Apple/Spotify resolver, artwork fetch, or URL metadata extraction yet.
-- **stream/download** (`GET /api/v1/track/download`): 503 `feature_unavailable`; no source resolver waterfall, mirror relay, or local `ffmpeg` transcode/tag path yet.
+- **Spotify catalog edge cases**: client-credentials search is supported when credentials are configured; calls with missing credentials or upstream 401/403/429 fall back to Apple iTunes and report `source: "apple"`. Spotify `sp_dc` Partner GraphQL and user-scoped flows remain unported.
+- **metadata** (`GET /api/v1/track/metadata`, `GET /api/v1/artwork`): Apple Music/iTunes songs/albums and Spotify tracks/albums/playlists via OAuth are supported; the artwork proxy remains a 503 stub, Apple playlists return 503, and Amazon/Tidal/Qobuz/Deezer/YouTube metadata extraction plus Spotify web-page/`SpotFetch` fallback remain unported.
+- **stream/download** (`GET /api/v1/track/download`): raw relay is available for `stream=true` with configured Apple/Qobuz/Tidal mirrors and native relayable formats. Non-streaming downloads, local `ffmpeg` transcode/tag embedding, Deezer decryption, YouTube/yt-dlp, and the remaining source adapters are unported.
 - **discography** (`GET /api/v1/discography`): 503 `feature_unavailable`; no Apple artist discography fetch.
 - **discovery** (`GET /api/v1/discovery`, `GET /api/v1/discovery/genres`): 503 `feature_unavailable`; no storefront/genre discovery.
 - **availability** (`GET /api/v1/availability`): 503 `feature_unavailable`; no regional availability probe.
 - **suggest** (`GET`/`POST /api/v1/suggest`): 503 `feature_unavailable`; no OpenCode/Ollama suggestion call.
-- **lyrics** (`POST /api/v1/files/lyrics`): 503 `feature_unavailable`; no embedded/online lyric fetch.
+- **lyrics** (`POST /api/v1/files/lyrics`): the free online provider waterfall is native (synced-first); paid/authenticated providers and embedded file lyric extraction are unported.
 - **tagger** (`POST /api/v1/files/tag`): 403 when writes are disabled, otherwise 503 `feature_unavailable`; no tag writing.
 - **files analyze** (`POST /api/v1/files/analyze`): 503 `feature_unavailable`; inspection is limited to `POST /api/v1/files/inspect`.
 - **loudness**: listed as unavailable in system feature maps and flags; no ReplayGain/loudness endpoint.
