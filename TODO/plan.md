@@ -506,7 +506,7 @@ Upstream reference (`anandprtp/antra` @ `88503658` and `afterlife/app/`):
     loopback/private-IP refusal, response size cap, timeout mapping to `upstream_error` (502), and
     secret-free error messages.
 
-- [ ] P59: Search match scoring and normalized catalog models.
+- [x] P59: Search match scoring and normalized catalog models.
   - Scope: `CatalogItem` and `TrackMetadata` structs matching Antra response fields (`source`,
     `url`, `title`, `artists`, `artist_string`, `album`, `duration_ms`, `artwork_url`, `isrc`,
     `match_score`), plus deterministic `search_match_score` and `duration_close` helpers mirroring

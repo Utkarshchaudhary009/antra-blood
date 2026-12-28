@@ -1,0 +1,1275 @@
+namespace antra.catalog
+
+pub const VERSION_MISMATCH_CAP: f64 = 0.40
+pub const WRONG_ARTIST_CAP: f64 = 0.50
+
+pub struct CatalogItem {
+    pub kind: str
+    pub id: str
+    pub title: str
+    pub artists: str
+    pub album: str
+    pub artwork_url: Option<str>
+    pub duration_ms: Option<i64>
+    pub is_explicit: Option<bool>
+    pub year: Option<i64>
+    pub track_count: Option<i64>
+    pub match_score: f64
+    pub url: str
+    pub source: str
+}
+
+pub struct TrackMetadata {
+    pub title: str
+    pub artists: Vec<str>
+    pub artist_string: str
+    pub album: str
+    pub duration_ms: Option<i64>
+    pub artwork_url: Option<str>
+    pub isrc: Option<str>
+    pub source: str
+    pub url: str
+    pub match_score: f64
+}
+
+pub fn catalog_item_value(item: CatalogItem) -> std.json.Value {
+    let o: std.json.ObjectBuilder = antra.jsonutil.obj()
+    antra.jsonutil.put_str(mut o, "kind", item.kind)
+    antra.jsonutil.put_str(mut o, "id", item.id)
+    antra.jsonutil.put_str(mut o, "title", item.title)
+    antra.jsonutil.put_str(mut o, "artists", item.artists)
+    antra.jsonutil.put_str(mut o, "album", item.album)
+    match item.artwork_url {
+        .Some(value) => antra.jsonutil.put_str(mut o, "artwork_url", value),
+        .None => antra.jsonutil.put_null(mut o, "artwork_url"),
+    }
+    match item.duration_ms {
+        .Some(value) => antra.jsonutil.put_i64(mut o, "duration_ms", value),
+        .None => antra.jsonutil.put_null(mut o, "duration_ms"),
+    }
+    match item.is_explicit {
+        .Some(value) => antra.jsonutil.put_bool(mut o, "is_explicit", value),
+        .None => antra.jsonutil.put_null(mut o, "is_explicit"),
+    }
+    match item.year {
+        .Some(value) => antra.jsonutil.put_i64(mut o, "year", value),
+        .None => antra.jsonutil.put_null(mut o, "year"),
+    }
+    match item.track_count {
+        .Some(value) => antra.jsonutil.put_i64(mut o, "track_count", value),
+        .None => antra.jsonutil.put_null(mut o, "track_count"),
+    }
+    antra.jsonutil.put_value(mut o, "match_score", std.json.Value.from_f64(item.match_score))
+    antra.jsonutil.put_str(mut o, "url", item.url)
+    antra.jsonutil.put_str(mut o, "source", item.source)
+    antra.jsonutil.finish(move o)
+}
+
+pub fn track_metadata_value(item: TrackMetadata) -> std.json.Value {
+    let o: std.json.ObjectBuilder = antra.jsonutil.obj()
+    antra.jsonutil.put_str(mut o, "title", item.title)
+    let artists: buf<std.json.Value> = antra.jsonutil.arr()
+    for artist in item.artists {
+        antra.jsonutil.push_str(mut artists, artist)
+    }
+    antra.jsonutil.put_value(mut o, "artists", antra.jsonutil.list(move artists))
+    antra.jsonutil.put_str(mut o, "artist_string", item.artist_string)
+    antra.jsonutil.put_str(mut o, "album", item.album)
+    match item.duration_ms {
+        .Some(value) => antra.jsonutil.put_i64(mut o, "duration_ms", value),
+        .None => antra.jsonutil.put_null(mut o, "duration_ms"),
+    }
+    match item.artwork_url {
+        .Some(value) => antra.jsonutil.put_str(mut o, "artwork_url", value),
+        .None => antra.jsonutil.put_null(mut o, "artwork_url"),
+    }
+    match item.isrc {
+        .Some(value) => antra.jsonutil.put_str(mut o, "isrc", value),
+        .None => antra.jsonutil.put_null(mut o, "isrc"),
+    }
+    antra.jsonutil.put_str(mut o, "source", item.source)
+    antra.jsonutil.put_str(mut o, "url", item.url)
+    antra.jsonutil.put_value(mut o, "match_score", std.json.Value.from_f64(item.match_score))
+    antra.jsonutil.finish(move o)
+}
+
+pub fn compare_catalog_items(a: CatalogItem, b: CatalogItem) -> std.Ordering {
+    if a.match_score > b.match_score {
+        return std.Ordering.Less
+    }
+    if a.match_score < b.match_score {
+        return std.Ordering.Greater
+    }
+    let a_title: str = normalize(a.title)
+    let b_title: str = normalize(b.title)
+    let title_ord: std.Ordering = std.text.cmp(a_title, b_title)
+    if title_ord != .Equal { return title_ord }
+    let raw_title_ord: std.Ordering = std.text.cmp(a.title, b.title)
+    if raw_title_ord != .Equal { return raw_title_ord }
+    let artist_ord: std.Ordering = std.text.cmp(a.artists, b.artists)
+    if artist_ord != .Equal { return artist_ord }
+    let source_ord: std.Ordering = std.text.cmp(a.source, b.source)
+    if source_ord != .Equal { return source_ord }
+    let url_ord: std.Ordering = std.text.cmp(a.url, b.url)
+    if url_ord != .Equal { return url_ord }
+    std.text.cmp(a.id, b.id)
+}
+
+pub fn sort_catalog_items(mut items: Vec<CatalogItem>) {
+    items.sort_by(compare_catalog_items)
+}
+
+pub fn normalize(text: str) -> str {
+    let lowered: str = ""
+    for c in text.chars() {
+        lowered.push_scalar(std.text.lower_char(c))
+    }
+    let without: str = ""
+    let n: u64 = lowered.len()
+    let last: u64 = 0u64
+    let i: u64 = 0u64
+    while i < n {
+        let b: u8 = lowered.byte(i)
+        if b == 40u8 || b == 91u8 {
+            let close: u8 = if b == 40u8 { 41u8 } else { 93u8 }
+            let j: u64 = i + 1u64
+            while j < n && lowered.byte(j) != close {
+                j = j + 1u64
+            }
+            if j < n {
+                without.push(lowered[last..i].clone())
+                i = j + 1u64
+                last = i
+                continue
+            }
+        }
+        i = i + 1u64
+    }
+    if last < n {
+        without.push(lowered[last..n].clone())
+    }
+    let out: str = ""
+    let pending_space: bool = false
+    for c in without.chars() {
+        let cp: u32 = c
+        if cp == 95u32 || std.text.is_alphanumeric(std.text.Char(cp)) {
+            if pending_space && out.len() > 0u64 {
+                out.push(" ")
+            }
+            pending_space = false
+            out.push_scalar(cp)
+        } else {
+            pending_space = true
+        }
+    }
+    out
+}
+
+priv fn ascii_lower_byte(b: u8) -> u8 {
+    if b >= 65u8 && b <= 90u8 { b + 32u8 } else { b }
+}
+
+priv fn is_ws_byte(b: u8) -> bool {
+    b == 32u8 || b == 9u8 || b == 10u8 || b == 13u8 || b == 12u8 || b == 11u8
+}
+
+priv fn ascii_prefix_ci(text: str, at: u64, end: u64, word: str) -> bool {
+    if at + word.len() > end {
+        return false
+    }
+    let i: u64 = 0u64
+    while i < word.len() {
+        if ascii_lower_byte(text.byte(at + i)) != ascii_lower_byte(word.byte(i)) {
+            return false
+        }
+        i = i + 1u64
+    }
+    true
+}
+
+priv fn collab_keyword_end(text: str, start: u64, close: u64) -> u64 {
+    if ascii_prefix_ci(text, start, close, "featuring") {
+        return start + 9u64
+    }
+    if ascii_prefix_ci(text, start, close, "feat") {
+        let e: u64 = start + 4u64
+        if e < close && text.byte(e) == 46u8 {
+            e = e + 1u64
+        }
+        return e
+    }
+    if ascii_prefix_ci(text, start, close, "with") {
+        return start + 4u64
+    }
+    if ascii_prefix_ci(text, start, close, "ft") {
+        let e: u64 = start + 2u64
+        if e < close && text.byte(e) == 46u8 {
+            e = e + 1u64
+        }
+        return e
+    }
+    0u64
+}
+
+pub fn strip_collab(title: str) -> str {
+    let out: str = ""
+    let n: u64 = title.len()
+    let last: u64 = 0u64
+    let i: u64 = 0u64
+    while i < n {
+        let b: u8 = title.byte(i)
+        if b == 40u8 || b == 91u8 {
+            let j: u64 = i + 1u64
+            while j < n && title.byte(j) != 41u8 && title.byte(j) != 93u8 {
+                j = j + 1u64
+            }
+            if j < n {
+                let keyword_end: u64 = collab_keyword_end(title, i + 1u64, j)
+                if keyword_end > 0u64
+                    && keyword_end < j
+                    && is_ws_byte(title.byte(keyword_end))
+                    && j >= keyword_end + 2u64
+                {
+                    let start: u64 = i
+                    while start > last && is_ws_byte(title.byte(start - 1u64)) {
+                        start = start - 1u64
+                    }
+                    out.push(title[last..start].clone())
+                    last = j + 1u64
+                    i = last
+                    continue
+                }
+            }
+        }
+        i = i + 1u64
+    }
+    if last < n {
+        out.push(title[last..n].clone())
+    }
+    out.trim()
+}
+
+priv fn word_tokens(value: str) -> Vec<str> {
+    let out: Vec<str> = Vec.new()
+    let current: str = ""
+    for c in value.chars() {
+        let cp: u32 = std.text.lower_char(c)
+        if cp == 95u32 || std.text.is_alphanumeric(std.text.Char(cp)) {
+            current.push_scalar(cp)
+        } else if current.len() > 0u64 {
+            out.push(current.clone())
+            current = ""
+        }
+    }
+    if current.len() > 0u64 {
+        out.push(current)
+    }
+    out
+}
+
+priv fn tokens_contain_phrase(tokens: Vec<str>, phrase: str) -> bool {
+    let needle: Vec<str> = word_tokens(phrase)
+    if needle.len() == 0u64 || needle.len() > tokens.len() {
+        return false
+    }
+    let limit: u64 = tokens.len() - needle.len()
+    let i: u64 = 0u64
+    while i <= limit {
+        let matched: bool = true
+        let j: u64 = 0u64
+        while j < needle.len() {
+            if tokens[i + j] != needle[j] {
+                matched = false
+                break
+            }
+            j = j + 1u64
+        }
+        if matched {
+            return true
+        }
+        i = i + 1u64
+    }
+    false
+}
+
+priv fn same_string_sets(a: Vec<str>, b: Vec<str>) -> bool {
+    if a.len() != b.len() {
+        return false
+    }
+    for item in a {
+        if !b.contains(item) {
+            return false
+        }
+    }
+    true
+}
+
+priv fn dash_suffix_start(title: str, i: u64) -> u64 {
+    let n: u64 = title.len()
+    if !is_ws_byte(title.byte(i)) {
+        return 0u64
+    }
+    if i + 3u64 < n && title.byte(i + 1u64) == 45u8 && is_ws_byte(title.byte(i + 2u64)) {
+        return i + 3u64
+    }
+    if i + 5u64 < n
+        && title.byte(i + 1u64) == 226u8
+        && title.byte(i + 2u64) == 128u8
+        && (title.byte(i + 3u64) == 147u8 || title.byte(i + 3u64) == 148u8)
+        && is_ws_byte(title.byte(i + 4u64))
+    {
+        return i + 5u64
+    }
+    0u64
+}
+
+priv fn suffix_segments(title: str) -> Vec<str> {
+    let out: Vec<str> = Vec.new()
+    let n: u64 = title.len()
+    let i: u64 = 0u64
+    while i < n {
+        let b: u8 = title.byte(i)
+        if b == 40u8 || b == 91u8 {
+            let close: u8 = if b == 40u8 { 41u8 } else { 93u8 }
+            let j: u64 = i + 1u64
+            while j < n && title.byte(j) != close {
+                j = j + 1u64
+            }
+            if j < n {
+                if j > i + 1u64 {
+                    out.push(title[i + 1u64..j].clone())
+                }
+                i = j + 1u64
+                continue
+            }
+        }
+        if is_ws_byte(b) {
+            let suffix_start: u64 = dash_suffix_start(title, i)
+            if suffix_start > 0u64 {
+                out.push(title[suffix_start..n].clone())
+                break
+            }
+        }
+        i = i + 1u64
+    }
+    out
+}
+
+pub fn version_markers(title: str) -> Vec<str> {
+    let out: Vec<str> = Vec.new()
+    if title.len() == 0u64 {
+        return out
+    }
+    let tokens: Vec<str> = Vec.new()
+    for segment in suffix_segments(title) {
+        for token in word_tokens(segment) {
+            tokens.push(token.clone())
+        }
+    }
+    if tokens.len() == 0u64 {
+        return out
+    }
+    let instrumental: bool = tokens_contain_phrase(tokens, "instrumental")
+        || tokens_contain_phrase(tokens, "inst")
+        || tokens_contain_phrase(tokens, "off vocal")
+        || tokens_contain_phrase(tokens, "karaoke")
+        || tokens_contain_phrase(tokens, "backing track")
+    if instrumental { out.push("instrumental") }
+    let tribute: bool = tokens_contain_phrase(tokens, "tribute")
+        || tokens_contain_phrase(tokens, "cover")
+        || tokens_contain_phrase(tokens, "originally performed")
+        || tokens_contain_phrase(tokens, "in the style of")
+    if tribute { out.push("tribute") }
+    let acapella: bool = tokens_contain_phrase(tokens, "acapella")
+        || tokens_contain_phrase(tokens, "a cappella")
+        || tokens_contain_phrase(tokens, "vocal only")
+        || tokens_contain_phrase(tokens, "vocals only")
+    if acapella { out.push("acapella") }
+    let live: bool = tokens_contain_phrase(tokens, "live")
+        || tokens_contain_phrase(tokens, "unplugged")
+        || tokens_contain_phrase(tokens, "concert")
+    if live { out.push("live") }
+    if tokens_contain_phrase(tokens, "acoustic") { out.push("acoustic") }
+    let remix: bool = tokens_contain_phrase(tokens, "remix")
+        || tokens_contain_phrase(tokens, "flip")
+        || tokens_contain_phrase(tokens, "bootleg")
+        || tokens_contain_phrase(tokens, "rework")
+        || tokens_contain_phrase(tokens, "re edit")
+        || tokens_contain_phrase(tokens, "reedit")
+    if remix { out.push("remix") }
+    let altered: bool = tokens_contain_phrase(tokens, "sped up")
+        || tokens_contain_phrase(tokens, "spedup")
+        || tokens_contain_phrase(tokens, "slowed")
+        || tokens_contain_phrase(tokens, "reverb")
+        || tokens_contain_phrase(tokens, "nightcore")
+        || tokens_contain_phrase(tokens, "8bit")
+        || tokens_contain_phrase(tokens, "8 bit")
+        || tokens_contain_phrase(tokens, "chopped")
+        || tokens_contain_phrase(tokens, "screwed")
+        || tokens_contain_phrase(tokens, "music box")
+        || tokens_contain_phrase(tokens, "lullaby")
+    if altered { out.push("altered") }
+    let demo: bool = tokens_contain_phrase(tokens, "demo")
+        || tokens_contain_phrase(tokens, "rough mix")
+        || tokens_contain_phrase(tokens, "early version")
+    if demo { out.push("demo") }
+    let rerecording: bool = tokens_contain_phrase(tokens, "taylor s version")
+        || tokens_contain_phrase(tokens, "taylors version")
+        || tokens_contain_phrase(tokens, "re recorded")
+        || tokens_contain_phrase(tokens, "rerecorded")
+        || tokens_contain_phrase(tokens, "re recording")
+        || tokens_contain_phrase(tokens, "rerecording")
+    if rerecording { out.push("rerecording") }
+    let orchestral: bool = tokens_contain_phrase(tokens, "orchestral")
+        || tokens_contain_phrase(tokens, "orchestra version")
+        || tokens_contain_phrase(tokens, "piano version")
+        || tokens_contain_phrase(tokens, "strings version")
+    if orchestral { out.push("orchestral") }
+    out
+}
+
+priv fn is_mix_keyword_token(token: str) -> bool {
+    token == "mix"
+        || token == "mixes"
+        || token == "mixxes"
+        || token == "edit"
+        || token == "edits"
+        || token == "dub"
+        || token == "version"
+        || token == "cut"
+        || token == "remix"
+        || token == "remixes"
+        || token == "rework"
+        || token == "reedit"
+        || token == "vip"
+}
+
+priv fn segment_has_mix_keyword(segment: str) -> bool {
+    for token in word_tokens(segment) {
+        if is_mix_keyword_token(token) {
+            return true
+        }
+    }
+    false
+}
+
+priv fn is_designator_noise(word: str) -> bool {
+    for noise in [
+        "mix", "mixes", "mixxes", "edit", "edits", "version", "versions", "cut",
+        "remix", "remixes", "rework", "reedit", "mixed", "inch", "re",
+        "the", "a", "an", "of", "and", "by", "from", "on", "in",
+        "feat", "ft", "featuring", "with",
+        "remaster", "remastered", "remastering", "deluxe", "anniversary", "bonus",
+        "expanded", "mono", "stereo", "explicit", "clean", "digital", "reissue",
+        "edition", "special", "limited", "hd", "hq",
+    ] {
+        if word == noise {
+            return true
+        }
+    }
+    false
+}
+
+priv fn is_designator_canonical(word: str) -> bool {
+    for canonical in [
+        "radio", "single", "album", "original", "main", "standard", "full",
+        "short", "normal", "default",
+    ] {
+        if word == canonical {
+            return true
+        }
+    }
+    false
+}
+
+priv fn is_year_token(word: str) -> bool {
+    if word.len() != 4u64 {
+        return false
+    }
+    let first_two: str = word[0u64..2u64].clone()
+    if first_two != "19" && first_two != "20" {
+        return false
+    }
+    for i in 0..4u64 {
+        let b: u8 = word.byte(i)
+        if b < 48u8 || b > 57u8 {
+            return false
+        }
+    }
+    true
+}
+
+pub fn mix_designator(title: str) -> Vec<str> {
+    let out: Vec<str> = Vec.new()
+    if title.len() == 0u64 {
+        return out
+    }
+    for segment in suffix_segments(title) {
+        if !segment_has_mix_keyword(segment) {
+            continue
+        }
+        let tokens: Vec<str> = word_tokens(segment)
+        for token in tokens {
+            if is_designator_noise(token) || is_year_token(token) {
+                continue
+            }
+            if !out.contains(token) {
+                out.push(token.clone())
+            }
+        }
+    }
+    if out.len() == 0u64 {
+        return out
+    }
+    let canonical_only: bool = for token in out {
+        if !is_designator_canonical(token) {
+            break false
+        }
+    } else {
+        true
+    }
+    if canonical_only {
+        return Vec.new<str>()
+    }
+    out
+}
+
+pub fn designator_mismatch(query_title: str, result_title: str) -> bool {
+    !same_string_sets(mix_designator(query_title), mix_designator(result_title))
+}
+
+pub fn version_mismatch(query_title: str, result_title: str) -> bool {
+    if !same_string_sets(version_markers(query_title), version_markers(result_title)) {
+        return true
+    }
+    designator_mismatch(query_title, result_title)
+}
+
+pub fn strip_designator_segments(title: str) -> str {
+    if title.len() == 0u64 {
+        return title.clone()
+    }
+    let out: str = ""
+    let n: u64 = title.len()
+    let last: u64 = 0u64
+    let i: u64 = 0u64
+    while i < n {
+        let b: u8 = title.byte(i)
+        if b == 40u8 || b == 91u8 {
+            let close: u8 = if b == 40u8 { 41u8 } else { 93u8 }
+            let j: u64 = i + 1u64
+            while j < n && title.byte(j) != close {
+                j = j + 1u64
+            }
+            if j < n {
+                let segment: str = title[i + 1u64..j].clone()
+                if segment_has_mix_keyword(segment) {
+                    out.push(title[last..i].clone())
+                    last = j + 1u64
+                    i = last
+                    continue
+                }
+            }
+        }
+        if is_ws_byte(b) {
+            let suffix_start: u64 = dash_suffix_start(title, i)
+            if suffix_start > 0u64 {
+                let segment: str = title[suffix_start..n].clone()
+                if segment_has_mix_keyword(segment) {
+                    out.push(title[last..i].clone())
+                    last = n
+                }
+                break
+            }
+        }
+        i = i + 1u64
+    }
+    if last < n {
+        out.push(title[last..n].clone())
+    }
+    let trimmed: str = out.trim()
+    if trimmed.len() == 0u64 {
+        title.clone()
+    } else {
+        trimmed
+    }
+}
+
+priv fn strip_parentheticals(text: str) -> str {
+    let out: str = ""
+    let n: u64 = text.len()
+    let last: u64 = 0u64
+    let i: u64 = 0u64
+    while i < n {
+        let b: u8 = text.byte(i)
+        if b == 40u8 || b == 91u8 {
+            let close: u8 = if b == 40u8 { 41u8 } else { 93u8 }
+            let j: u64 = i + 1u64
+            while j < n && text.byte(j) != close {
+                j = j + 1u64
+            }
+            if j < n {
+                out.push(text[last..i].clone())
+                i = j + 1u64
+                last = i
+                continue
+            }
+        }
+        i = i + 1u64
+    }
+    if last < n {
+        out.push(text[last..n].clone())
+    }
+    out
+}
+
+priv fn artist_tokens(value: str) -> Vec<str> {
+    let out: Vec<str> = Vec.new()
+    if value.len() == 0u64 {
+        return out
+    }
+    let cleaned: str = strip_parentheticals(value)
+    let chunks: Vec<str> = cleaned.replace("&", ",").replace("/", ",").split(",")
+    for chunk in chunks {
+        let tokens: Vec<str> = word_tokens(chunk)
+        let current: str = ""
+        for token in tokens {
+            let connector: bool = token == "feat"
+                || token == "ft"
+                || token == "featuring"
+                || token == "with"
+                || token == "vs"
+                || token == "x"
+            if connector {
+                if current.len() > 0u64 {
+                    out.push(current.clone())
+                    current = ""
+                }
+            } else {
+                if current.len() > 0u64 {
+                    current.push(" ")
+                }
+                current.push(token)
+            }
+        }
+        if current.len() > 0u64 {
+            out.push(current.clone())
+        }
+    }
+    out
+}
+
+priv fn names_one_inside_the_other(a: str, b: str) -> bool {
+    if a.len() == 0u64 || b.len() == 0u64 {
+        return false
+    }
+    if a == b {
+        return true
+    }
+    let a_tokens: Vec<str> = word_tokens(a)
+    let b_tokens: Vec<str> = word_tokens(b)
+    tokens_contain_phrase(b_tokens, a) || tokens_contain_phrase(a_tokens, b)
+}
+
+pub fn artist_match_score(query_artists: Vec<str>, result_artist: str) -> f64 {
+    let trimmed_result: str = result_artist.trim()
+    if trimmed_result.len() == 0u64 {
+        return 0.0
+    }
+    let result_norm: str = normalize(result_artist)
+    let result_tokens_raw: Vec<str> = artist_tokens(result_artist)
+    let result_tokens: Vec<str> = if result_tokens_raw.len() == 0u64 {
+        let fallback: Vec<str> = Vec.new()
+        fallback.push(result_norm.clone())
+        fallback
+    } else {
+        result_tokens_raw
+    }
+    let best_value: f64 = 0.0
+    for raw in query_artists {
+        if raw.len() == 0u64 {
+            continue
+        }
+        let query_norm: str = normalize(raw)
+        if query_norm.len() == 0u64 {
+            continue
+        }
+        if names_one_inside_the_other(query_norm, result_norm) {
+            return 1.0
+        }
+        let query_tokens_raw: Vec<str> = artist_tokens(raw)
+        let query_tokens: Vec<str> = if query_tokens_raw.len() == 0u64 {
+            let fallback: Vec<str> = Vec.new()
+            fallback.push(query_norm.clone())
+            fallback
+        } else {
+            query_tokens_raw
+        }
+        for q_tok in query_tokens {
+            for r_tok in result_tokens {
+                if names_one_inside_the_other(q_tok, r_tok) {
+                    return 1.0
+                }
+                let similarity: f64 = string_similarity(q_tok, r_tok)
+                if similarity > best_value {
+                    best_value = similarity
+                }
+            }
+        }
+        let similarity: f64 = string_similarity(query_norm, result_norm)
+        if similarity > best_value {
+            best_value = similarity
+        }
+    }
+    best_value
+}
+
+fn is_tribute_text(value: str) -> bool {
+    let tokens: Vec<str> = word_tokens(value)
+    if tokens.len() == 0u64 {
+        return false
+    }
+    tokens_contain_phrase(tokens, "karaoke")
+        || tokens_contain_phrase(tokens, "tribute")
+        || tokens_contain_phrase(tokens, "cover")
+        || tokens_contain_phrase(tokens, "covers")
+        || tokens_contain_phrase(tokens, "cover band")
+        || tokens_contain_phrase(tokens, "cover version")
+        || tokens_contain_phrase(tokens, "in the style of")
+        || tokens_contain_phrase(tokens, "made famous")
+        || tokens_contain_phrase(tokens, "vitamin string quartet")
+        || tokens_contain_phrase(tokens, "rockabye baby")
+        || tokens_contain_phrase(tokens, "kidz bop")
+        || tokens_contain_phrase(tokens, "party tyme")
+        || tokens_contain_phrase(tokens, "ameritz")
+        || tokens_contain_phrase(tokens, "8 bit arcade")
+        || tokens_contain_phrase(tokens, "8bit arcade")
+        || tokens_contain_phrase(tokens, "lullaby")
+        || tokens_contain_phrase(tokens, "music box")
+        || tokens_contain_phrase(tokens, "sleep baby")
+        || tokens_contain_phrase(tokens, "piano dreamers")
+}
+
+pub fn is_tribute_artist(result_artist: str, query_artists: Vec<str>) -> bool {
+    if result_artist.len() == 0u64 || !is_tribute_text(result_artist) {
+        return false
+    }
+    for artist in query_artists {
+        if is_tribute_text(artist) {
+            return false
+        }
+    }
+    true
+}
+
+pub fn score_similarity(
+    query_title: str,
+    query_artists: Vec<str>,
+    result_title: str,
+    result_artist: str,
+) -> f64 {
+    let mismatched_version: bool = version_mismatch(query_title, result_title)
+        || is_tribute_artist(result_artist, query_artists)
+    let title_score: f64 = string_similarity(
+        strip_designator_segments(query_title),
+        strip_designator_segments(result_title),
+    )
+    let artist_score: f64 = artist_match_score(query_artists, result_artist)
+    let title_artist_score: f64 = 0.0
+    if result_title.len() > 0u64 {
+        let residual: str = normalize(result_title)
+        let query_title_norm: str = normalize(query_title)
+        if query_title_norm.len() > 0u64 {
+            residual = residual.replace(query_title_norm, " ")
+        }
+        residual = normalize(residual)
+        for artist in query_artists {
+            let a_norm: str = normalize(artist)
+            if a_norm.len() > 0u64 && residual.len() > 0u64 {
+                if names_one_inside_the_other(a_norm, residual) {
+                    title_artist_score = 1.0
+                    break
+                }
+            }
+        }
+    }
+    let title_artist_scaled: f64 = title_artist_score * 0.8
+    let best_artist_score: f64 = if artist_score > title_artist_scaled {
+        artist_score
+    } else {
+        title_artist_scaled
+    }
+    let composite: f64 = 0.60 * title_score + 0.40 * best_artist_score
+    if title_score >= 0.55 && composite < 0.35 {
+        let score: f64 = title_score * 0.75
+        return if mismatched_version && score > VERSION_MISMATCH_CAP {
+            VERSION_MISMATCH_CAP
+        } else {
+            score
+        }
+    }
+    if best_artist_score < 0.45 && result_artist.trim().len() > 0u64 {
+        let score: f64 = if composite < WRONG_ARTIST_CAP { composite } else { WRONG_ARTIST_CAP }
+        return if mismatched_version && score > VERSION_MISMATCH_CAP {
+            VERSION_MISMATCH_CAP
+        } else {
+            score
+        }
+    }
+    if mismatched_version && composite > VERSION_MISMATCH_CAP {
+        VERSION_MISMATCH_CAP
+    } else {
+        composite
+    }
+}
+
+pub fn duration_close(expected_s: f64, actual_s: f64, tolerance: f64 = 10.0) -> bool {
+    let longer: f64 = if expected_s > actual_s { expected_s } else { actual_s }
+    let adaptive: f64 = longer * 0.045
+    let adaptive_tolerance: f64 = if adaptive < 30.0 { adaptive } else { 30.0 }
+    let effective_tolerance: f64 = if tolerance > adaptive_tolerance {
+        tolerance
+    } else {
+        adaptive_tolerance
+    }
+    let diff: f64 = expected_s - actual_s
+    let absolute_diff: f64 = if diff < 0.0 { -diff } else { diff }
+    absolute_diff <= effective_tolerance
+}
+
+pub fn string_similarity(a: str, b: str) -> f64 {
+    let left: Vec<u32> = to_codepoints(normalize(a))
+    let right: Vec<u32> = to_codepoints(normalize(b))
+    if left.len() == 0u64 || right.len() == 0u64 {
+        return 0.0
+    }
+    let matching: f64 = matching_blocks_size(left, right)
+    (2.0 * matching) / (left.len() + right.len()).to_f64()
+}
+
+priv fn to_codepoints(value: str) -> Vec<u32> {
+    let out: Vec<u32> = Vec.new()
+    for c in value.chars() {
+        let cp: u32 = c
+        out.push(cp)
+    }
+    out
+}
+
+priv fn matching_blocks_size(a: Vec<u32>, b: Vec<u32>) -> f64 {
+    let total: f64 = 0.0
+    let queue: Vec<(u64, u64, u64, u64)> = Vec.new()
+    queue.push((0u64, a.len(), 0u64, b.len()))
+    let head: u64 = 0u64
+    while head < queue.len() {
+        let block: (u64, u64, u64, u64) = queue[head]
+        head = head + 1u64
+        let alo: u64 = block.0
+        let ahi: u64 = block.1
+        let blo: u64 = block.2
+        let bhi: u64 = block.3
+        let best = find_longest_match(a, b, alo, ahi, blo, bhi)
+        let i: u64 = best.0
+        let j: u64 = best.1
+        let size: u64 = best.2
+        if size > 0u64 {
+            total = total + size.to_f64()
+            if alo < i && blo < j {
+                queue.push((alo, i, blo, j))
+            }
+            if i + size < ahi && j + size < bhi {
+                queue.push((i + size, ahi, j + size, bhi))
+            }
+        }
+    }
+    total
+}
+
+priv fn find_longest_match(
+    a: Vec<u32>,
+    b: Vec<u32>,
+    alo: u64,
+    ahi: u64,
+    blo: u64,
+    bhi: u64,
+) -> (u64, u64, u64) {
+    let best_i: u64 = alo
+    let best_j: u64 = blo
+    let best_size: u64 = 0u64
+    let j2len: Vec<u64> = Vec.new()
+    let ai: u64 = alo
+    while ai < ahi {
+        let new_j2len: Vec<u64> = Vec.new()
+        let k: u64 = 0u64
+        while k < bhi - blo {
+            new_j2len.push(0u64)
+            k = k + 1u64
+        }
+        let bj: u64 = blo
+        while bj < bhi {
+            let offset: u64 = bj - blo
+            let length: u64 = 0u64
+            if a[ai] == b[bj] {
+                let previous: u64 = if offset > 0u64 && offset - 1u64 < j2len.len() {
+                    j2len[offset - 1u64]
+                } else {
+                    0u64
+                }
+                length = previous + 1u64
+                new_j2len[offset] = length
+                if length > best_size {
+                    best_i = ai + 1u64 - length
+                    best_j = bj + 1u64 - length
+                    best_size = length
+                }
+            }
+            bj = bj + 1u64
+        }
+        j2len = new_j2len
+        ai = ai + 1u64
+    }
+    (best_i, best_j, best_size)
+}
+
+priv fn round_three(value: f64) -> f64 {
+    let scaled: f64 = value * 1000.0
+    let whole: i64 = scaled.to_i64()
+    let fraction: f64 = scaled - whole.to_f64()
+    let rounded: i64 = whole
+    if fraction > 0.5 || (fraction == 0.5 && (whole % 2i64) != 0i64) {
+        rounded = whole + 1i64
+    }
+    rounded.to_f64() / 1000.0
+}
+
+pub fn search_match_score(query: str, artist: str, title: str) -> f64 {
+    let q: str = normalize(query)
+    let best: f64 = string_similarity(q, normalize(title))
+    if artist.len() > 0u64 {
+        let joined: str = "${artist} ${title}"
+        let similarity: f64 = string_similarity(q, normalize(joined))
+        if similarity > best {
+            best = similarity
+        }
+    }
+    round_three(best)
+}
+
+priv fn approx(actual: f64, expected: f64) -> bool {
+    let diff: f64 = actual - expected
+    let absolute: f64 = if diff < 0.0 { -diff } else { diff }
+    absolute < 0.000001
+}
+
+priv fn one_artist(name: str) -> Vec<str> {
+    let out: Vec<str> = Vec.new()
+    if name.len() > 0u64 {
+        out.push(name.clone())
+    }
+    out
+}
+
+priv struct ScoreCase {
+    query_title: str
+    query_artist: str
+    result_title: str
+    result_artist: str
+    expected: f64
+}
+
+@derive(Copy)
+priv struct DurationCase {
+    expected: f64
+    actual: f64
+    tolerance: f64
+    result: bool
+}
+
+test "normalize and strip_collab mirror upstream examples" {
+    assert normalize("Bohemian Rhapsody (Remastered 2011)") == "bohemian rhapsody"
+    assert normalize("Can't Get Enough! - Vocal Club Mix") == "can t get enough vocal club mix"
+    assert normalize("  HELLO__World!!  ") == "hello__world"
+    assert normalize("Caf\u{e9}") == "caf\u{e9}"
+    assert strip_collab("Song (feat. Future)") == "Song"
+    assert strip_collab("Song [with Travis Scott]") == "Song"
+    assert strip_collab("Song (ft. X)") == "Song"
+    assert strip_collab("Song (featuring X)") == "Song"
+    assert strip_collab("Song(feat. B)") == "Song"
+    assert strip_collab("Song (Deluxe)") == "Song (Deluxe)"
+    assert strip_collab("Song (Live)") == "Song (Live)"
+    assert strip_collab("Song (with B) [Deluxe]") == "Song [Deluxe]"
+}
+
+test "string similarity matches SequenceMatcher ratios" {
+    assert approx(string_similarity("abc", "abd"), 0.6666666666666666)
+    assert approx(string_similarity("bohemian rhapsody", "bohemian rhapsody"), 1.0)
+    assert approx(string_similarity("bohemian rhapsody", "bohemian like you"), 0.5882352941176471)
+    assert approx(string_similarity("", "anything"), 0.0)
+}
+
+test "version markers and mix designators detect recording mismatches" {
+    assert version_markers("Stand Get Up (inst)").contains("instrumental")
+    assert version_markers("The Boxer (Live at Central Park)").contains("live")
+    assert version_markers("Stand Get Up").len() == 0u64
+    assert version_mismatch("Song", "Song (Remix)")
+    assert version_mismatch("Song", "Song (Live)")
+    assert version_mismatch("Song", "Song (Instrumental)")
+    assert !version_mismatch("Song", "Song (Remastered 2011)")
+    assert !version_mismatch("Song", "Song (Deluxe Version)")
+    assert !version_mismatch("Can't Get Enough! - Vocal Club Mix", "Can't Get Enough! (Vocal Club Mix)")
+    assert version_mismatch("My Feeling", "My Feeling (Daddy's Prime Time Edit)")
+    assert version_mismatch("Need To Feel Loved - 12'' Club Mix", "Need To Feel Loved (Adam K & Soha Vocal Mix)")
+    let designator: Vec<str> = mix_designator("Can't Get Enough! - Vocal Club Mix")
+    assert designator.len() == 2u64
+    assert designator.contains("vocal")
+    assert designator.contains("club")
+    assert mix_designator("Don't Go - Original Mix").len() == 0u64
+    assert mix_designator("Good Life (Remastered)").len() == 0u64
+    assert mix_designator("My Feeling").len() == 0u64
+    assert strip_designator_segments("Can't Get Enough! - Vocal Club Mix") == "Can't Get Enough!"
+    assert strip_designator_segments("Song (Remix)") == "Song"
+    assert strip_designator_segments("Song (Live at Wembley)") == "Song (Live at Wembley)"
+}
+
+test "artist match handles buried acts and whole-word boundaries" {
+    let buried: Vec<str> = one_artist("Arijit Singh")
+    assert approx(
+        artist_match_score(buried, "Pritam, Shashwat Singh, Antara Mitra, Arijit Singh & Amitabh Bhattacharya"),
+        1.0,
+    )
+    let queen: Vec<str> = one_artist("Queen")
+    let stranger: f64 = artist_match_score(queen, "Queens of the Stone Age")
+    assert stranger < 0.5
+    assert approx(artist_match_score(one_artist("A"), "A, B"), 1.0)
+    let collab: Vec<str> = Vec.new()
+    collab.push("A")
+    collab.push("B")
+    assert approx(artist_match_score(collab, "B"), 1.0)
+    assert approx(artist_match_score(one_artist("A"), ""), 0.0)
+    let piano: Vec<str> = one_artist("Piano")
+    assert artist_match_score(piano, "Wrong Artist (Piano)") < 0.45
+    assert artist_match_score(piano, "Wrong Artist [Piano]") < 0.45
+    assert score_similarity("Song", piano, "Song", "Wrong Artist (Piano)") <= WRONG_ARTIST_CAP
+    assert is_tribute_artist("Piano Tribute Players", one_artist("Drake"))
+    assert !is_tribute_artist("Piano Tribute Players", one_artist("Piano Tribute Players"))
+}
+
+test "table driven score_similarity covers exact remix cover and collab" {
+    let cases: Vec<ScoreCase> = Vec.new()
+    cases.push(ScoreCase {
+        query_title: "Bohemian Rhapsody",
+        query_artist: "Queen",
+        result_title: "Bohemian Rhapsody",
+        result_artist: "Queen",
+        expected: 1.0,
+    })
+    cases.push(ScoreCase {
+        query_title: "Song",
+        query_artist: "A",
+        result_title: "Song (Remix)",
+        result_artist: "A",
+        expected: 0.4,
+    })
+    cases.push(ScoreCase {
+        query_title: "Song",
+        query_artist: "A",
+        result_title: "Song (Cover)",
+        result_artist: "A",
+        expected: 0.4,
+    })
+    cases.push(ScoreCase {
+        query_title: "Song",
+        query_artist: "A",
+        result_title: "Song (Live)",
+        result_artist: "A",
+        expected: 0.4,
+    })
+    cases.push(ScoreCase {
+        query_title: "Song",
+        query_artist: "A",
+        result_title: "Song (Instrumental)",
+        result_artist: "A",
+        expected: 0.4,
+    })
+    cases.push(ScoreCase {
+        query_title: "Song",
+        query_artist: "A",
+        result_title: "Song (Remastered 2011)",
+        result_artist: "A",
+        expected: 1.0,
+    })
+    cases.push(ScoreCase {
+        query_title: "Song (feat. B)",
+        query_artist: "A",
+        result_title: "Song",
+        result_artist: "A",
+        expected: 1.0,
+    })
+    cases.push(ScoreCase {
+        query_title: "Song",
+        query_artist: "A, B",
+        result_title: "Song",
+        result_artist: "B",
+        expected: 1.0,
+    })
+    cases.push(ScoreCase {
+        query_title: "Stan",
+        query_artist: "Eminem",
+        result_title: "Stan - Eminem (Official Video)",
+        result_artist: "Eminem",
+        expected: 0.72,
+    })
+    cases.push(ScoreCase {
+        query_title: "Chicago",
+        query_artist: "Chicago",
+        result_title: "Chicago",
+        result_artist: "Stranger",
+        expected: 0.5,
+    })
+    cases.push(ScoreCase {
+        query_title: "Song",
+        query_artist: "A",
+        result_title: "Song",
+        result_artist: "",
+        expected: 0.6,
+    })
+    cases.push(ScoreCase {
+        query_title: "God's Plan",
+        query_artist: "Drake",
+        result_title: "God's Plan",
+        result_artist: "Piano Tribute Players",
+        expected: 0.4,
+    })
+    cases.push(ScoreCase {
+        query_title: "Can't Get Enough!",
+        query_artist: "A",
+        result_title: "Can't Get Enough! - Vocal Club Mix",
+        result_artist: "A",
+        expected: 0.4,
+    })
+    cases.push(ScoreCase {
+        query_title: "My Feeling",
+        query_artist: "A",
+        result_title: "My Feeling (Daddy's Prime Time Edit)",
+        result_artist: "A",
+        expected: 0.4,
+    })
+    cases.push(ScoreCase {
+        query_title: "Song",
+        query_artist: "A",
+        result_title: "Song",
+        result_artist: "Z",
+        expected: 0.5,
+    })
+    for c in cases {
+        let actual: f64 = score_similarity(
+            c.query_title,
+            one_artist(c.query_artist),
+            c.result_title,
+            c.result_artist,
+        )
+        assert approx(actual, c.expected)
+    }
+}
+
+test "table driven duration_close uses floor and adaptive cap" {
+    let cases: Vec<DurationCase> = Vec.new()
+    cases.push(DurationCase { expected: 100.0, actual: 105.0, tolerance: 10.0, result: true })
+    cases.push(DurationCase { expected: 100.0, actual: 115.0, tolerance: 10.0, result: false })
+    cases.push(DurationCase { expected: 60.0, actual: 70.0, tolerance: 10.0, result: true })
+    cases.push(DurationCase { expected: 60.0, actual: 75.0, tolerance: 10.0, result: false })
+    cases.push(DurationCase { expected: 600.0, actual: 640.0, tolerance: 10.0, result: false })
+    cases.push(DurationCase { expected: 600.0, actual: 628.0, tolerance: 10.0, result: true })
+    for c in cases {
+        assert duration_close(c.expected, c.actual, c.tolerance) == c.result
+    }
+    assert duration_close(100.0, 105.0)
+}
+
+test "search_match_score takes best of title and artist title" {
+    assert approx(search_match_score("bohemian rhapsody", "Queen", "Bohemian Rhapsody"), 1.0)
+    assert approx(search_match_score("queen bohemian rhapsody", "Queen", "Bohemian Rhapsody"), 1.0)
+    assert approx(search_match_score("tainted love", "Queen", "Bohemian Rhapsody"), 0.207)
+    assert approx(search_match_score("bohemian rhapsody", "The Dandy Warhols", "Bohemian Like You"), 0.588)
+    assert approx(search_match_score("x", "", "x"), 1.0)
+}
+
+test "catalog item json golden shape includes nullable fields in order" {
+    let item: CatalogItem = CatalogItem {
+        kind: "song",
+        id: "1",
+        title: "Song",
+        artists: "Artist",
+        album: "Album",
+        artwork_url: .Some("https://example.test/a.jpg"),
+        duration_ms: .Some(123000i64),
+        is_explicit: .Some(true),
+        year: .Some(2020i64),
+        track_count: .None,
+        match_score: 1.0,
+        url: "https://music.apple.com/us/album/x/1?i=1",
+        source: "apple",
+    }
+    assert antra.jsonutil.encode(catalog_item_value(item)) == "{\"kind\":\"song\",\"id\":\"1\",\"title\":\"Song\",\"artists\":\"Artist\",\"album\":\"Album\",\"artwork_url\":\"https://example.test/a.jpg\",\"duration_ms\":123000,\"is_explicit\":true,\"year\":2020,\"track_count\":null,\"match_score\":1.0,\"url\":\"https://music.apple.com/us/album/x/1?i=1\",\"source\":\"apple\"}"
+}
+
+test "track metadata json golden shape includes artists and nullable fields" {
+    let artists: Vec<str> = Vec.new()
+    artists.push("Artist")
+    artists.push("Guest")
+    let item: TrackMetadata = TrackMetadata {
+        title: "Song",
+        artists: artists,
+        artist_string: "Artist, Guest",
+        album: "Album",
+        duration_ms: .Some(123000i64),
+        artwork_url: .None,
+        isrc: .Some("USABC123"),
+        source: "apple",
+        url: "https://music.apple.com/us/album/x/1?i=1",
+        match_score: 1.0,
+    }
+    assert antra.jsonutil.encode(track_metadata_value(item)) == "{\"title\":\"Song\",\"artists\":[\"Artist\",\"Guest\"],\"artist_string\":\"Artist, Guest\",\"album\":\"Album\",\"duration_ms\":123000,\"artwork_url\":null,\"isrc\":\"USABC123\",\"source\":\"apple\",\"url\":\"https://music.apple.com/us/album/x/1?i=1\",\"match_score\":1.0}"
+}
+
+test "sort_catalog_items orders by score then deterministic tie breakers" {
+    let items: Vec<CatalogItem> = Vec.new()
+    items.push(CatalogItem {
+        kind: "song", id: "b", title: "Beta", artists: "B", album: "", artwork_url: .None,
+        duration_ms: .None, is_explicit: .None, year: .None, track_count: .None,
+        match_score: 0.5, url: "https://example.test/b", source: "apple",
+    })
+    items.push(CatalogItem {
+        kind: "song", id: "a1", title: "Alpha", artists: "Z", album: "", artwork_url: .None,
+        duration_ms: .None, is_explicit: .None, year: .None, track_count: .None,
+        match_score: 0.5, url: "https://example.test/a1", source: "apple",
+    })
+    items.push(CatalogItem {
+        kind: "song", id: "a2", title: "Alpha", artists: "A", album: "", artwork_url: .None,
+        duration_ms: .None, is_explicit: .None, year: .None, track_count: .None,
+        match_score: 0.5, url: "https://example.test/a2", source: "spotify",
+    })
+    items.push(CatalogItem {
+        kind: "song", id: "high", title: "Zulu", artists: "Z", album: "", artwork_url: .None,
+        duration_ms: .None, is_explicit: .None, year: .None, track_count: .None,
+        match_score: 0.8, url: "https://example.test/high", source: "apple",
+    })
+    items.push(CatalogItem {
+        kind: "song", id: "tie1", title: "Tie", artists: "T", album: "", artwork_url: .None,
+        duration_ms: .None, is_explicit: .None, year: .None, track_count: .None,
+        match_score: 0.4, url: "https://example.test/1", source: "apple",
+    })
+    items.push(CatalogItem {
+        kind: "song", id: "tie2", title: "Tie", artists: "T", album: "", artwork_url: .None,
+        duration_ms: .None, is_explicit: .None, year: .None, track_count: .None,
+        match_score: 0.4, url: "https://example.test/1", source: "apple",
+    })
+    sort_catalog_items(mut items)
+    assert items[0u64].id == "high"
+    assert items[1u64].id == "a2"
+    assert items[2u64].id == "a1"
+    assert items[3u64].id == "b"
+    assert items[4u64].id == "tie1"
+    assert items[5u64].id == "tie2"
+    assert compare_catalog_items(items[0u64], items[1u64]) == .Less
+}
