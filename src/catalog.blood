@@ -119,6 +119,349 @@ pub fn sort_catalog_items(mut items: Vec<CatalogItem>) {
     items.sort_by(compare_catalog_items)
 }
 
+pub const ITUNES_SEARCH_URL: str = "https://itunes.apple.com/search"
+
+priv fn json_field(root: std.json.Value, key: str) -> Option<std.json.Value> {
+    try {
+        .Some(root.get(key)?)
+    } catch {
+        std.NotFound { .. } => .None,
+    }
+}
+
+priv fn json_string(root: std.json.Value, key: str) -> Option<str> {
+    match json_field(root, key) {
+        .Some(value) => match value.as_str() {
+            .Some(text) => .Some(text.clone()),
+            .None => .None,
+        },
+        .None => .None,
+    }
+}
+
+priv fn json_i64(root: std.json.Value, key: str) -> Option<i64> {
+    match json_field(root, key) {
+        .Some(value) => match value.as_i64() {
+            .Some(number) => .Some(number),
+            .None => .None,
+        },
+        .None => .None,
+    }
+}
+
+pub fn clean_itunes_url(url: str) -> str {
+    if url.len() == 0u64 {
+        return ""
+    }
+    let amp: u64 = url.find("&uo=") ?? url.len()
+    let question: u64 = url.find("?uo=") ?? url.len()
+    let cut: u64 = if amp < question { amp } else { question }
+    if cut == url.len() {
+        return url.clone()
+    }
+    url[0..cut].clone()
+}
+
+pub fn itunes_year(raw: Option<str>) -> Option<i64> {
+    match raw {
+        .Some(text) => {
+            if text.len() < 4u64 {
+                return .None
+            }
+            let value: i64 = 0i64
+            let i: u64 = 0u64
+            while i < 4u64 {
+                let b: u8 = text.byte(i)
+                if b < 48u8 || b > 57u8 {
+                    return .None
+                }
+                value = value * 10i64 + (b - 48u8).to_i64()
+                i = i + 1u64
+            }
+            .Some(value)
+        },
+        .None => .None,
+    }
+}
+
+priv fn all_digits(text: str) -> bool {
+    if text.len() == 0u64 {
+        return false
+    }
+    for i in 0..text.len() {
+        let b: u8 = text.byte(i)
+        if b < 48u8 || b > 57u8 {
+            return false
+        }
+    }
+    true
+}
+
+priv fn upscale_itunes_artwork(url: str) -> str {
+    if !url.ends_with("bb.jpg") {
+        return url.clone()
+    }
+    let slash: u64 = 0u64
+    for i in 0..url.len() {
+        if url.byte(i) == 47u8 {
+            slash = i
+        }
+    }
+    if url.len() == 0u64 || url.byte(slash) != 47u8 || slash + 1u64 >= url.len() {
+        return url.clone()
+    }
+    let segment: str = url[slash + 1u64..url.len()].clone()
+    if segment.len() <= 6u64 {
+        return url.clone()
+    }
+    let core: str = segment[0..segment.len() - 6u64].clone()
+    let split: u64 = core.find("x") ?? core.len()
+    if split == core.len() {
+        return url.clone()
+    }
+    let left: str = core[0..split].clone()
+    let right: str = core[split + 1u64..core.len()].clone()
+    if !all_digits(left) || !all_digits(right) {
+        return url.clone()
+    }
+    "${url[0..slash + 1u64].clone()}300x300bb.jpg"
+}
+
+pub fn itunes_artwork(raw: Option<str>) -> Option<str> {
+    match raw {
+        .Some(url) => {
+            if url.len() == 0u64 {
+                .None
+            } else {
+                .Some(upscale_itunes_artwork(url))
+            }
+        },
+        .None => .None,
+    }
+}
+
+pub fn itunes_search_url(query: str, entity: str, limit: u64) -> str {
+    let encoded: str = ""
+    std.url.encode_component(mut encoded, query)
+    "${ITUNES_SEARCH_URL}?term=${encoded}&entity=${entity}&limit=${limit}&media=music"
+}
+
+priv fn fetch_itunes_rows(
+    query: str,
+    entity: str,
+    limit: u64,
+) -> buf<std.json.Value> needs { antra.upstream.UpstreamHttp } fails { antra.errors.AppError } {
+    let url: str = itunes_search_url(query, entity, limit)
+    let response: antra.upstream.UpstreamResponse =
+        antra.upstream.UpstreamHttp.send(antra.upstream.UpstreamRequest.get(url))?
+    if response.status < 200u16 || response.status >= 300u16 {
+        fail antra.errors.upstream_error(
+            "upstream catalog request failed with HTTP ${response.status}")
+    }
+    let text: str = response.text()?
+    if text.trim().len() == 0u64 {
+        fail antra.errors.upstream_error("upstream catalog response was empty")
+    }
+    let parsed: std.json.Value = try {
+        std.json.Value.parse(text)?
+    } catch {
+        std.json.Bad { .. } => fail antra.errors.upstream_error(
+            "upstream catalog response was not valid JSON"),
+    }
+    if !parsed.is_object() {
+        fail antra.errors.upstream_error("upstream catalog response must be a JSON object")
+    }
+    let results: std.json.Value = match json_field(parsed, "results") {
+        .Some(value) => value,
+        .None => fail antra.errors.upstream_error(
+            "upstream catalog response is missing results"),
+    }
+    match results {
+        .List { items } => items,
+        _ => fail antra.errors.upstream_error(
+            "upstream catalog response results must be an array"),
+    }
+}
+
+priv fn int_id(root: std.json.Value, key: str) -> str {
+    match json_i64(root, key) {
+        .Some(value) => std.text.show(value),
+        .None => "",
+    }
+}
+
+priv fn decode_apple_song(row: std.json.Value, query: str) -> Option<CatalogItem> {
+    let title: str = json_string(row, "trackName") ?? ""
+    let url: str = clean_itunes_url(json_string(row, "trackViewUrl") ?? "")
+    if title.len() == 0u64 || url.len() == 0u64 {
+        return .None
+    }
+    let artist: str = json_string(row, "artistName") ?? ""
+    let album: str = json_string(row, "collectionName") ?? ""
+    let explicit_text: str = json_string(row, "trackExplicitness") ?? ""
+    let duration: i64 = json_i64(row, "trackTimeMillis") ?? 0i64
+    .Some(CatalogItem {
+        kind: "song",
+        id: int_id(row, "trackId"),
+        title: title.clone(),
+        artists: artist.clone(),
+        album,
+        artwork_url: itunes_artwork(json_string(row, "artworkUrl100")),
+        duration_ms: .Some(duration),
+        is_explicit: .Some(explicit_text == "explicit"),
+        year: itunes_year(json_string(row, "releaseDate")),
+        track_count: .None,
+        match_score: search_match_score(query, artist, title),
+        url,
+        source: "apple",
+    })
+}
+
+priv fn decode_apple_album(row: std.json.Value, query: str) -> Option<CatalogItem> {
+    let title: str = json_string(row, "collectionName") ?? ""
+    let url: str = clean_itunes_url(json_string(row, "collectionViewUrl") ?? "")
+    if title.len() == 0u64 || url.len() == 0u64 {
+        return .None
+    }
+    let artist: str = json_string(row, "artistName") ?? ""
+    let explicit_text: str = json_string(row, "collectionExplicitness") ?? ""
+    let tracks: i64 = json_i64(row, "trackCount") ?? 0i64
+    .Some(CatalogItem {
+        kind: "album",
+        id: int_id(row, "collectionId"),
+        title: title.clone(),
+        artists: artist.clone(),
+        album: "",
+        artwork_url: itunes_artwork(json_string(row, "artworkUrl100")),
+        duration_ms: .None,
+        is_explicit: .Some(explicit_text == "explicit"),
+        year: itunes_year(json_string(row, "releaseDate")),
+        track_count: .Some(tracks),
+        match_score: search_match_score(query, artist, title),
+        url,
+        source: "apple",
+    })
+}
+
+priv fn decode_apple_artist(row: std.json.Value, query: str) -> Option<CatalogItem> {
+    let name: str = json_string(row, "artistName") ?? ""
+    let id: str = int_id(row, "artistId")
+    if name.len() == 0u64 || id.len() == 0u64 {
+        return .None
+    }
+    let score: f64 = round_three(string_similarity(normalize(query), normalize(name)))
+    .Some(CatalogItem {
+        kind: "artist",
+        id: id.clone(),
+        title: name.clone(),
+        artists: name,
+        album: "",
+        artwork_url: .None,
+        duration_ms: .None,
+        is_explicit: .None,
+        year: .None,
+        track_count: .None,
+        match_score: score,
+        url: "https://music.apple.com/us/artist/${id}",
+        source: "apple",
+    })
+}
+
+pub fn apple_search(
+    query: str,
+    kind: str,
+    limit: u64,
+) -> Vec<CatalogItem> needs { antra.upstream.UpstreamHttp } fails { antra.errors.AppError } {
+    let trimmed: str = query.trim().clone()
+    if trimmed.len() == 0u64 {
+        return Vec.new()
+    }
+    if kind == "artist" {
+        return apple_search_artists(trimmed, limit)?
+    }
+    let entity: str = if kind == "album" { "album" } else { "song" }
+    let rows: buf<std.json.Value> = fetch_itunes_rows(trimmed, entity, limit)?
+    let out: Vec<CatalogItem> = Vec.new()
+    for i in 0..std.buf.len(rows) {
+        let row: std.json.Value = std.buf.get(rows, i)
+        if !row.is_object() {
+            fail antra.errors.upstream_error(
+                "upstream catalog result must be a JSON object")
+        }
+        let decoded: Option<CatalogItem> = if entity == "album" {
+            decode_apple_album(row, trimmed)
+        } else {
+            decode_apple_song(row, trimmed)
+        }
+        match decoded {
+            .Some(item) => out.push(item),
+            .None => (),
+        }
+    }
+    out
+}
+
+pub fn apple_search_artists(
+    query: str,
+    limit: u64,
+) -> Vec<CatalogItem> needs { antra.upstream.UpstreamHttp } fails { antra.errors.AppError } {
+    let trimmed: str = query.trim().clone()
+    if trimmed.len() == 0u64 {
+        return Vec.new()
+    }
+    let rows: buf<std.json.Value> = fetch_itunes_rows(trimmed, "musicArtist", limit)?
+    let out: Vec<CatalogItem> = Vec.new()
+    for i in 0..std.buf.len(rows) {
+        let row: std.json.Value = std.buf.get(rows, i)
+        if !row.is_object() {
+            fail antra.errors.upstream_error(
+                "upstream catalog result must be a JSON object")
+        }
+        match decode_apple_artist(row, trimmed) {
+            .Some(item) => out.push(item),
+            .None => (),
+        }
+    }
+    out
+}
+
+pub fn search_catalog(
+    query: str,
+    kind: str,
+    source: str,
+    limit: u64,
+) -> Vec<CatalogItem> needs { antra.upstream.UpstreamHttp } fails { antra.errors.AppError } {
+    let _ = source
+    let trimmed: str = query.trim().clone()
+    if trimmed.len() == 0u64 {
+        return Vec.new()
+    }
+    if kind == "artist" {
+        let artists: Vec<CatalogItem> = apple_search_artists(trimmed, limit)?
+        sort_catalog_items(mut artists)
+        return artists
+    }
+    let normalized_kind: str = if kind == "album" { "album" } else { "song" }
+    let rows: Vec<CatalogItem> = apple_search(trimmed, normalized_kind, limit)?
+    sort_catalog_items(mut rows)
+    rows
+}
+
+pub fn search_artists(
+    query: str,
+    source: str,
+    limit: u64,
+) -> Vec<CatalogItem> needs { antra.upstream.UpstreamHttp } fails { antra.errors.AppError } {
+    let _ = source
+    let trimmed: str = query.trim().clone()
+    if trimmed.len() == 0u64 {
+        return Vec.new()
+    }
+    let rows: Vec<CatalogItem> = apple_search_artists(trimmed, limit)?
+    sort_catalog_items(mut rows)
+    rows
+}
+
 pub fn normalize(text: str) -> str {
     let lowered: str = ""
     for c in text.chars() {
@@ -1272,4 +1615,170 @@ test "sort_catalog_items orders by score then deterministic tie breakers" {
     assert items[4u64].id == "tie1"
     assert items[5u64].id == "tie2"
     assert compare_catalog_items(items[0u64], items[1u64]) == .Less
+}
+
+
+priv fn stub_json_response(status: u16, body: str) needs { antra.upstream.UpstreamStubCtrl } {
+    let headers: http.ClientHeaders = http.ClientHeaders.new()
+    headers.set("Content-Type", "application/json") ?? ()
+    antra.upstream.UpstreamStubCtrl.respond(status, headers, std.bytes.of_str(body))
+}
+
+const SONG_SEARCH_FIXTURE: str = "{\"resultCount\":3,\"results\":[{\"trackId\":111,\"trackName\":\"Bohemian Like You\",\"artistName\":\"The Dandy Warhols\",\"collectionName\":\"Thirteen Tales\",\"trackViewUrl\":\"https://music.apple.com/us/album/x/1?i=111&uo=4\",\"artworkUrl100\":null,\"trackTimeMillis\":260000,\"trackExplicitness\":\"explicit\",\"releaseDate\":\"2000-07-13T12:00:00Z\"},{\"trackId\":6781024437,\"trackName\":\"Bohemian Rhapsody\",\"artistName\":\"Queen\",\"collectionName\":\"A Night At The Opera (Deluxe Edition)\",\"trackViewUrl\":\"https://music.apple.com/us/album/bohemian-rhapsody/6781024026?i=6781024437&uo=4\",\"artworkUrl100\":\"https://is1-ssl.mzstatic.com/image/thumb/a/b/c.jpg/100x100bb.jpg\",\"trackTimeMillis\":355155,\"trackExplicitness\":\"notExplicit\",\"releaseDate\":\"1975-10-31T12:00:00Z\"},{\"trackId\":222,\"trackName\":\"Orphan\",\"artistName\":\"Nobody\",\"trackViewUrl\":\"\"}]}"
+
+const ALBUM_SEARCH_FIXTURE: str = "{\"resultCount\":2,\"results\":[{\"collectionId\":333,\"collectionName\":\"\",\"artistName\":\"Nobody\",\"collectionViewUrl\":\"https://music.apple.com/us/album/y/2\"},{\"collectionId\":6781023399,\"collectionName\":\"A Night At The Opera\",\"artistName\":\"Queen\",\"collectionViewUrl\":\"https://music.apple.com/us/album/a-night-at-the-opera/6781023399?uo=4\",\"artworkUrl100\":\"https://is1-ssl.mzstatic.com/image/thumb/d/e/f.jpg/100x100bb.jpg\",\"trackCount\":12,\"collectionExplicitness\":\"notExplicit\",\"releaseDate\":\"1975-11-21T08:00:00Z\"}]}"
+
+const ARTIST_SEARCH_FIXTURE: str = "{\"resultCount\":3,\"results\":[{\"artistId\":999,\"artistName\":\"Queens of the Stone Age\",\"primaryGenreName\":\"Rock\"},{\"artistId\":3296287,\"artistName\":\"Queen\",\"primaryGenreName\":\"Rock\"},{\"artistName\":\"Missing Id\"}]}"
+
+test "itunes helpers clean URLs upscale artwork and parse years" {
+    assert clean_itunes_url("https://music.apple.com/us/album/bohemian-rhapsody/6781024026?i=6781024437&uo=4") == "https://music.apple.com/us/album/bohemian-rhapsody/6781024026?i=6781024437"
+    assert clean_itunes_url("https://music.apple.com/us/album/a-night-at-the-opera/6781023399?uo=4") == "https://music.apple.com/us/album/a-night-at-the-opera/6781023399"
+    assert clean_itunes_url("https://music.apple.com/us/album/x/123?i=456") == "https://music.apple.com/us/album/x/123?i=456"
+    assert clean_itunes_url("") == ""
+    assert itunes_artwork(.Some("https://is1-ssl.mzstatic.com/image/thumb/a/b/c.jpg/100x100bb.jpg")) == .Some("https://is1-ssl.mzstatic.com/image/thumb/a/b/c.jpg/300x300bb.jpg")
+    assert itunes_artwork(.Some("https://example.com/cover.png")) == .Some("https://example.com/cover.png")
+    assert itunes_artwork(.None) == .None
+    assert itunes_artwork(.Some("")) == .None
+    assert itunes_year(.Some("1975-10-31T12:00:00Z")) == .Some(1975i64)
+    assert itunes_year(.Some("2016")) == .Some(2016i64)
+    assert itunes_year(.Some("n/a!")) == .None
+    assert itunes_year(.None) == .None
+    assert itunes_search_url("a b", "song", 25u64) == "https://itunes.apple.com/search?term=a%20b&entity=song&limit=25&media=music"
+}
+
+test "apple song search decodes rows and sorts by match score" {
+    provide { antra.upstream.StubUpstreamHttp } {
+        stub_json_response(200u16, SONG_SEARCH_FIXTURE)
+        let items: Vec<CatalogItem> = search_catalog("bohemian rhapsody", "song", "apple", 25u64)?
+        assert items.len() == 2u64
+        assert items[0u64].kind == "song"
+        assert items[0u64].id == "6781024437"
+        assert items[0u64].title == "Bohemian Rhapsody"
+        assert items[0u64].artists == "Queen"
+        assert items[0u64].album == "A Night At The Opera (Deluxe Edition)"
+        assert (items[0u64].duration_ms ?? 0i64) == 355155i64
+        assert (items[0u64].year ?? 0i64) == 1975i64
+        assert (items[0u64].is_explicit ?? true) == false
+        assert (items[0u64].artwork_url ?? "") == "https://is1-ssl.mzstatic.com/image/thumb/a/b/c.jpg/300x300bb.jpg"
+        assert items[0u64].url == "https://music.apple.com/us/album/bohemian-rhapsody/6781024026?i=6781024437"
+        assert items[0u64].source == "apple"
+        assert approx(items[0u64].match_score, 1.0)
+        assert items[1u64].id == "111"
+        assert items[1u64].title == "Bohemian Like You"
+        assert (items[1u64].is_explicit ?? false) == true
+        assert items[1u64].artwork_url == .None
+        assert (items[1u64].year ?? 0i64) == 2000i64
+        assert items[1u64].match_score < items[0u64].match_score
+        let call: antra.upstream.UpstreamRequest = antra.upstream.UpstreamStubCtrl.call_at(0u64)
+        assert call.method == "GET"
+        assert call.url == "https://itunes.apple.com/search?term=bohemian%20rhapsody&entity=song&limit=25&media=music"
+    }
+}
+
+test "apple album search decodes albums and drops nameless rows" {
+    provide { antra.upstream.StubUpstreamHttp } {
+        stub_json_response(200u16, ALBUM_SEARCH_FIXTURE)
+        let items: Vec<CatalogItem> = apple_search("a night at the opera", "album", 25u64)?
+        assert items.len() == 1u64
+        assert items[0u64].kind == "album"
+        assert items[0u64].id == "6781023399"
+        assert items[0u64].title == "A Night At The Opera"
+        assert items[0u64].artists == "Queen"
+        assert items[0u64].album == ""
+        assert (items[0u64].track_count ?? 0i64) == 12i64
+        assert (items[0u64].year ?? 0i64) == 1975i64
+        assert (items[0u64].is_explicit ?? true) == false
+        assert items[0u64].duration_ms == .None
+        assert items[0u64].url == "https://music.apple.com/us/album/a-night-at-the-opera/6781023399"
+        assert items[0u64].source == "apple"
+        let call: antra.upstream.UpstreamRequest = antra.upstream.UpstreamStubCtrl.call_at(0u64)
+        assert call.url == "https://itunes.apple.com/search?term=a%20night%20at%20the%20opera&entity=album&limit=25&media=music"
+    }
+}
+
+test "apple artist search decodes and sorts artists with deterministic links" {
+    provide { antra.upstream.StubUpstreamHttp } {
+        stub_json_response(200u16, ARTIST_SEARCH_FIXTURE)
+        let items: Vec<CatalogItem> = search_catalog("queen", "artist", "apple", 8u64)?
+        assert items.len() == 2u64
+        assert items[0u64].kind == "artist"
+        assert items[0u64].id == "3296287"
+        assert items[0u64].title == "Queen"
+        assert items[0u64].artists == "Queen"
+        assert items[0u64].album == ""
+        assert items[0u64].url == "https://music.apple.com/us/artist/3296287"
+        assert items[0u64].source == "apple"
+        assert approx(items[0u64].match_score, 1.0)
+        assert items[1u64].id == "999"
+        assert items[1u64].title == "Queens of the Stone Age"
+        assert items[1u64].match_score < items[0u64].match_score
+        let call: antra.upstream.UpstreamRequest = antra.upstream.UpstreamStubCtrl.call_at(0u64)
+        assert call.url == "https://itunes.apple.com/search?term=queen&entity=musicArtist&limit=8&media=music"
+    }
+}
+
+test "apple search accepts empty results and sorts through dispatch helpers" {
+    provide { antra.upstream.StubUpstreamHttp } {
+        stub_json_response(200u16, "{\"resultCount\":0,\"results\":[]}")
+        let empty: Vec<CatalogItem> = search_catalog("nothing", "song", "apple", 25u64)?
+        assert empty.len() == 0u64
+        stub_json_response(200u16, SONG_SEARCH_FIXTURE)
+        let fallback: Vec<CatalogItem> = search_catalog("bohemian rhapsody", "song", "spotify", 25u64)?
+        assert fallback.len() == 2u64
+        assert fallback[0u64].source == "apple"
+        stub_json_response(200u16, ARTIST_SEARCH_FIXTURE)
+        let artists: Vec<CatalogItem> = search_catalog("queen", "artist", "apple", 8u64)?
+        assert artists.len() == 2u64
+        assert artists[0u64].title == "Queen"
+    }
+}
+
+test "apple search maps malformed upstream JSON and transport failures to 502" {
+    let bodies: Vec<str> = Vec.new()
+    bodies.push("")
+    bodies.push("not json")
+    bodies.push("[]")
+    bodies.push("{}")
+    bodies.push("{\"results\":\"bad\"}")
+    bodies.push("{\"results\":[42]}")
+    provide { antra.upstream.StubUpstreamHttp } {
+        for body in bodies {
+            stub_json_response(200u16, body)
+            let outcome: Result<Vec<CatalogItem>, antra.errors.AppError> = try {
+                .Ok(apple_search("query", "song", 5u64)?)
+            } catch {
+                err => .Err(err),
+            }
+            match outcome {
+                .Ok(_) => assert false,
+                .Err(err) => {
+                    assert err.status == 502u16
+                    assert err.code == "upstream_error"
+                },
+            }
+        }
+        stub_json_response(500u16, "{\"results\":[]}")
+        let status_outcome: Result<Vec<CatalogItem>, antra.errors.AppError> = try {
+            .Ok(apple_search_artists("query", 5u64)?)
+        } catch {
+            err => .Err(err),
+        }
+        match status_outcome {
+            .Ok(_) => assert false,
+            .Err(err) => {
+                assert err.status == 502u16
+                assert err.code == "upstream_error"
+                assert err.message == "upstream catalog request failed with HTTP 500"
+            },
+        }
+    }
+}
+
+test "apple search validates filters and skips blank queries without calling upstream" {
+    provide { antra.upstream.StubUpstreamHttp } {
+        assert apple_search("   ", "song", 25u64)?.len() == 0u64
+        assert search_catalog("", "artist", "spotify", 25u64)?.len() == 0u64
+        assert search_artists(" ", "apple", 8u64)?.len() == 0u64
+        assert antra.upstream.UpstreamStubCtrl.call_count() == 0u64
+    }
 }
