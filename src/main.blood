@@ -793,12 +793,39 @@ priv fn download_table(
     out
 }
 
+priv fn open_error_label(kind: std.sys.IoKind) -> str {
+    match kind {
+        .Denied => "permission denied",
+        .NotFound => "parent directory missing",
+        .NotDir => "parent path is not a directory",
+        .Invalid => "invalid output path",
+        _ => "open failed",
+    }
+}
+
 priv fn write_new_file_exclusive(path: str, bytes: Vec<u8>) -> Result<(), str> needs { std.sys.Fs } {
+    let seed = std.sys.Fs.temp_seed(path)
+    write_new_file_attempt(path, bytes, seed.0, seed.1, 0u64)
+}
+
+priv fn write_new_file_attempt(
+    path: str,
+    bytes: Vec<u8>,
+    seed_pid: i32,
+    seed_nonce: u64,
+    attempt: u64,
+) -> Result<(), str> needs { std.sys.Fs } {
+    if attempt >= 8u64 {
+        return Result.Err { error: "could not create a temporary output file" }
+    }
+    let temp_path: str = "${path}.antra-tmp-${std.text.show(seed_pid)}-${std.text.show(seed_nonce)}-${std.text.show(attempt)}"
     let fd: std.os.Fd = try {
-        std.sys.Fs.open(path, .CreateNew)?
+        std.sys.Fs.open(temp_path, .CreateNew)?
     } catch {
-        std.sys.IoError { kind: .Exists, .. } => return Result.Err { error: "exists" },
-        std.sys.IoError { .. } => return Result.Err { error: "write" },
+        std.sys.IoError { kind: .Exists, .. } => {
+            return write_new_file_attempt(path, bytes, seed_pid, seed_nonce, attempt + 1u64)
+        },
+        std.sys.IoError { kind, .. } => return Result.Err { error: open_error_label(kind) },
     }
     let wrote: bool = try {
         std.sys.Fs.write_all(fd, bytes.view_of())?
@@ -808,13 +835,40 @@ priv fn write_new_file_exclusive(path: str, bytes: Vec<u8>) -> Result<(), str> n
     }
     std.sys.Fs.close_quiet(move fd)
     if !wrote {
-        let _: Result<(), std.sys.IoError> = try {
-            std.sys.Fs.remove(path)?
+        let cleanup: Result<(), std.sys.IoError> = try {
+            std.sys.Fs.remove(temp_path)?
             .Ok(())
         } catch {
             err => .Err { error: err },
         }
-        return Result.Err { error: "write" }
+        if cleanup is .Err {
+            return Result.Err { error: "write failed and temporary-file cleanup failed" }
+        }
+        return Result.Err { error: "write failed" }
+    }
+    let publish: Result<(), std.sys.IoError> = try {
+        std.sys.Fs.link_os(std.path.OsPath.from_str(temp_path), std.path.OsPath.from_str(path))?
+        .Ok(())
+    } catch {
+        err => .Err { error: err },
+    }
+    let cleanup: Result<(), std.sys.IoError> = try {
+        std.sys.Fs.remove(temp_path)?
+        .Ok(())
+    } catch {
+        err => .Err { error: err },
+    }
+    match publish {
+        .Ok { .. } => (),
+        .Err { error } => {
+            match error.kind {
+                .Exists => return Result.Err { error: "exists" },
+                kind => return Result.Err { error: open_error_label(kind) },
+            }
+        },
+    }
+    if cleanup is .Err {
+        return Result.Err { error: "output written but temporary-file cleanup failed" }
     }
     Result.Ok { value: () }
 }
@@ -961,7 +1015,7 @@ priv fn download_command(args: Vec<str>) -> u8 needs { std.sys.Env, std.sys.Stdi
             if error == "exists" {
                 return cli_usage_error("output path already exists; refusing to overwrite", download_usage())
             }
-            return cli_error("failed to write downloaded audio", 1u8)
+            return cli_error("failed to write downloaded audio (${error})", 1u8)
         },
     }
     let byte_count: u64 = bytes.len()
@@ -1360,6 +1414,15 @@ test "cli download writes atomically with safe headers and rejects unsafe output
         assert cli_command(table_args) == 0u8
         let table_summary: str = std.sys.Stdio.CaptureControl.stdout_text()?
         assert table_summary == "source\tformat\tfilename\tbytes\tpath\napple\taac\tBohemian Rhapsody.m4a\t14\t/downloads/out2.m4a\n"
+
+        let direct: Result<(), str> = write_new_file_exclusive("/downloads/direct.m4a", b"DIRECT")
+        assert direct is .Ok
+        assert std.sys.Fs.read_text("/downloads/direct.m4a")? == "DIRECT"
+        let collision: Result<(), str> = write_new_file_exclusive("/downloads/direct.m4a", b"OVERWRITE")
+        assert collision is .Err { error: "exists" }
+        assert std.sys.Fs.read_text("/downloads/direct.m4a")? == "DIRECT"
+        let missing_parent: Result<(), str> = write_new_file_exclusive("/missing-parent/out.m4a", b"DATA")
+        assert missing_parent is .Err { error: "parent directory missing" }
     }
 }
 
