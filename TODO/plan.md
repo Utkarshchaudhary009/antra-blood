@@ -545,6 +545,20 @@ Upstream reference (`anandprtp/antra` @ `88503658` and `afterlife/app/`):
     normalization, missing-year iTunes fill, unsupported host 400 `bad_request`, and missing Spotify
     creds returning a truthful error envelope.
 
+- [x] P62b: Synced-first lyrics provider waterfall (`POST /api/v1/files/lyrics`).
+  - Scope: Blood-native lyrics fetcher mirroring `antra/utils/lyrics.py` free providers via
+    `UpstreamHttp` — LRCLIB exact (with/without album), search, and simplified title, `lrc.red`
+    ISRC lookup, and LyricsPlus fallback (`lyricsplus.binimum.org`, `lyricsplus.prjktla.my.id`).
+    Word-level tag flattening, synced-first selection, plausibility checks (min 3 timed lines,
+    30s overrun gate, 15s duration tolerance), safe ISRC validation, and exact `LyricsResponse`
+    (`plain`, `synced`, `has_timing`, `line_count`). Adds free lyrics hosts to default
+    `ANTRA_API_UPSTREAM_HOSTS`, retires the P39 `/api/v1/files/lyrics` stub, and updates the P45
+    route inventory test (11 → 10 stubs). Files: `src/lyrics.blood`, `src/config.blood`,
+    `src/app.blood`.
+  - Verify: unit/stub tests for request parsing, word-tag stripping, synced-first fallback past
+    plain-only LRCLIB, transport-error host skip to LyricsPlus, overrun rejection, and live local
+    `antra serve` curl checks against real providers before PR creation.
+
 - [ ] P63: Source resolver waterfall and mirror configuration.
   - Scope: env-driven mirror/endpoint configuration (no hardcoded third-party credentials or
     private hosts in repo), `SourceAdapter` registry, priority tiers matching `resolver.py`,

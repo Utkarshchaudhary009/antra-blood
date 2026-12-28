@@ -1541,14 +1541,14 @@ priv fn handle_file_analyze(req: http.Request, request_id: str) -> http.Response
     feature_unavailable_response(request_id, "files")
 }
 
-priv fn handle_file_lyrics(req: http.Request, request_id: str) -> http.Response {
-    let _: bool = try {
-        validate_file_feature_request(req.body_bytes(), .Lyrics)?
-        true
+priv fn handle_file_lyrics(req: http.Request, request_id: str) -> http.Response needs { antra.upstream.UpstreamHttp } {
+    let track: antra.lyrics.LyricsTrack = try {
+        antra.lyrics.parse_lyrics_request(req.body_bytes())?
     } catch {
         error => return error_response_with_id(error, request_id),
     }
-    feature_unavailable_response(request_id, "lyrics")
+    let res: antra.lyrics.LyricsResult = antra.lyrics.fetch_lyrics(track)
+    http.Response.json(200u16, antra.lyrics.lyrics_result_value(res))
 }
 
 priv fn handle_file_tag(
@@ -2598,14 +2598,13 @@ priv struct FileBodyErrorCase {
     message: str
 }
 
-test "unported analyze and lyrics routes validate bodies and return 503" {
+test "unported analyze returns 503 and lyrics route fetches provider results" {
     provide { std.sys.Env.Test, std.sys.Clock.Fixed, std.sys.MemFs, antra.upstream.StubUpstreamHttp, AntraApp } {
         std.sys.Env.Test.set("HOME", "/home/tester")
         std.sys.Env.Test.set("ANTRA_ENGINE_PATH", "/missing-engine")
         std.sys.Env.Test.set("ANTRA_LIBRARY_ROOT", "/lib")
         std.sys.Env.Test.set("ANTRA_API_RATE_LIMIT", "30")
         let files_reason: str = "only POST /api/v1/files/inspect is ported; analyze, lyrics and tagging are not"
-        let unported: str = "feature is not yet ported to the Blood-native engine"
 
         let analyze: http.Response = app_call(.Post, "/api/v1/files/analyze", "Content-Type: application/json\r\nX-Request-ID: fa-ok\r\n", "{\"path\":\"/lib/Missing.flac\"}")
         assert analyze.status == 503u16
@@ -2616,10 +2615,11 @@ test "unported analyze and lyrics routes validate bodies and return 503" {
         assert analyze_full.status == 503u16
         assert response_text(analyze_full) == "{\"error\":{\"code\":\"feature_unavailable\",\"message\":\"${files_reason}\",\"details\":null},\"request_id\":\"fa-full\"}"
 
+        stub_upstream_json(200u16, "{\"plainLyrics\":\"Hello world\\nLine two\\nLine three\",\"syncedLyrics\":\"[00:01.00]Hello world\\n[00:02.00]Line two\\n[00:03.00]Line three\"}")
         let lyrics: http.Response = app_call(.Post, "/api/v1/files/lyrics", "Content-Type: application/json\r\nX-Request-ID: fl-ok\r\n", "{\"track\":{\"title\":\"Song\",\"artists\":[\"Artist\"]}}")
-        assert lyrics.status == 503u16
-        assert_error_headers(lyrics, "fl-ok")
-        assert response_text(lyrics) == "{\"error\":{\"code\":\"feature_unavailable\",\"message\":\"${unported}\",\"details\":null},\"request_id\":\"fl-ok\"}"
+        assert lyrics.status == 200u16
+        assert lyrics.header(REQUEST_ID_HEADER) == .Some("fl-ok")
+        assert response_text(lyrics) == "{\"plain\":\"Hello world\\nLine two\\nLine three\",\"synced\":\"[00:01.00]Hello world\\n[00:02.00]Line two\\n[00:03.00]Line three\",\"has_timing\":true,\"line_count\":3}"
 
         let cases: [FileBodyErrorCase; 12] = [
             FileBodyErrorCase { target: "/api/v1/files/analyze", body: "{}", request_id: "fa-empty", message: "path is required" },
@@ -3445,7 +3445,7 @@ test "route inventory matches Antra contract with native, stub, 405, and omitted
             RouteInventoryCase { method: .Post, path: "/api/v1/library/cleanup", target: "/api/v1/library/cleanup", body: "{\"dry_run\":true}", content_type: "application/json", kind: "native", expected_status: 202u16, expected_allow: "POST" },
             RouteInventoryCase { method: .Post, path: "/api/v1/files/inspect", target: "/api/v1/files/inspect", body: "{\"path\":\"absent.flac\"}", content_type: "application/json", kind: "native", expected_status: 404u16, expected_allow: "POST" },
             RouteInventoryCase { method: .Post, path: "/api/v1/files/analyze", target: "/api/v1/files/analyze", body: "{\"path\":\"a.flac\"}", content_type: "application/json", kind: "stub", expected_status: 503u16, expected_allow: "POST" },
-            RouteInventoryCase { method: .Post, path: "/api/v1/files/lyrics", target: "/api/v1/files/lyrics", body: "{\"track\":{}}", content_type: "application/json", kind: "stub", expected_status: 503u16, expected_allow: "POST" },
+            RouteInventoryCase { method: .Post, path: "/api/v1/files/lyrics", target: "/api/v1/files/lyrics", body: "{\"track\":{}}", content_type: "application/json", kind: "native", expected_status: 200u16, expected_allow: "POST" },
             RouteInventoryCase { method: .Post, path: "/api/v1/files/tag", target: "/api/v1/files/tag", body: "{\"path\":\"a.flac\",\"track\":{}}", content_type: "application/json", kind: "stub", expected_status: 503u16, expected_allow: "POST" },
             RouteInventoryCase { method: .Get, path: "/api/v1/search", target: "/api/v1/search?q=test", body: "", content_type: "", kind: "native", expected_status: 200u16, expected_allow: "GET, HEAD" },
             RouteInventoryCase { method: .Get, path: "/api/v1/artists/search", target: "/api/v1/artists/search?q=test", body: "", content_type: "", kind: "native", expected_status: 200u16, expected_allow: "GET, HEAD" },
