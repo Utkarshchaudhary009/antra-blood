@@ -1310,13 +1310,28 @@ priv fn validate_suggest_post(body: [u8]) -> bool fails { antra.errors.AppError 
     true
 }
 
-priv fn handle_track_metadata(req: http.Request, request_id: str) -> http.Response {
-    let _: bool = try {
-        validate_track_metadata_query(req)?
+priv fn handle_track_metadata(
+    req: http.Request,
+    settings: antra.config.Settings,
+    spotify_cache: antra.catalog.SpotifyTokenCache,
+    request_id: str,
+) -> http.Response needs { antra.upstream.UpstreamHttp, std.sys.Clock } {
+    let url: str = try {
+        let _: bool = validate_track_metadata_query(req)?
+        match query_param(req.query(), "url")? {
+            .Some(raw) => raw.trim().clone(),
+            .None => fail antra.errors.bad_request("url is required"),
+        }
     } catch {
         error => return error_response_with_id(error, request_id),
     }
-    feature_unavailable_response(request_id, "metadata")
+    let now_ns: u64 = std.sys.Clock.now()
+    let resolved: antra.catalog.MetadataResponse = try {
+        antra.catalog.resolve_metadata(url, settings, spotify_cache, now_ns)?
+    } catch {
+        error => return error_response_with_id(error, request_id),
+    }
+    http.Response.json(200u16, antra.catalog.metadata_response_value(resolved))
 }
 
 priv struct SearchRequest {
@@ -1694,7 +1709,7 @@ layer AntraApp: http.App needs { std.sys.Env, std.sys.Clock, std.sys.Fs, antra.u
             23u32 => handle_artists_search(req, settings, spotify_cache, request_id),
             24u32 => feature_unavailable_response(request_id, "discography"),
             25u32 | 26u32 => feature_unavailable_response(request_id, "discovery"),
-            27u32 => handle_track_metadata(req, request_id),
+            27u32 => handle_track_metadata(req, settings, spotify_cache, request_id),
             28u32 => handle_artwork(req, settings, request_id),
             29u32 => handle_track_download(req, request_id),
             30u32 => handle_availability(req, request_id),
@@ -2862,8 +2877,7 @@ test "metadata download and availability stubs validate inputs before feature un
         std.sys.Env.Test.set("ANTRA_ENGINE_PATH", "/missing-engine")
         std.sys.Env.Test.set("ANTRA_API_RATE_LIMIT", "100")
         let reason: str = "feature is not yet ported to the Blood-native engine"
-        let success: [StubRouteCase; 4] = [
-            StubRouteCase { target: "/api/v1/track/metadata?url=https%3A%2F%2Fexample.com%2Ftrack&fetch_lyrics=true&enrich_album_data=0", request_id: "p44-meta" },
+        let success: [StubRouteCase; 3] = [
             StubRouteCase { target: "/api/v1/track/download?url=http%3A%2F%2F127.0.0.1%3A9%2Ftrack", request_id: "p44-dl" },
             StubRouteCase { target: "/api/v1/track/download?url=https%3A%2F%2Fexample.com%2Ftrack&format=flac&stream=yes", request_id: "p44-dl-flac" },
             StubRouteCase { target: "/api/v1/availability?url=https%3A%2F%2Fexample.com%2Falbum", request_id: "p44-avail" },
@@ -3058,7 +3072,7 @@ test "metadata and availability stubs respect rate limits and echo request ids" 
         std.sys.Env.Test.set("ANTRA_ENGINE_PATH", "/missing-engine")
         std.sys.Env.Test.set("ANTRA_API_RATE_LIMIT", "1")
         let reason: str = "feature is not yet ported to the Blood-native engine"
-        let first: http.Response = app_call(.Get, "/api/v1/track/metadata?url=https%3A%2F%2Fexample.com%2Ftrack", "X-Request-ID: p44-rl-1\r\n")
+        let first: http.Response = app_call(.Get, "/api/v1/track/download?url=https%3A%2F%2Fexample.com%2Ftrack", "X-Request-ID: p44-rl-1\r\n")
         assert first.status == 503u16
         assert_error_headers(first, "p44-rl-1")
         assert response_text(first) == "{\"error\":{\"code\":\"feature_unavailable\",\"message\":\"${reason}\",\"details\":null},\"request_id\":\"p44-rl-1\"}"
@@ -3339,6 +3353,65 @@ priv fn route_inventory_call(c: RouteInventoryCase, request_id: str) -> http.Res
     app_call(c.method, c.target, headers, c.body)
 }
 
+test "track metadata route resolves apple and spotify URLs and validates host and creds" {
+    provide { std.sys.Env.Test, std.sys.Clock.Fixed, std.sys.MemFs, antra.upstream.StubUpstreamHttp, AntraApp } {
+        std.sys.Env.Test.set("ANTRA_ENGINE_PATH", "/missing-engine")
+        std.sys.Env.Test.set("ANTRA_API_RATE_LIMIT", "500")
+        std.sys.Env.Test.set("SPOTIFY_CLIENT_ID", "")
+        std.sys.Env.Test.set("SPOTIFY_CLIENT_SECRET", "")
+
+        let unsupported: http.Response = app_call(
+            .Get,
+            "/api/v1/track/metadata?url=https%3A%2F%2Fexample.com%2Ftrack",
+            "X-Request-ID: p62-host\r\n",
+        )
+        assert unsupported.status == 400u16
+        assert_error_headers(unsupported, "p62-host")
+        assert response_text(unsupported) == "{\"error\":{\"code\":\"bad_request\",\"message\":\"unsupported metadata URL host\",\"details\":null},\"request_id\":\"p62-host\"}"
+
+        let unset_spotify: http.Response = app_call(
+            .Get,
+            "/api/v1/track/metadata?url=https%3A%2F%2Fopen.spotify.com%2Ftrack%2F4uLU6hMCjMI75M1A2tKUQC",
+            "X-Request-ID: p62-sp-unset\r\n",
+        )
+        assert unset_spotify.status == 503u16
+        assert_error_headers(unset_spotify, "p62-sp-unset")
+        assert response_text(unset_spotify) == "{\"error\":{\"code\":\"feature_unavailable\",\"message\":\"Spotify credentials are not configured\",\"details\":null},\"request_id\":\"p62-sp-unset\"}"
+
+        stub_upstream_json(200u16, "{\"resultCount\":1,\"results\":[{\"wrapperType\":\"track\",\"kind\":\"song\",\"trackId\":6781024437,\"trackName\":\"Bohemian Rhapsody\",\"artistName\":\"Queen\",\"collectionName\":\"A Night At The Opera\",\"trackTimeMillis\":355155,\"trackNumber\":11,\"discNumber\":1,\"releaseDate\":\"1975-10-31T12:00:00Z\",\"artworkUrl100\":\"https://is1-ssl.mzstatic.com/image/thumb/a/b/c.jpg/100x100bb.jpg\"}]}")
+        let apple: http.Response = app_call(
+            .Get,
+            "/api/v1/track/metadata?url=https%3A%2F%2Fmusic.apple.com%2Fus%2Fsong%2Fbohemian-rhapsody%2F6781024437",
+            "X-Request-ID: p62-apple\r\n",
+        )
+        assert apple.status == 200u16
+        assert_error_headers(apple, "p62-apple")
+        let apple_body: str = response_text(apple)
+        assert apple_body.starts_with("{\"url\":\"https://music.apple.com/us/song/bohemian-rhapsody/6781024437\",\"track_count\":1,\"playlist_name\":null,\"playlist_owner\":null,\"cover_art_url\":\"https://is1-ssl.mzstatic.com/image/thumb/a/b/c.jpg/1200x1200bb.jpg\",\"tracks\":[")
+        assert apple_body.contains("\"title\":\"Bohemian Rhapsody\"")
+        assert apple_body.contains("\"release_date\":\"1975-10-31\"")
+        assert apple_body.contains("\"source\":\"apple\"")
+
+        let secret: str = "sentinel-p62-secret-value"
+        std.sys.Env.Test.set("SPOTIFY_CLIENT_ID", "client-p62")
+        std.sys.Env.Test.set("SPOTIFY_CLIENT_SECRET", secret)
+        let token_body: str = "{\"access_token\":\"tok-p62\",\"token_type\":\"Bearer\",\"expires_in\":3600}"
+        stub_upstream_json(200u16, token_body)
+        stub_upstream_json(200u16, "{\"id\":\"4uLU6hMCjMI75M1A2tKUQC\",\"name\":\"Never Gonna Give You Up\",\"artists\":[{\"name\":\"Rick Astley\"}],\"album\":{\"name\":\"Whenever You Need Somebody\",\"release_date\":\"1987-07-27\",\"images\":[{\"url\":\"https://i.scdn.co/image/cover.jpg\"}]},\"external_ids\":{\"isrc\":\"GBARL9300135\"},\"external_urls\":{\"spotify\":\"https://open.spotify.com/track/4uLU6hMCjMI75M1A2tKUQC\"},\"duration_ms\":213573,\"track_number\":1,\"disc_number\":1}")
+        let sp: http.Response = app_call(
+            .Get,
+            "/api/v1/track/metadata?url=https%3A%2F%2Fopen.spotify.com%2Ftrack%2F4uLU6hMCjMI75M1A2tKUQC",
+            "X-Request-ID: p62-sp\r\n",
+        )
+        assert sp.status == 200u16
+        let sp_body: str = response_text(sp)
+        assert sp_body.contains("\"isrc\":\"GBARL9300135\"")
+        assert sp_body.contains("\"source\":\"spotify\"")
+        assert !sp_body.contains(secret)
+        assert !sp_body.contains("tok-p62")
+    }
+}
+
 test "route inventory matches Antra contract with native, stub, 405, and omitted 404 classifications" {
     provide { std.sys.Env.Test, std.sys.Clock.Fixed, std.sys.MemFs, antra.upstream.StubUpstreamHttp, AntraApp } {
         let root: str = "/music-p45"
@@ -3350,6 +3423,7 @@ test "route inventory matches Antra contract with native, stub, 405, and omitted
         std.sys.Env.Test.set("ANTRA_JOBS_DIR", "")
         stub_upstream_json(200u16, "{\"resultCount\":0,\"results\":[]}")
         stub_upstream_json(200u16, "{\"resultCount\":0,\"results\":[]}")
+        stub_upstream_json(200u16, "{\"resultCount\":1,\"results\":[{\"wrapperType\":\"track\",\"kind\":\"song\",\"trackId\":6781024437,\"trackName\":\"Bohemian Rhapsody\",\"artistName\":\"Queen\",\"collectionName\":\"A Night At The Opera\",\"trackTimeMillis\":355155,\"releaseDate\":\"1975-10-31T12:00:00Z\"}]}")
 
         let inventory: [RouteInventoryCase; 34] = [
             RouteInventoryCase { method: .Get, path: "/", target: "/", body: "", content_type: "", kind: "native", expected_status: 200u16, expected_allow: "GET, HEAD" },
@@ -3378,7 +3452,7 @@ test "route inventory matches Antra contract with native, stub, 405, and omitted
             RouteInventoryCase { method: .Get, path: "/api/v1/discography", target: "/api/v1/discography?artist=test", body: "", content_type: "", kind: "stub", expected_status: 503u16, expected_allow: "GET, HEAD" },
             RouteInventoryCase { method: .Get, path: "/api/v1/discovery", target: "/api/v1/discovery", body: "", content_type: "", kind: "stub", expected_status: 503u16, expected_allow: "GET, HEAD" },
             RouteInventoryCase { method: .Get, path: "/api/v1/discovery/genres", target: "/api/v1/discovery/genres", body: "", content_type: "", kind: "stub", expected_status: 503u16, expected_allow: "GET, HEAD" },
-            RouteInventoryCase { method: .Get, path: "/api/v1/track/metadata", target: "/api/v1/track/metadata?url=https%3A%2F%2Fexample.com%2Ft", body: "", content_type: "", kind: "stub", expected_status: 503u16, expected_allow: "GET, HEAD" },
+            RouteInventoryCase { method: .Get, path: "/api/v1/track/metadata", target: "/api/v1/track/metadata?url=https%3A%2F%2Fmusic.apple.com%2Fus%2Fsong%2Fbohemian-rhapsody%2F6781024437", body: "", content_type: "", kind: "native", expected_status: 200u16, expected_allow: "GET, HEAD" },
             RouteInventoryCase { method: .Get, path: "/api/v1/artwork", target: "/api/v1/artwork?url=https%3A%2F%2Fis1-ssl.mzstatic.com%2Fa.jpg", body: "", content_type: "", kind: "stub", expected_status: 503u16, expected_allow: "GET, HEAD" },
             RouteInventoryCase { method: .Get, path: "/api/v1/track/download", target: "/api/v1/track/download?url=https%3A%2F%2Fexample.com%2Ft", body: "", content_type: "", kind: "stub", expected_status: 503u16, expected_allow: "GET, HEAD" },
             RouteInventoryCase { method: .Get, path: "/api/v1/availability", target: "/api/v1/availability?url=https%3A%2F%2Fexample.com%2Fa", body: "", content_type: "", kind: "stub", expected_status: 503u16, expected_allow: "GET, HEAD" },

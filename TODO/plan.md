@@ -534,7 +534,7 @@ Upstream reference (`anandprtp/antra` @ `88503658` and `afterlife/app/`):
     401/429 fallback to Apple with `source: "apple"`, and sentinel-secret absence from responses
     and logs.
 
-- [ ] P62: Track metadata resolver (Apple & Spotify URLs).
+- [x] P62: Track metadata resolver (Apple & Spotify URLs).
   - Scope: URL host router supporting Apple Music/iTunes lookup (`music.apple.com`) and Spotify
     track/album/playlist URLs via OAuth Web API when configured; when Spotify credentials are unset,
     return truthful 503 `feature_unavailable` (metadata proxy and `SpotFetch`/web-page scraping are
