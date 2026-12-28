@@ -1,6 +1,5 @@
 namespace antra.resolver
 
-pub const ACCEPT_THRESHOLD: f64 = 0.70
 pub const LOSSLESS_ACCEPT_THRESHOLD: f64 = 0.55
 pub const LOSSY_ACCEPT_THRESHOLD: f64 = 0.65
 pub const YOUTUBE_ACCEPT_THRESHOLD: f64 = 0.80
@@ -10,8 +9,6 @@ pub const RATE_LIMIT_COOLDOWN_SECONDS: u64 = 30u64
 pub struct SourceAdapter {
     pub name: str
     pub priority: i64
-    pub always_lossy: bool = false
-    pub last_resort: bool = false
 }
 
 pub struct SourceResult {
@@ -28,7 +25,6 @@ pub struct SourceResult {
     pub quality_kbps: Option<i64> = .None
     pub isrc_match: bool = false
     pub similarity_score: f64 = 0.0
-    pub is_explicit: Option<bool> = .None
 }
 
 pub struct ResolvedMatch {
@@ -60,50 +56,24 @@ pub fn new_state() -> ResolverState {
 }
 
 pub fn source_adapter(name: str, priority: i64) -> SourceAdapter {
-    SourceAdapter { name: name.clone(), priority, always_lossy: false, last_resort: false }
+    SourceAdapter { name: name.clone(), priority }
 }
 
 pub fn default_source_adapters() -> Vec<SourceAdapter> {
     let out: Vec<SourceAdapter> = Vec.new()
-    out.push(SourceAdapter {
-        name: "apple", priority: 2i64, always_lossy: false, last_resort: false,
-    })
-    out.push(SourceAdapter {
-        name: "tidal_mirror", priority: 1i64, always_lossy: false, last_resort: false,
-    })
-    out.push(SourceAdapter {
-        name: "qobuz_mirror", priority: 1i64, always_lossy: false, last_resort: false,
-    })
-    out.push(SourceAdapter {
-        name: "amazon", priority: 2i64, always_lossy: false, last_resort: false,
-    })
-    out.push(SourceAdapter {
-        name: "tidal", priority: 1i64, always_lossy: false, last_resort: false,
-    })
-    out.push(SourceAdapter {
-        name: "hifi", priority: 2i64, always_lossy: false, last_resort: false,
-    })
-    out.push(SourceAdapter {
-        name: "deezer_mirror", priority: 3i64, always_lossy: false, last_resort: false,
-    })
-    out.push(SourceAdapter {
-        name: "soulseek", priority: 3i64, always_lossy: false, last_resort: false,
-    })
-    out.push(SourceAdapter {
-        name: "jiosaavn", priority: 4i64, always_lossy: true, last_resort: false,
-    })
-    out.push(SourceAdapter {
-        name: "netease", priority: 4i64, always_lossy: true, last_resort: false,
-    })
-    out.push(SourceAdapter {
-        name: "youtube", priority: 5i64, always_lossy: true, last_resort: true,
-    })
-    out.push(SourceAdapter {
-        name: "qobuz", priority: 10i64, always_lossy: false, last_resort: false,
-    })
-    out.push(SourceAdapter {
-        name: "deezer", priority: 25i64, always_lossy: false, last_resort: false,
-    })
+    out.push(SourceAdapter { name: "apple", priority: 2i64 })
+    out.push(SourceAdapter { name: "tidal_mirror", priority: 1i64 })
+    out.push(SourceAdapter { name: "qobuz_mirror", priority: 1i64 })
+    out.push(SourceAdapter { name: "amazon", priority: 2i64 })
+    out.push(SourceAdapter { name: "tidal", priority: 1i64 })
+    out.push(SourceAdapter { name: "hifi", priority: 2i64 })
+    out.push(SourceAdapter { name: "deezer_mirror", priority: 3i64 })
+    out.push(SourceAdapter { name: "soulseek", priority: 3i64 })
+    out.push(SourceAdapter { name: "jiosaavn", priority: 4i64 })
+    out.push(SourceAdapter { name: "netease", priority: 4i64 })
+    out.push(SourceAdapter { name: "youtube", priority: 5i64 })
+    out.push(SourceAdapter { name: "qobuz", priority: 10i64 })
+    out.push(SourceAdapter { name: "deezer", priority: 25i64 })
     out
 }
 
