@@ -593,7 +593,7 @@ Upstream reference (`anandprtp/antra` @ `88503658` and `afterlife/app/`):
   - Verify: CLI tests with stub upstream layer for JSON/table output, safe `-o` path handling (no
     overwrite/traversal surprises), missing-argument exit 2, and unconfigured-source exit 1.
 
-- [ ] P66: Live opt-in smoke test & parity update for search/metadata/download.
+- [x] P66: Live opt-in smoke test & parity update for search/metadata/download.
   - Scope: flip `native: true` on the **existing** `search` and `metadata` entries in the fixed
     12-key `src/features.blood` registry (do not add, remove, or reorder keys; update P41/P42
     assertions in the same PR), update README parity matrix and `decisions.tsv`, and verify an

@@ -2405,6 +2405,7 @@ test "health routes report ok and partial native features when engine directory 
         assert body == response_text(api)
         assert body.starts_with("{\"status\":\"ok\",\"version\":\"1.0.0\",\"engine\":{\"engine_path\":\"/engine\",\"engine_found\":true,\"available\":true,\"features\":{")
         assert body.contains("\"search\":{\"available\":true}")
+        assert body.contains("\"metadata\":{\"available\":true}")
         assert body.contains("\"playlist\":{\"available\":true}")
         assert body.contains("\"library\":{\"available\":true}")
         assert body.contains("\"cleanup\":{\"available\":true}")
@@ -2436,7 +2437,7 @@ test "system status reports partial feature availability with real booleans" {
         let unported: str = "{\"available\":false,\"error\":\"feature is not yet ported to the Blood-native engine\"}"
         let native_on: str = "{\"available\":true}"
         let files: str = "{\"available\":false,\"error\":\"only POST /api/v1/files/inspect is ported; analyze, lyrics and tagging are not\"}"
-        let expected: str = "{\"engine_path\":\"/engine\",\"engine_found\":true,\"available\":true,\"features\":{\"search\":${native_on},\"metadata\":${unported},\"discography\":${unported},\"discovery\":${unported},\"availability\":${unported},\"library\":${native_on},\"cleanup\":${native_on},\"files\":${files},\"lyrics\":${unported},\"tagger\":${unported},\"playlist\":${native_on},\"loudness\":${unported}}}"
+        let expected: str = "{\"engine_path\":\"/engine\",\"engine_found\":true,\"available\":true,\"features\":{\"search\":${native_on},\"metadata\":${native_on},\"discography\":${unported},\"discovery\":${unported},\"availability\":${unported},\"library\":${native_on},\"cleanup\":${native_on},\"files\":${files},\"lyrics\":${unported},\"tagger\":${unported},\"playlist\":${native_on},\"loudness\":${unported}}}"
         assert response_text(resp) == expected
     }
 }
@@ -3453,7 +3454,7 @@ test "artwork stub enforces scheme and host allowlist before feature unavailabil
     provide { std.sys.Env.Test, std.sys.Clock.Fixed, std.sys.MemFs, antra.upstream.StubUpstreamHttp, AntraApp } {
         std.sys.Env.Test.set("ANTRA_ENGINE_PATH", "/missing-engine")
         std.sys.Env.Test.set("ANTRA_API_RATE_LIMIT", "100")
-        let reason: str = "feature is not yet ported to the Blood-native engine"
+        let reason: str = "feature is not fully ported to the Blood-native engine"
         let success: [StubRouteCase; 3] = [
             StubRouteCase { target: "/api/v1/artwork?url=https%3A%2F%2Fis1-ssl.mzstatic.com%2Fimage%2F300x300bb.jpg&size=300", request_id: "p44-art-ok" },
             StubRouteCase { target: "/api/v1/artwork?url=http%3A%2F%2Fcdn.scdn.co%2Fa.jpg", request_id: "p44-art-sub" },
@@ -4030,5 +4031,46 @@ test "route inventory matches Antra contract with native, stub, 405, and omitted
         assert unknown.status == 404u16
         assert_error_headers(unknown, "p45-unknown")
         assert response_text(unknown) == "{\"error\":{\"code\":\"not_found\",\"message\":\"route not found\",\"details\":null},\"request_id\":\"p45-unknown\"}"
+    }
+}
+
+
+test "opt-in live Apple iTunes search smoke is skipped unless ANTRA_LIVE_SMOKE=1" {
+    provide { std.sys.Host } {
+        let enabled: bool = match std.sys.Env.var("ANTRA_LIVE_SMOKE") {
+            .Some(value) => {
+                let trimmed: str = value.trim()
+                trimmed == "1" || trimmed == "true"
+            },
+            .None => false,
+        }
+        if !enabled {
+            return
+        }
+        provide { std.sys.Env.Test } {
+            std.sys.Env.Test.set("ANTRA_API_RATE_LIMIT", "100")
+            std.sys.Env.Test.set("ANTRA_API_UPSTREAM_HOSTS", "itunes.apple.com")
+            let settings: antra.config.Settings = antra.config.load()
+            let upstream_cfg: antra.upstream.UpstreamConfig = antra.upstream.UpstreamConfig.from_settings(settings)
+            provide { http.DnsLookup, http.ClientFetch(http.ClientFetchConfig.default()) } {
+                provide { antra.upstream.PublicHostLookup } {
+                    provide { antra.upstream.LiveUpstreamHttp(upstream_cfg) } {
+                        provide { AntraApp } {
+                            let resp: http.Response = app_call(
+                                .Get,
+                                "/api/v1/search?q=bohemian%20rhapsody&kind=song&source=apple&limit=1",
+                                "X-Request-ID: p66-live-apple\r\n",
+                            )
+                            assert resp.status == 200u16
+                            let body: str = response_text(resp)
+                            assert body.starts_with("{\"query\":\"bohemian rhapsody\",\"kind\":\"song\",\"source\":\"apple\",\"count\":1,\"results\":[")
+                            assert body.contains("\"title\":")
+                            assert body.contains("\"match_score\":")
+                            assert body.contains("\"source\":\"apple\"")
+                        }
+                    }
+                }
+            }
+        }
     }
 }
