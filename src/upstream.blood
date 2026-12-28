@@ -267,6 +267,50 @@ pub fn validate_url(cfg: UpstreamConfig, url: str) -> str fails { antra.errors.A
     resolve_target(cfg, url)?.url
 }
 
+pub layer PublicHostLookup: http.HostLookup needs { http.HostLookup } {
+    fn resolve(host: str) -> Vec<str> fails { http.FetchError } {
+        let addrs: Vec<str> = http.HostLookup.resolve(host)?
+        if addrs.len() == 0u64 {
+            fail http.FetchError.NoAddress { host: host.clone() }
+        }
+        for addr in addrs {
+            if http.parse_ip(addr) is .None {
+                fail http.FetchError.BadAddress { addr: addr.clone() }
+            }
+            if http.is_private(addr) {
+                fail http.FetchError.PrivateAddress { host: host.clone(), addr: addr.clone() }
+            }
+        }
+        addrs
+    }
+}
+
+priv fn resolve_public_target(cfg: UpstreamConfig, raw: str) -> ParsedTarget
+    needs { http.HostLookup }
+    fails { antra.errors.AppError } {
+    let target: ParsedTarget = resolve_target(cfg, raw)?
+    if http.parse_ip(target.host) is .Some(_) {
+        return target
+    }
+    let addrs: Vec<str> = try {
+        http.HostLookup.resolve(target.host)?
+    } catch {
+        _ => fail antra.errors.upstream_error("upstream host could not be resolved"),
+    }
+    if addrs.len() == 0u64 {
+        fail antra.errors.upstream_error("upstream host could not be resolved")
+    }
+    for addr in addrs {
+        if http.parse_ip(addr) is .None {
+            fail antra.errors.unsafe_request("upstream address is not allowed")
+        }
+        if http.is_private(addr) {
+            fail antra.errors.unsafe_request("upstream address is not allowed")
+        }
+    }
+    target
+}
+
 priv fn method_from_name(name: str) -> http.Method fails { antra.errors.AppError } {
     let lower: str = std.text.ascii_lower_str(name.trim())
     if lower == "get" {
@@ -366,11 +410,11 @@ priv fn in_urls(urls: Vec<str>, url: str) -> bool {
     false
 }
 
-pub layer LiveUpstreamHttp(cfg: UpstreamConfig): UpstreamHttp needs { http.Client } {
+pub layer LiveUpstreamHttp(cfg: UpstreamConfig): UpstreamHttp needs { http.Client, http.HostLookup } {
     fn send(req: UpstreamRequest) -> UpstreamResponse fails { antra.errors.AppError } {
         let UpstreamRequest { method, url, headers, body } = req.clone()
         let first_method: http.Method = method_from_name(method)?
-        let first: ParsedTarget = resolve_target(cfg, url)?
+        let first: ParsedTarget = resolve_public_target(cfg, url)?
         let current_url: str = first.url
         let current_host: str = first.host
         let current_method: http.Method = first_method
@@ -432,7 +476,7 @@ pub layer LiveUpstreamHttp(cfg: UpstreamConfig): UpstreamHttp needs { http.Clien
                 },
             }
             let next_raw: str = http.url_text(resolved)
-            let next: ParsedTarget = resolve_target(cfg, next_raw)?
+            let next: ParsedTarget = resolve_public_target(cfg, next_raw)?
             if next.url == current_url || in_urls(visited, next.url) {
                 fail antra.errors.upstream_error("upstream redirect loop")
             }
@@ -512,6 +556,20 @@ pub layer StubUpstreamHttp: UpstreamHttp, UpstreamStubCtrl {
     }
 }
 
+priv layer PublicTestLookup: http.HostLookup {
+    fn resolve(host: str) -> Vec<str> fails { http.FetchError } {
+        let _ = host
+        ["93.184.216.34"]
+    }
+}
+
+priv layer PrivateTestLookup: http.HostLookup {
+    fn resolve(host: str) -> Vec<str> fails { http.FetchError } {
+        let _ = host
+        ["127.0.0.1"]
+    }
+}
+
 priv fn test_config(max_bytes: u64) -> UpstreamConfig {
     let hosts: Vec<str> = Vec.new()
     hosts.push("itunes.apple.com")
@@ -567,8 +625,38 @@ test "upstream policy requires https and an explicit non-private host allowlist"
     }
 }
 
+test "live upstream validates resolved hostnames and refuses private DNS answers before dialing" {
+    provide { http.Client.Stub(http.ClientStubConfig.empty()), PrivateTestLookup } {
+        provide { LiveUpstreamHttp(test_config(64u64)) } {
+            match send_result(UpstreamRequest.get("https://itunes.apple.com/search")) {
+                .Ok(_) => assert false,
+                .Err(err) => {
+                    assert err.status == 400u16
+                    assert err.code == "unsafe_request"
+                    assert !err.message.contains("127.0.0.1")
+                },
+            }
+            assert http.ClientStubCtrl.request_count() == 0u64
+        }
+    }
+    provide { PublicTestLookup, PublicHostLookup } {
+        let addrs: Vec<str> = http.HostLookup.resolve("itunes.apple.com")?
+        assert addrs.len() == 1u64
+        assert addrs[0u64] == "93.184.216.34"
+    }
+    provide { PrivateTestLookup, PublicHostLookup } {
+        let caught: Option<http.FetchError> = try {
+            let _ = http.HostLookup.resolve("itunes.apple.com")?
+            Option.None
+        } catch {
+            err => Option.Some(err)
+        }
+        assert caught is Option.Some { value: http.FetchError.PrivateAddress { .. } }
+    }
+}
+
 test "live upstream maps timeouts and transport details to secret-free 502 errors" {
-    provide { http.Client.Stub(http.ClientStubConfig.empty()) } {
+    provide { http.Client.Stub(http.ClientStubConfig.empty()), PublicTestLookup } {
         http.ClientStubCtrl.on_error(http.Method.Get, http.StubMatch.Any, http.RequestError.Timeout { phase: http.TimeoutPhase.Total })
         provide { LiveUpstreamHttp(test_config(64u64)) } {
             let secret: str = "UPSTREAM_SECRET_7c1e"
@@ -588,7 +676,7 @@ test "live upstream maps timeouts and transport details to secret-free 502 error
 }
 
 test "live upstream enforces the response size cap and keeps transport errors secret-free" {
-    provide { http.Client.Stub(http.ClientStubConfig.empty()) } {
+    provide { http.Client.Stub(http.ClientStubConfig.empty()), PublicTestLookup } {
         http.ClientStubCtrl.on_get("/large", 200u16, "0123456789abcdef0123456789abcdef")
         http.ClientStubCtrl.on_error(http.Method.Get, http.StubMatch.Exact { path: "/fail" }, http.RequestError.Transport { detail: "SECRET_TRANSPORT_4f2a" })
         provide { LiveUpstreamHttp(test_config(16u64)) } {
@@ -614,7 +702,7 @@ test "live upstream enforces the response size cap and keeps transport errors se
 }
 
 test "live upstream detects redirect loops before resending" {
-    provide { http.Client.Stub(http.ClientStubConfig.empty()) } {
+    provide { http.Client.Stub(http.ClientStubConfig.empty()), PublicTestLookup } {
         let headers: http.ClientHeaders = http.ClientHeaders.new()
         headers.set("Location", "/loop") ?? ()
         let route: http.StubRoute = http.StubRoute.ok(
