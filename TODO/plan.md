@@ -459,7 +459,7 @@ Mandatory gate for every phase PR:
 
 ### M8 — Docs, parity, final audit
 
-- [ ] P56: README and parity matrix.
+- [x] P56: README and parity matrix.
   - Scope: document CLI (`antra serve`, `antra tunnel`, `antra version`), environment table
     (non-secret defaults), endpoint table, error envelope, and explicit parity gaps (search,
     metadata, stream/download, lyrics, tagger, loudness, suggest, multi-worker scaling). Files:
