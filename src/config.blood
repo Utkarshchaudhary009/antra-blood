@@ -144,6 +144,10 @@ priv fn default_upstream_hosts() -> Vec<str> {
     out.push("itunes.apple.com")
     out.push("api.spotify.com")
     out.push("accounts.spotify.com")
+    out.push("lrclib.net")
+    out.push("lrc.red")
+    out.push("lyricsplus.binimum.org")
+    out.push("lyricsplus.prjktla.my.id")
     out
 }
 
@@ -221,10 +225,14 @@ test "defaults match the reference contract" {
         assert s.rate_limit_per_minute == 120i64
         assert s.max_artwork_bytes == 8388608i64
         assert s.request_timeout_seconds == 60i64
-        assert s.upstream_hosts.len() == 3u64
+        assert s.upstream_hosts.len() == 7u64
         assert s.upstream_hosts[0u64] == "itunes.apple.com"
         assert s.upstream_hosts[1u64] == "api.spotify.com"
         assert s.upstream_hosts[2u64] == "accounts.spotify.com"
+        assert s.upstream_hosts[3u64] == "lrclib.net"
+        assert s.upstream_hosts[4u64] == "lrc.red"
+        assert s.upstream_hosts[5u64] == "lyricsplus.binimum.org"
+        assert s.upstream_hosts[6u64] == "lyricsplus.prjktla.my.id"
         assert s.upstream_timeout_seconds == 20i64
         assert s.upstream_max_response_bytes == 8388608i64
         assert s.upstream_max_redirects == 3i64
