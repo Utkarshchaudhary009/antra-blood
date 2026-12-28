@@ -27,6 +27,11 @@ pub struct Settings {
     pub spotify_client_id: str
     pub spotify_client_secret: str
     pub spotify_market: str
+    pub tidal_mirror_url: str
+    pub qobuz_mirror_url: str
+    pub deezer_mirror_url: str
+    pub apple_mirror_url: str
+    pub mirror_api_key: str
 }
 
 priv fn env_bool(name: str, fallback: bool) -> bool needs { std.sys.Env } {
@@ -113,6 +118,14 @@ priv fn env_url(name: str, fallback: str) -> str needs { std.sys.Env } {
     }
 }
 
+priv fn env_mirror_key() -> str needs { std.sys.Env } {
+    let primary: str = env_trimmed("ANTRA_MIRROR_API_KEY", "")
+    if primary.len() > 0u64 {
+        return primary
+    }
+    env_trimmed("ANTRA_API_KEY", "")
+}
+
 pub fn expand_user(raw: str) -> str needs { std.sys.Env } {
     if raw == "~" {
         match std.sys.home_dir() {
@@ -191,6 +204,11 @@ pub fn load() -> Settings needs { std.sys.Env } {
         spotify_client_id: env_trimmed("SPOTIFY_CLIENT_ID", ""),
         spotify_client_secret: env_trimmed("SPOTIFY_CLIENT_SECRET", ""),
         spotify_market: env_trimmed_or("SPOTIFY_MARKET", "US"),
+        tidal_mirror_url: env_url("TIDAL_MIRROR_URL", ""),
+        qobuz_mirror_url: env_url("QOBUZ_MIRROR_URL", ""),
+        deezer_mirror_url: env_url("DEEZER_MIRROR_URL", ""),
+        apple_mirror_url: env_url("APPLE_MIRROR_URL", ""),
+        mirror_api_key: env_mirror_key(),
     }
 }
 
@@ -427,6 +445,8 @@ test "config snapshot has exact non-secret fields and no credentials" {
         std.sys.Env.Test.set("SPOTIFY_CLIENT_ID", "SPOTIFY_ID_SENTINEL_2f7b")
         std.sys.Env.Test.set("SPOTIFY_CLIENT_SECRET", "SPOTIFY_SECRET_SENTINEL_5e1c")
         std.sys.Env.Test.set("SPOTIFY_MARKET", " IN ")
+        std.sys.Env.Test.set("ANTRA_MIRROR_API_KEY", "MIRROR_KEY_SENTINEL_7b2d")
+        std.sys.Env.Test.set("TIDAL_MIRROR_URL", "https://mirror.invalid.example/")
         let body: str = snapshot_json(load())
         assert !body.contains("PASSWORD_SENTINEL_9f2a")
         assert !body.contains("OLLAMA_KEY_SENTINEL_4b7c")
@@ -435,6 +455,8 @@ test "config snapshot has exact non-secret fields and no credentials" {
         assert !body.contains("COOKIE_SENTINEL_6a90")
         assert !body.contains("SPOTIFY_ID_SENTINEL_2f7b")
         assert !body.contains("SPOTIFY_SECRET_SENTINEL_5e1c")
+        assert !body.contains("MIRROR_KEY_SENTINEL_7b2d")
+        assert !body.contains("mirror.invalid.example")
         let parsed: std.json.Value = std.json.Value.parse(body)?
         match parsed {
             .Object { keys, values } => {
@@ -475,5 +497,33 @@ test "config snapshot includes opencode model only when configured" {
         let present: str = snapshot_json(load())
         assert present.contains("\"opencode_model\":\"qwen-coder\"")
         assert !present.contains("null")
+    }
+}
+
+test "mirror configuration is env driven and never exposed in snapshots" {
+    provide { std.sys.Env.Test } {
+        let defaults: Settings = load()
+        assert defaults.tidal_mirror_url.len() == 0u64
+        assert defaults.qobuz_mirror_url.len() == 0u64
+        assert defaults.deezer_mirror_url.len() == 0u64
+        assert defaults.apple_mirror_url.len() == 0u64
+        assert defaults.mirror_api_key.len() == 0u64
+        std.sys.Env.Test.set("TIDAL_MIRROR_URL", " https://tidal-mirror.example/// ")
+        std.sys.Env.Test.set("QOBUZ_MIRROR_URL", "https://qobuz-mirror.example/api/")
+        std.sys.Env.Test.set("DEEZER_MIRROR_URL", "   ")
+        std.sys.Env.Test.set("APPLE_MIRROR_URL", "https://apple-mirror.example")
+        std.sys.Env.Test.set("ANTRA_MIRROR_API_KEY", " key-primary ")
+        let configured: Settings = load()
+        assert configured.tidal_mirror_url == "https://tidal-mirror.example"
+        assert configured.qobuz_mirror_url == "https://qobuz-mirror.example/api"
+        assert configured.deezer_mirror_url.len() == 0u64
+        assert configured.apple_mirror_url == "https://apple-mirror.example"
+        assert configured.mirror_api_key == "key-primary"
+        std.sys.Env.Test.set("ANTRA_MIRROR_API_KEY", "   ")
+        std.sys.Env.Test.set("ANTRA_API_KEY", " key-fallback ")
+        assert load().mirror_api_key == "key-fallback"
+        let snapshot: str = snapshot_json(load())
+        assert !snapshot.contains("key-fallback")
+        assert !snapshot.contains("tidal-mirror.example")
     }
 }

@@ -559,7 +559,7 @@ Upstream reference (`anandprtp/antra` @ `88503658` and `afterlife/app/`):
     plain-only LRCLIB, transport-error host skip to LyricsPlus, overrun rejection, and live local
     `antra serve` curl checks against real providers before PR creation.
 
-- [ ] P63: Source resolver waterfall and mirror configuration.
+- [x] P63: Source resolver waterfall and mirror configuration.
   - Scope: env-driven mirror/endpoint configuration (no hardcoded third-party credentials or
     private hosts in repo), `SourceAdapter` registry, priority tiers matching `resolver.py`,
     `FALLBACK_FLOOR = 0.60`, per-adapter 30s 429 cooldown with injected clock, and

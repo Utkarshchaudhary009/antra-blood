@@ -1,0 +1,686 @@
+namespace antra.resolver
+
+pub const ACCEPT_THRESHOLD: f64 = 0.70
+pub const LOSSLESS_ACCEPT_THRESHOLD: f64 = 0.55
+pub const LOSSY_ACCEPT_THRESHOLD: f64 = 0.65
+pub const YOUTUBE_ACCEPT_THRESHOLD: f64 = 0.80
+pub const FALLBACK_FLOOR: f64 = 0.60
+pub const RATE_LIMIT_COOLDOWN_SECONDS: u64 = 30u64
+
+pub struct SourceAdapter {
+    pub name: str
+    pub priority: i64
+    pub always_lossy: bool = false
+    pub last_resort: bool = false
+}
+
+pub struct SourceResult {
+    pub source: str = ""
+    pub stream_id: str = ""
+    pub title: str = ""
+    pub artist: str = ""
+    pub album: str = ""
+    pub duration_ms: Option<i64> = .None
+    pub audio_format: str = "flac"
+    pub is_lossless: bool = true
+    pub bit_depth: Option<i64> = .None
+    pub sample_rate_hz: Option<i64> = .None
+    pub quality_kbps: Option<i64> = .None
+    pub isrc_match: bool = false
+    pub similarity_score: f64 = 0.0
+    pub is_explicit: Option<bool> = .None
+}
+
+pub struct ResolvedMatch {
+    pub adapter: SourceAdapter
+    pub result: SourceResult
+    pub track: antra.catalog.TrackMetadata
+}
+
+pub struct ResolverState {
+    pub cooldown_until: std.Map<str, u64>
+    pub tier_rotation: std.Map<str, u64>
+}
+
+pub enum SearchReply {
+    Found { result: SourceResult }
+    RateLimited
+    Empty
+}
+
+pub service SourceSearch {
+    fn search(adapter: SourceAdapter, track: antra.catalog.TrackMetadata) -> SearchReply;
+}
+
+pub fn new_state() -> ResolverState {
+    ResolverState {
+        cooldown_until: std.Map.new<str, u64>(),
+        tier_rotation: std.Map.new<str, u64>(),
+    }
+}
+
+pub fn source_adapter(name: str, priority: i64) -> SourceAdapter {
+    SourceAdapter { name: name.clone(), priority, always_lossy: false, last_resort: false }
+}
+
+pub fn default_source_adapters() -> Vec<SourceAdapter> {
+    let out: Vec<SourceAdapter> = Vec.new()
+    out.push(SourceAdapter {
+        name: "apple", priority: 2i64, always_lossy: false, last_resort: false,
+    })
+    out.push(SourceAdapter {
+        name: "tidal_mirror", priority: 1i64, always_lossy: false, last_resort: false,
+    })
+    out.push(SourceAdapter {
+        name: "qobuz_mirror", priority: 1i64, always_lossy: false, last_resort: false,
+    })
+    out.push(SourceAdapter {
+        name: "amazon", priority: 2i64, always_lossy: false, last_resort: false,
+    })
+    out.push(SourceAdapter {
+        name: "tidal", priority: 1i64, always_lossy: false, last_resort: false,
+    })
+    out.push(SourceAdapter {
+        name: "hifi", priority: 2i64, always_lossy: false, last_resort: false,
+    })
+    out.push(SourceAdapter {
+        name: "deezer_mirror", priority: 3i64, always_lossy: false, last_resort: false,
+    })
+    out.push(SourceAdapter {
+        name: "soulseek", priority: 3i64, always_lossy: false, last_resort: false,
+    })
+    out.push(SourceAdapter {
+        name: "jiosaavn", priority: 4i64, always_lossy: true, last_resort: false,
+    })
+    out.push(SourceAdapter {
+        name: "netease", priority: 4i64, always_lossy: true, last_resort: false,
+    })
+    out.push(SourceAdapter {
+        name: "youtube", priority: 5i64, always_lossy: true, last_resort: true,
+    })
+    out.push(SourceAdapter {
+        name: "qobuz", priority: 10i64, always_lossy: false, last_resort: false,
+    })
+    out.push(SourceAdapter {
+        name: "deezer", priority: 25i64, always_lossy: false, last_resort: false,
+    })
+    out
+}
+
+pub fn find_source_adapter(adapters: Vec<SourceAdapter>, name: str) -> Option<SourceAdapter> {
+    for adapter in adapters {
+        if adapter.name == name {
+            return .Some(adapter.clone())
+        }
+    }
+    .None
+}
+
+pub fn format_key(raw: str) -> str {
+    let lower: str = std.text.lower(raw.trim())
+    if lower.len() == 0u64 { "source" } else { lower }
+}
+
+pub fn is_lossless_only_format(raw: str) -> bool {
+    let fmt: str = format_key(raw)
+    fmt == "flac" || fmt == "lossless" || fmt == "alac"
+        || fmt == "lossless-16" || fmt == "lossless-24"
+        || fmt == "alac-16" || fmt == "alac-24"
+}
+
+pub fn is_lossless16_format(raw: str) -> bool {
+    let fmt: str = format_key(raw)
+    fmt == "lossless-16" || fmt == "alac-16"
+}
+
+pub fn is_lossy_preferred_format(raw: str) -> bool {
+    let fmt: str = format_key(raw)
+    fmt == "mp3" || fmt == "aac" || fmt == "m4a"
+}
+
+pub fn can_stream_source(source: str, raw_format: str) -> bool {
+    let fmt: str = format_key(raw_format)
+    if source == "apple" {
+        fmt == "source" || fmt == "alac" || fmt == "m4a" || fmt == "aac"
+    } else if source == "qobuz_mirror" {
+        fmt == "source" || fmt == "flac" || fmt == "lossless" || fmt == "lossless-24"
+    } else if source == "tidal_mirror" {
+        fmt == "source" || fmt == "flac" || fmt == "lossless"
+            || fmt == "lossless-16" || fmt == "lossless-24" || fmt == "m4a" || fmt == "aac"
+    } else {
+        false
+    }
+}
+
+pub fn effective_priority(adapter: SourceAdapter, raw_format: str) -> i64 {
+    if adapter.name == "apple" && is_alac_format(raw_format) {
+        0i64
+    } else {
+        adapter.priority
+    }
+}
+
+priv fn is_alac_format(raw_format: str) -> bool {
+    let fmt: str = format_key(raw_format)
+    fmt == "alac" || fmt == "alac-16" || fmt == "alac-24"
+}
+
+pub fn adapter_rate_limited(state: ResolverState, adapter_name: str, now_s: u64) -> bool {
+    match std.Map.lookup_str(state.cooldown_until, adapter_name) {
+        .Some(until) => now_s < until,
+        .None => false,
+    }
+}
+
+pub fn mark_rate_limited(mut state: ResolverState, adapter_name: str, now_s: u64) {
+    let until: u64 = now_s + RATE_LIMIT_COOLDOWN_SECONDS
+    let _: u64 = std.Map.put(mut state.cooldown_until, adapter_name.clone(), until)
+}
+
+priv fn unique_priorities(adapters: Vec<SourceAdapter>, format: str) -> Vec<i64> {
+    let out: Vec<i64> = Vec.new()
+    for adapter in adapters {
+        let priority: i64 = effective_priority(adapter, format)
+        if !out.contains(priority) {
+            out.push(priority)
+        }
+    }
+    out.sort()
+    out
+}
+
+priv fn rotate_tier(
+    tier: Vec<SourceAdapter>,
+    mut state: ResolverState,
+    priority: i64,
+    bucket: str,
+) -> Vec<SourceAdapter> {
+    if tier.len() <= 1u64 {
+        return tier.clone()
+    }
+    let ordered: Vec<SourceAdapter> = tier.clone()
+    ordered.sort_by(|a: SourceAdapter, b: SourceAdapter| -> std.Ordering {
+        std.text.cmp(a.name, b.name)
+    })
+    let key: str = "${priority}|${bucket}"
+    let offset: u64 = match std.Map.lookup_str(state.tier_rotation, key) {
+        .Some(value) => value % ordered.len(),
+        .None => 0u64,
+    }
+    let next: u64 = (offset + 1u64) % ordered.len()
+    let _: u64 = std.Map.put(mut state.tier_rotation, key, next)
+    let out: Vec<SourceAdapter> = Vec.new()
+    for i in offset..ordered.len() {
+        out.push(ordered[i].clone())
+    }
+    for i in 0..offset {
+        out.push(ordered[i].clone())
+    }
+    out
+}
+
+pub fn build_resolve_order(
+    adapters: Vec<SourceAdapter>,
+    mut state: ResolverState,
+    now_s: u64,
+    raw_format: str,
+) -> Vec<SourceAdapter> {
+    let format: str = format_key(raw_format)
+    let priorities: Vec<i64> = unique_priorities(adapters, format)
+    let normal_bucket: str = if is_lossless16_format(format) {
+        "lossless16-normal"
+    } else if is_lossy_preferred_format(format) {
+        "lossy-normal"
+    } else {
+        "normal"
+    }
+    let cooling_bucket: str = if is_lossless16_format(format) {
+        "lossless16-cooling"
+    } else if is_lossy_preferred_format(format) {
+        "lossy-cooling"
+    } else {
+        "cooling"
+    }
+    let normal_ordered: Vec<SourceAdapter> = Vec.new()
+    let cooling_ordered: Vec<SourceAdapter> = Vec.new()
+    for priority in priorities {
+        let normal: Vec<SourceAdapter> = Vec.new()
+        let cooling: Vec<SourceAdapter> = Vec.new()
+        for adapter in adapters {
+            if effective_priority(adapter, format) != priority {
+                continue
+            }
+            if adapter_rate_limited(state, adapter.name, now_s) {
+                cooling.push(adapter.clone())
+            } else {
+                normal.push(adapter.clone())
+            }
+        }
+        let rotated_normal: Vec<SourceAdapter> = rotate_tier(normal, mut state, priority, normal_bucket)
+        for item in rotated_normal {
+            normal_ordered.push(item.clone())
+        }
+        let rotated_cooling: Vec<SourceAdapter> = rotate_tier(cooling, mut state, priority, cooling_bucket)
+        for item in rotated_cooling {
+            cooling_ordered.push(item.clone())
+        }
+    }
+    for item in cooling_ordered {
+        normal_ordered.push(item.clone())
+    }
+    normal_ordered
+}
+
+pub fn passes_identity_gate(track: antra.catalog.TrackMetadata, result: SourceResult) -> bool {
+    if track.duration_ms is .Some(expected_ms) && result.duration_ms is .Some(actual_ms) {
+        let expected_s: f64 = expected_ms.to_f64() / 1000.0
+        let actual_s: f64 = actual_ms.to_f64() / 1000.0
+        let shorter: bool = actual_s < expected_s * 0.8 && expected_s - actual_s >= 20.0
+        let longer: bool = actual_s > expected_s * 1.3 && actual_s - expected_s >= 45.0
+        if shorter || longer {
+            return false
+        }
+    }
+    if result.isrc_match {
+        return true
+    }
+    if track.title.len() > 0u64 && result.title.len() > 0u64 {
+        if antra.catalog.version_mismatch(track.title, result.title) {
+            return false
+        }
+    }
+    if result.artist.len() > 0u64 && antra.catalog.is_tribute_artist(result.artist, track.artists) {
+        return false
+    }
+    true
+}
+
+priv fn accepts_immediately(
+    track: antra.catalog.TrackMetadata,
+    adapter: SourceAdapter,
+    result: SourceResult,
+    raw_format: str,
+) -> bool {
+    if !passes_identity_gate(track, result) {
+        return false
+    }
+    let lossless_only: bool = is_lossless_only_format(raw_format)
+    if lossless_only && !result.is_lossless {
+        return false
+    }
+    if result.isrc_match {
+        return true
+    }
+    if result.is_lossless {
+        return result.similarity_score >= LOSSLESS_ACCEPT_THRESHOLD
+    }
+    if adapter.name == "youtube" {
+        return result.similarity_score >= YOUTUBE_ACCEPT_THRESHOLD
+    }
+    result.similarity_score >= LOSSY_ACCEPT_THRESHOLD
+}
+
+priv fn candidate_better(
+    candidate: SourceResult,
+    adapter: SourceAdapter,
+    current: SourceResult,
+    current_adapter: SourceAdapter,
+) -> bool {
+    if candidate.similarity_score != current.similarity_score {
+        return candidate.similarity_score > current.similarity_score
+    }
+    if candidate.isrc_match != current.isrc_match {
+        return candidate.isrc_match
+    }
+    effective_priority(adapter, "source") < effective_priority(current_adapter, "source")
+}
+
+pub fn resolve_track(
+    track: antra.catalog.TrackMetadata,
+    adapters: Vec<SourceAdapter>,
+    mut state: ResolverState,
+    now_s: u64,
+    raw_format: str,
+) -> Option<ResolvedMatch> needs { SourceSearch } {
+    let order: Vec<SourceAdapter> = build_resolve_order(adapters, mut state, now_s, raw_format)
+    let lossless_only: bool = is_lossless_only_format(raw_format)
+    let had_best: bool = false
+    let best_adapter: SourceAdapter = source_adapter("", 0i64)
+    let best_result: SourceResult = SourceResult {}
+    for adapter in order {
+        match SourceSearch.search(adapter, track) {
+            .RateLimited => {
+                mark_rate_limited(mut state, adapter.name, now_s)
+            },
+            .Empty => (),
+            .Found { result } => {
+                if !passes_identity_gate(track, result) {
+                    continue
+                }
+                if lossless_only && !result.is_lossless {
+                    continue
+                }
+                if accepts_immediately(track, adapter, result, raw_format) {
+                    return .Some(ResolvedMatch {
+                        adapter: adapter.clone(),
+                        result: result.clone(),
+                        track: track.clone(),
+                    })
+                }
+                if !had_best || candidate_better(result, adapter, best_result, best_adapter) {
+                    best_result = result.clone()
+                    best_adapter = adapter.clone()
+                    had_best = true
+                }
+            },
+        }
+    }
+    if !had_best {
+        return .None
+    }
+    if !passes_identity_gate(track, best_result) {
+        return .None
+    }
+    if !best_result.isrc_match && best_result.similarity_score < FALLBACK_FLOOR {
+        return .None
+    }
+    .Some(ResolvedMatch {
+        adapter: best_adapter,
+        result: best_result,
+        track: track.clone(),
+    })
+}
+
+// ── P63 Tests ────────────────────────────────────────────────────────────────
+
+priv enum StubReplySpec {
+    Found { result: SourceResult }
+    RateLimited
+    Empty
+}
+
+priv struct SourceSearchStubState {
+    calls: Vec<str> = Vec.new()
+    replies: Vec<StubReplySpec> = Vec.new()
+    cursor: u64 = 0u64
+}
+
+pub shareable service SourceSearchStubCtrl {
+    fn found(result: SourceResult);
+    fn rate_limited();
+    fn empty();
+    fn call_count() -> u64;
+    fn call_at(idx: u64) -> str;
+}
+
+priv layer StubSourceSearch: SourceSearch, SourceSearchStubCtrl {
+    let state: std.sync.Shared<std.sync.Mutex<SourceSearchStubState>> =
+        std.sync.Shared.new_mutex<SourceSearchStubState>(SourceSearchStubState {})
+    fn search(adapter: SourceAdapter, track: antra.catalog.TrackMetadata) -> SearchReply {
+        let _ = track
+        let outcome: StubReplySpec = std.sync.Shared.with_mutex<SourceSearchStubState, StubReplySpec>(
+            state,
+            |mut st: SourceSearchStubState| -> StubReplySpec {
+                st.calls.push(adapter.name.clone())
+                if st.cursor < st.replies.len() {
+                    let next: StubReplySpec = st.replies[st.cursor].clone()
+                    st.cursor += 1u64
+                    next
+                } else {
+                    StubReplySpec.Empty
+                }
+            },
+        )
+        match outcome {
+            StubReplySpec.Found { result } => SearchReply.Found { result },
+            StubReplySpec.RateLimited => SearchReply.RateLimited,
+            StubReplySpec.Empty => SearchReply.Empty,
+        }
+    }
+    fn found(result: SourceResult) {
+        std.sync.Shared.with_mutex<SourceSearchStubState, ()>(state, |mut st: SourceSearchStubState| {
+            st.replies.push(StubReplySpec.Found { result: result.clone() })
+        })
+    }
+    fn rate_limited() {
+        std.sync.Shared.with_mutex<SourceSearchStubState, ()>(state, |mut st: SourceSearchStubState| {
+            st.replies.push(StubReplySpec.RateLimited)
+        })
+    }
+    fn empty() {
+        std.sync.Shared.with_mutex<SourceSearchStubState, ()>(state, |mut st: SourceSearchStubState| {
+            st.replies.push(StubReplySpec.Empty)
+        })
+    }
+    fn call_count() -> u64 {
+        std.sync.Shared.with_mutex<SourceSearchStubState, u64>(state, |mut st: SourceSearchStubState| -> u64 {
+            st.calls.len()
+        })
+    }
+    fn call_at(idx: u64) -> str {
+        std.sync.Shared.with_mutex<SourceSearchStubState, str>(state, |mut st: SourceSearchStubState| -> str {
+            st.calls[idx].clone()
+        })
+    }
+}
+
+priv fn p63_track() -> antra.catalog.TrackMetadata {
+    let artists: Vec<str> = Vec.new()
+    artists.push("Queen")
+    antra.catalog.TrackMetadata {
+        title: "Bohemian Rhapsody",
+        artists,
+        artist_string: "Queen",
+        album: "A Night At The Opera",
+        duration_ms: .Some(355000i64),
+        artwork_url: .None,
+        isrc: .Some("GBUM71029604"),
+        source: "apple",
+        url: "https://music.apple.com/us/song/bohemian-rhapsody/6781024437",
+        match_score: 1.0,
+    }
+}
+
+priv fn p63_result(title: str, artist: str, score: f64) -> SourceResult {
+    SourceResult {
+        source: "qobuz_mirror",
+        stream_id: "stream-1",
+        title: title.clone(),
+        artist: artist.clone(),
+        audio_format: "flac",
+        is_lossless: true,
+        similarity_score: score,
+    }
+}
+
+test "source adapter registry matches resolver priority tiers" {
+    let adapters: Vec<SourceAdapter> = default_source_adapters()
+    assert adapters.len() == 13u64
+    assert (find_source_adapter(adapters, "tidal_mirror") ?? source_adapter("", 0i64)).priority == 1i64
+    assert (find_source_adapter(adapters, "qobuz_mirror") ?? source_adapter("", 0i64)).priority == 1i64
+    assert (find_source_adapter(adapters, "tidal") ?? source_adapter("", 0i64)).priority == 1i64
+    assert (find_source_adapter(adapters, "apple") ?? source_adapter("", 0i64)).priority == 2i64
+    assert (find_source_adapter(adapters, "amazon") ?? source_adapter("", 0i64)).priority == 2i64
+    assert (find_source_adapter(adapters, "hifi") ?? source_adapter("", 0i64)).priority == 2i64
+    assert (find_source_adapter(adapters, "deezer_mirror") ?? source_adapter("", 0i64)).priority == 3i64
+    assert (find_source_adapter(adapters, "soulseek") ?? source_adapter("", 0i64)).priority == 3i64
+    assert (find_source_adapter(adapters, "jiosaavn") ?? source_adapter("", 0i64)).priority == 4i64
+    assert (find_source_adapter(adapters, "netease") ?? source_adapter("", 0i64)).priority == 4i64
+    assert (find_source_adapter(adapters, "youtube") ?? source_adapter("", 0i64)).priority == 5i64
+    assert (find_source_adapter(adapters, "qobuz") ?? source_adapter("", 0i64)).priority == 10i64
+    assert (find_source_adapter(adapters, "deezer") ?? source_adapter("", 0i64)).priority == 25i64
+    let apple: SourceAdapter = find_source_adapter(adapters, "apple") ?? source_adapter("", 0i64)
+    assert effective_priority(apple, "alac") == 0i64
+    assert effective_priority(apple, "alac-24") == 0i64
+    assert effective_priority(apple, "source") == 2i64
+    assert find_source_adapter(adapters, "missing") is .None
+}
+
+test "resolve order groups priority tiers and rotates within each tier" {
+    let adapters: Vec<SourceAdapter> = Vec.new()
+    adapters.push(source_adapter("beta", 2i64))
+    adapters.push(source_adapter("alpha", 2i64))
+    adapters.push(source_adapter("first", 1i64))
+    adapters.push(source_adapter("last", 3i64))
+    let state: ResolverState = new_state()
+    let first: Vec<SourceAdapter> = build_resolve_order(adapters, mut state, 100u64, "source")
+    assert first.len() == 4u64
+    assert first[0u64].name == "first"
+    assert first[1u64].name == "alpha"
+    assert first[2u64].name == "beta"
+    assert first[3u64].name == "last"
+    let second: Vec<SourceAdapter> = build_resolve_order(adapters, mut state, 100u64, "source")
+    assert second[0u64].name == "first"
+    assert second[1u64].name == "beta"
+    assert second[2u64].name == "alpha"
+    assert second[3u64].name == "last"
+    let third: Vec<SourceAdapter> = build_resolve_order(adapters, mut state, 100u64, "source")
+    assert third[1u64].name == "alpha"
+}
+
+test "waterfall returns first acceptable tier result and skips low-confidence covers remixes" {
+    let adapters: Vec<SourceAdapter> = Vec.new()
+    adapters.push(source_adapter("tidal_mirror", 1i64))
+    adapters.push(source_adapter("qobuz_mirror", 2i64))
+    let track: antra.catalog.TrackMetadata = p63_track()
+
+    provide { StubSourceSearch } {
+        let state: ResolverState = new_state()
+        let cover_score: f64 = antra.catalog.score_similarity(
+            track.title, track.artists, "Bohemian Rhapsody (Cover)", "Some Cover Band")
+        SourceSearchStubCtrl.found(p63_result("Bohemian Rhapsody (Cover)", "Some Cover Band", cover_score))
+        SourceSearchStubCtrl.found(p63_result("Bohemian Rhapsody", "Queen", 0.92))
+        let matched: Option<ResolvedMatch> = resolve_track(track, adapters, mut state, 100u64, "source")
+        match matched {
+            .Some(found) => {
+                assert found.adapter.name == "qobuz_mirror"
+                assert found.result.similarity_score == 0.92
+            },
+            .None => assert false,
+        }
+        assert SourceSearchStubCtrl.call_count() == 2u64
+        assert SourceSearchStubCtrl.call_at(0u64) == "tidal_mirror"
+        assert SourceSearchStubCtrl.call_at(1u64) == "qobuz_mirror"
+    }
+
+    provide { StubSourceSearch } {
+        let state: ResolverState = new_state()
+        let remix_score: f64 = antra.catalog.score_similarity(
+            track.title, track.artists, "Bohemian Rhapsody (Remix)", "Queen")
+        SourceSearchStubCtrl.found(p63_result("Bohemian Rhapsody (Remix)", "Queen", remix_score))
+        SourceSearchStubCtrl.found(p63_result("Completely Different", "Other Artist", 0.40))
+        let rejected: Option<ResolvedMatch> = resolve_track(track, adapters, mut state, 100u64, "source")
+        assert rejected is .None
+        assert SourceSearchStubCtrl.call_count() == 2u64
+    }
+
+    provide { StubSourceSearch } {
+        let state: ResolverState = new_state()
+        SourceSearchStubCtrl.found(p63_result("Wrong Song", "Wrong Artist", 0.40))
+        let below_floor: Option<ResolvedMatch> = resolve_track(track, adapters, mut state, 100u64, "source")
+        assert below_floor is .None
+    }
+
+    provide { StubSourceSearch } {
+        let state: ResolverState = new_state()
+        SourceSearchStubCtrl.found(p63_result("Slightly Different", "Queen", 0.60))
+        let at_floor: Option<ResolvedMatch> = resolve_track(track, adapters, mut state, 100u64, "source")
+        match at_floor {
+            .Some(found) => {
+                assert found.adapter.name == "tidal_mirror"
+                assert found.result.similarity_score == 0.60
+            },
+            .None => assert false,
+        }
+    }
+}
+
+test "429 cooldown deprioritizes adapter globally for 30 seconds and recovers" {
+    let adapters: Vec<SourceAdapter> = Vec.new()
+    adapters.push(source_adapter("alpha", 1i64))
+    adapters.push(source_adapter("beta", 1i64))
+    adapters.push(source_adapter("gamma", 2i64))
+    let track: antra.catalog.TrackMetadata = p63_track()
+
+    provide { StubSourceSearch } {
+        let state: ResolverState = new_state()
+        SourceSearchStubCtrl.rate_limited()
+        SourceSearchStubCtrl.found(p63_result("Bohemian Rhapsody", "Queen", 0.90))
+        let first: Option<ResolvedMatch> = resolve_track(track, adapters, mut state, 100u64, "source")
+        match first {
+            .Some(found) => assert found.adapter.name == "beta",
+            .None => assert false,
+        }
+        assert SourceSearchStubCtrl.call_at(0u64) == "alpha"
+        assert SourceSearchStubCtrl.call_at(1u64) == "beta"
+        assert adapter_rate_limited(state, "alpha", 129u64)
+        assert !adapter_rate_limited(state, "alpha", 130u64)
+
+        SourceSearchStubCtrl.empty()
+        SourceSearchStubCtrl.empty()
+        SourceSearchStubCtrl.empty()
+        let second: Option<ResolvedMatch> = resolve_track(track, adapters, mut state, 101u64, "source")
+        assert second is .None
+        // Normal tier adapters run first, then cooling adapters at the very end.
+        assert SourceSearchStubCtrl.call_at(2u64) == "beta"
+        assert SourceSearchStubCtrl.call_at(3u64) == "gamma"
+        assert SourceSearchStubCtrl.call_at(4u64) == "alpha"
+
+        SourceSearchStubCtrl.empty()
+        SourceSearchStubCtrl.found(p63_result("Bohemian Rhapsody", "Queen", 0.88))
+        let recovered: Option<ResolvedMatch> = resolve_track(track, adapters, mut state, 130u64, "source")
+        match recovered {
+            .Some(found) => assert found.adapter.name == "alpha",
+            .None => assert false,
+        }
+        assert SourceSearchStubCtrl.call_at(5u64) == "beta"
+        assert SourceSearchStubCtrl.call_at(6u64) == "alpha"
+        assert !adapter_rate_limited(state, "alpha", 130u64)
+
+        let state2: ResolverState = new_state()
+        mark_rate_limited(mut state2, "alpha", 200u64)
+        assert adapter_rate_limited(state2, "alpha", 229u64)
+        assert !adapter_rate_limited(state2, "alpha", 230u64)
+        assert !adapter_rate_limited(state2, "beta", 229u64)
+    }
+}
+
+test "can_stream_source matches exact streaming format matrix" {
+    let apple_ok: [str; 5] = ["source", "alac", "m4a", "aac", " ALAC "]
+    for fmt in apple_ok {
+        assert can_stream_source("apple", fmt)
+    }
+    let apple_bad: [str; 6] = ["flac", "lossless", "mp3", "alac-16", "alac-24", "wav"]
+    for fmt in apple_bad {
+        assert !can_stream_source("apple", fmt)
+    }
+    let qobuz_ok: [str; 4] = ["source", "flac", "lossless", "lossless-24"]
+    for fmt in qobuz_ok {
+        assert can_stream_source("qobuz_mirror", fmt)
+    }
+    let qobuz_bad: [str; 7] = ["lossless-16", "alac", "m4a", "aac", "mp3", "alac-24", "wav"]
+    for fmt in qobuz_bad {
+        assert !can_stream_source("qobuz_mirror", fmt)
+    }
+    let tidal_ok: [str; 7] = ["source", "flac", "lossless", "lossless-16", "lossless-24", "m4a", "aac"]
+    for fmt in tidal_ok {
+        assert can_stream_source("tidal_mirror", fmt)
+    }
+    let tidal_bad: [str; 4] = ["alac", "mp3", "alac-16", "alac-24"]
+    for fmt in tidal_bad {
+        assert !can_stream_source("tidal_mirror", fmt)
+    }
+    let rejected_sources: [str; 8] = [
+        "deezer", "deezer_mirror", "amazon", "tidal", "qobuz", "hifi", "jiosaavn", "apple_direct",
+    ]
+    for source in rejected_sources {
+        assert !can_stream_source(source, "source")
+        assert !can_stream_source(source, "flac")
+        assert !can_stream_source(source, "alac")
+        assert !can_stream_source(source, "mp3")
+    }
+    assert can_stream_source("apple", "")
+    assert can_stream_source("tidal_mirror", " AAC ")
+    assert !can_stream_source("apple", "mp3")
+    assert !can_stream_source("tidal_mirror", "mp3")
+}
