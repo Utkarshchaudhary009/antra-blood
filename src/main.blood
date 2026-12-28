@@ -394,7 +394,7 @@ priv fn parse_download_args(args: Vec<str>) -> Result<DownloadOptions, str> {
                 if i + 1u64 >= args.len() {
                     return Result.Err { error: "${arg} requires a path" }
                 }
-                opts.output = .Some(args[i + 1u64].clone())
+                opts.output = .Some(args[i + 1u64].trim().clone())
                 i += 2u64
                 continue
             }
@@ -672,12 +672,11 @@ priv fn metadata_command(args: Vec<str>) -> u8 needs { std.sys.Env, std.sys.Stdi
 }
 
 priv fn mirror_env_name(source: str) -> str {
-    if source == "apple" {
-        "APPLE_MIRROR_URL"
-    } else if source == "qobuz_mirror" {
-        "QOBUZ_MIRROR_URL"
-    } else {
-        "TIDAL_MIRROR_URL"
+    match source {
+        "apple" => "APPLE_MIRROR_URL",
+        "qobuz_mirror" => "QOBUZ_MIRROR_URL",
+        "tidal_mirror" => "TIDAL_MIRROR_URL",
+        _ => "",
     }
 }
 
@@ -792,6 +791,32 @@ priv fn download_table(
     out.push(table_cell(path))
     out.push("\n")
     out
+}
+
+priv fn write_new_file_exclusive(path: str, bytes: Vec<u8>) -> Result<(), str> needs { std.sys.Fs } {
+    let fd: std.os.Fd = try {
+        std.sys.Fs.open(path, .CreateNew)?
+    } catch {
+        std.sys.IoError { kind: .Exists, .. } => return Result.Err { error: "exists" },
+        std.sys.IoError { .. } => return Result.Err { error: "write" },
+    }
+    let wrote: bool = try {
+        std.sys.Fs.write_all(fd, bytes.view_of())?
+        true
+    } catch {
+        std.sys.IoError { .. } => false,
+    }
+    std.sys.Fs.close_quiet(move fd)
+    if !wrote {
+        let _: Result<(), std.sys.IoError> = try {
+            std.sys.Fs.remove(path)?
+            .Ok(())
+        } catch {
+            err => .Err { error: err },
+        }
+        return Result.Err { error: "write" }
+    }
+    Result.Ok { value: () }
 }
 
 priv fn download_command(args: Vec<str>) -> u8 needs { std.sys.Env, std.sys.Stdio, std.sys.Clock, std.sys.Fs, antra.upstream.UpstreamHttp } {
@@ -926,30 +951,18 @@ priv fn download_command(args: Vec<str>) -> u8 needs { std.sys.Env, std.sys.Stdi
         return cli_error("upstream stream returned HTTP ${std.text.show(upstream.status)}", 1u8)
     }
     let bytes: Vec<u8> = upstream.body.clone()
-    let exists_now: Option<bool> = try {
-        .Some(std.sys.Fs.exists(output_path.clone())?)
-    } catch {
-        std.sys.IoError { .. } => .None,
-    }
-    match exists_now {
-        .Some(present) => {
-            if present {
-                return cli_usage_error("output path already exists; refusing to overwrite", download_usage())
-            }
-        },
-        .None => return cli_error("failed to access output path", 1u8),
-    }
     if !ensure_parent_directory(output_path) {
         return cli_error("failed to create output directory", 1u8)
     }
-    let write_ok: bool = try {
-        std.sys.Fs.write_atomic(output_path.clone(), bytes.view_of())?
-        true
-    } catch {
-        std.sys.IoError { .. } => false,
-    }
-    if !write_ok {
-        return cli_error("failed to write downloaded audio", 1u8)
+    let write_result: Result<(), str> = write_new_file_exclusive(output_path, bytes)
+    match write_result {
+        .Ok { .. } => (),
+        .Err { error } => {
+            if error == "exists" {
+                return cli_usage_error("output path already exists; refusing to overwrite", download_usage())
+            }
+            return cli_error("failed to write downloaded audio", 1u8)
+        },
     }
     let byte_count: u64 = bytes.len()
     let output: str = ""
@@ -1338,7 +1351,7 @@ test "cli download writes atomically with safe headers and rejects unsafe output
         table_args.push("--format")
         table_args.push("aac")
         table_args.push("-o")
-        table_args.push("/downloads/out2.m4a")
+        table_args.push(" /downloads/out2.m4a ")
         table_args.push(P65_APPLE_URL.clone())
         p65_stub_json(200u16, P65_APPLE_LOOKUP_FIXTURE)
         p65_stub_json(200u16, P65_APPLE_MIRROR_SEARCH_FIXTURE)
