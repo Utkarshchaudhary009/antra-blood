@@ -24,6 +24,9 @@ pub struct Settings {
     pub ollama_model: str
     pub ollama_timeout_seconds: i64
     pub artwork_hosts: Vec<str>
+    pub spotify_client_id: str
+    pub spotify_client_secret: str
+    pub spotify_market: str
 }
 
 priv fn env_bool(name: str, fallback: bool) -> bool needs { std.sys.Env } {
@@ -181,6 +184,9 @@ pub fn load() -> Settings needs { std.sys.Env } {
         ollama_model: env_trimmed_or("OLLAMA_MODEL", "qwen3.5:0.8b-mlx"),
         ollama_timeout_seconds: env_positive_int("OLLAMA_TIMEOUT", 120i64),
         artwork_hosts: env_list("ANTRA_API_ARTWORK_HOSTS", default_artwork_hosts()),
+        spotify_client_id: env_trimmed("SPOTIFY_CLIENT_ID", ""),
+        spotify_client_secret: env_trimmed("SPOTIFY_CLIENT_SECRET", ""),
+        spotify_market: env_trimmed_or("SPOTIFY_MARKET", "US"),
     }
 }
 
@@ -241,6 +247,9 @@ test "defaults match the reference contract" {
         assert s.artwork_hosts[6u64] == "tidal.com"
         assert s.artwork_hosts[7u64] == "amazon.com"
         assert s.artwork_hosts[8u64] == "media-amazon.com"
+        assert s.spotify_client_id.len() == 0u64
+        assert s.spotify_client_secret.len() == 0u64
+        assert s.spotify_market == "US"
     }
 }
 
@@ -331,6 +340,25 @@ test "positive ints reject zero and negatives" {
     }
 }
 
+test "spotify settings trim env values and default market" {
+    provide { std.sys.Env.Test } {
+        std.sys.Env.Test.set("SPOTIFY_CLIENT_ID", " client-id ")
+        std.sys.Env.Test.set("SPOTIFY_CLIENT_SECRET", " client-secret ")
+        std.sys.Env.Test.set("SPOTIFY_MARKET", " IN ")
+        let s: Settings = load()
+        assert s.spotify_client_id == "client-id"
+        assert s.spotify_client_secret == "client-secret"
+        assert s.spotify_market == "IN"
+        std.sys.Env.Test.set("SPOTIFY_MARKET", "   ")
+        assert load().spotify_market == "US"
+        std.sys.Env.Test.set("SPOTIFY_CLIENT_ID", "   ")
+        std.sys.Env.Test.set("SPOTIFY_CLIENT_SECRET", "")
+        let cleared: Settings = load()
+        assert cleared.spotify_client_id.len() == 0u64
+        assert cleared.spotify_client_secret.len() == 0u64
+    }
+}
+
 test "comma lists trim items and drop empties" {
     provide { std.sys.Env.Test } {
         std.sys.Env.Test.set("ANTRA_API_CORS_ORIGINS", " https://a.test , https://b.test ,, ")
@@ -388,12 +416,17 @@ test "config snapshot has exact non-secret fields and no credentials" {
         std.sys.Env.Test.set("OPENCODE_SERVER_USERNAME", "USERNAME_SENTINEL_1d3e")
         std.sys.Env.Test.set("GITHUB_TOKEN", "TOKEN_SENTINEL_8c1f")
         std.sys.Env.Test.set("API_COOKIE", "COOKIE_SENTINEL_6a90")
+        std.sys.Env.Test.set("SPOTIFY_CLIENT_ID", "SPOTIFY_ID_SENTINEL_2f7b")
+        std.sys.Env.Test.set("SPOTIFY_CLIENT_SECRET", "SPOTIFY_SECRET_SENTINEL_5e1c")
+        std.sys.Env.Test.set("SPOTIFY_MARKET", " IN ")
         let body: str = snapshot_json(load())
         assert !body.contains("PASSWORD_SENTINEL_9f2a")
         assert !body.contains("OLLAMA_KEY_SENTINEL_4b7c")
         assert !body.contains("USERNAME_SENTINEL_1d3e")
         assert !body.contains("TOKEN_SENTINEL_8c1f")
         assert !body.contains("COOKIE_SENTINEL_6a90")
+        assert !body.contains("SPOTIFY_ID_SENTINEL_2f7b")
+        assert !body.contains("SPOTIFY_SECRET_SENTINEL_5e1c")
         let parsed: std.json.Value = std.json.Value.parse(body)?
         match parsed {
             .Object { keys, values } => {

@@ -1396,38 +1396,47 @@ priv fn catalog_search_response(
 
 priv fn handle_search(
     req: http.Request,
+    settings: antra.config.Settings,
+    spotify_cache: antra.catalog.SpotifyTokenCache,
     request_id: str,
-) -> http.Response needs { antra.upstream.UpstreamHttp } {
+) -> http.Response needs { antra.upstream.UpstreamHttp, std.sys.Clock } {
     let parsed: SearchRequest = try {
         parse_search_request(req)?
     } catch {
         error => return error_response_with_id(error, request_id),
     }
-    let results: Vec<antra.catalog.CatalogItem> = try {
-        antra.catalog.search_catalog(
+    let now_ns: u64 = std.sys.Clock.now()
+    let outcome: antra.catalog.CatalogSearchOutcome = try {
+        antra.catalog.search_catalog_outcome(
             parsed.query,
             parsed.kind,
             parsed.source,
             parsed.limit,
+            settings,
+            spotify_cache,
+            now_ns,
         )?
     } catch {
         error => return error_response_with_id(error, request_id),
     }
+    let antra.catalog.CatalogSearchOutcome { source, items } = outcome
     http.Response.json(
         200u16,
         catalog_search_response(
             parsed.query,
             .Some(parsed.kind),
-            parsed.source,
-            move results,
+            source,
+            items,
         ),
     )
 }
 
 priv fn handle_artists_search(
     req: http.Request,
+    settings: antra.config.Settings,
+    spotify_cache: antra.catalog.SpotifyTokenCache,
     request_id: str,
-) -> http.Response needs { antra.upstream.UpstreamHttp } {
+) -> http.Response needs { antra.upstream.UpstreamHttp, std.sys.Clock } {
     let query: str = try {
         required_query_trimmed(req, "q", "q is required")?
     } catch {
@@ -1438,14 +1447,23 @@ priv fn handle_artists_search(
     } catch {
         error => return error_response_with_id(error, request_id),
     }
-    let results: Vec<antra.catalog.CatalogItem> = try {
-        antra.catalog.search_artists(query, source, 8u64)?
+    let now_ns: u64 = std.sys.Clock.now()
+    let outcome: antra.catalog.CatalogSearchOutcome = try {
+        antra.catalog.search_artists_outcome(
+            query,
+            source,
+            8u64,
+            settings,
+            spotify_cache,
+            now_ns,
+        )?
     } catch {
         error => return error_response_with_id(error, request_id),
     }
+    let antra.catalog.CatalogSearchOutcome { source: resolved_source, items } = outcome
     http.Response.json(
         200u16,
-        catalog_search_response(query, .None, source, move results),
+        catalog_search_response(query, .None, resolved_source, items),
     )
 }
 
@@ -1579,6 +1597,8 @@ layer AntraApp: http.App needs { std.sys.Env, std.sys.Clock, std.sys.Fs, antra.u
         std.sync.Shared.new_mutex<RateLimiter>(rate_limiter_new(120i64))
     let jobs: antra.jobs.JobManager = antra.jobs.manager_from_env()
     defer antra.jobs.release_manager(move jobs)
+    let spotify_cache: antra.catalog.SpotifyTokenCache = antra.catalog.new_spotify_token_cache()
+    defer antra.catalog.release_spotify_token_cache(move spotify_cache)
 
     fn routes(mut b: http.RouterBuilder) fails { http.RouteConflict } {
         b.add(.Get, "/", 1u32)?
@@ -1670,8 +1690,8 @@ layer AntraApp: http.App needs { std.sys.Env, std.sys.Clock, std.sys.Fs, antra.u
             19u32 => handle_file_analyze(req, request_id),
             20u32 => handle_file_lyrics(req, request_id),
             21u32 => handle_file_tag(req, settings, request_id),
-            22u32 => handle_search(req, request_id),
-            23u32 => handle_artists_search(req, request_id),
+            22u32 => handle_search(req, settings, spotify_cache, request_id),
+            23u32 => handle_artists_search(req, settings, spotify_cache, request_id),
             24u32 => feature_unavailable_response(request_id, "discography"),
             25u32 | 26u32 => feature_unavailable_response(request_id, "discovery"),
             27u32 => handle_track_metadata(req, request_id),
@@ -3052,6 +3072,8 @@ test "metadata and availability stubs respect rate limits and echo request ids" 
 const SONG_SEARCH_FIXTURE: str = "{\"resultCount\":2,\"results\":[{\"trackId\":111,\"trackName\":\"Bohemian Like You\",\"artistName\":\"The Dandy Warhols\",\"collectionName\":\"Thirteen Tales\",\"trackViewUrl\":\"https://music.apple.com/us/album/x/1?i=111&uo=4\",\"artworkUrl100\":null,\"trackTimeMillis\":260000,\"trackExplicitness\":\"explicit\",\"releaseDate\":\"2000-07-13T12:00:00Z\"},{\"trackId\":6781024437,\"trackName\":\"Bohemian Rhapsody\",\"artistName\":\"Queen\",\"collectionName\":\"A Night At The Opera\",\"trackViewUrl\":\"https://music.apple.com/us/album/bohemian-rhapsody/6781024026?i=6781024437&uo=4\",\"artworkUrl100\":\"https://is1-ssl.mzstatic.com/image/thumb/a/b/c.jpg/100x100bb.jpg\",\"trackTimeMillis\":355155,\"trackExplicitness\":\"notExplicit\",\"releaseDate\":\"1975-10-31T12:00:00Z\"}]}"
 const ALBUM_SEARCH_FIXTURE: str = "{\"resultCount\":1,\"results\":[{\"collectionId\":6781023399,\"collectionName\":\"A Night At The Opera\",\"artistName\":\"Queen\",\"collectionViewUrl\":\"https://music.apple.com/us/album/a-night-at-the-opera/6781023399?uo=4\",\"artworkUrl100\":\"https://is1-ssl.mzstatic.com/image/thumb/d/e/f.jpg/100x100bb.jpg\",\"trackCount\":12,\"collectionExplicitness\":\"notExplicit\",\"releaseDate\":\"1975-11-21T08:00:00Z\"}]}"
 const ARTIST_SEARCH_FIXTURE: str = "{\"resultCount\":1,\"results\":[{\"artistId\":3296287,\"artistName\":\"Queen\",\"primaryGenreName\":\"Rock\"}]}"
+const SPOTIFY_SONG_FIXTURE: str = "{\"tracks\":{\"items\":[{\"id\":\"track-lower\",\"name\":\"Bohemian Like You\",\"artists\":[{\"name\":\"The Dandy Warhols\"}],\"album\":{\"name\":\"Thirteen Tales\",\"release_date\":\"2000-07-13\",\"images\":[]},\"duration_ms\":260000,\"explicit\":true,\"external_urls\":{\"spotify\":\"https://open.spotify.com/track/track-lower\"}},{\"id\":\"track-bohemian\",\"name\":\"Bohemian Rhapsody\",\"artists\":[{\"name\":\"Queen\"}],\"album\":{\"name\":\"A Night At The Opera (Deluxe Edition)\",\"release_date\":\"1975-10-31\",\"images\":[{\"url\":\"https://i.scdn.co/image/ab67616d0000b273a.jpg\"}]},\"duration_ms\":355155,\"explicit\":false,\"external_urls\":{\"spotify\":\"https://open.spotify.com/track/track-bohemian\"}}]}}"
+const SPOTIFY_ARTIST_FIXTURE: str = "{\"artists\":{\"items\":[{\"id\":\"artist-qotsa\",\"name\":\"Queens of the Stone Age\",\"images\":[{\"url\":\"https://i.scdn.co/image/qotsa.jpg\"}]},{\"id\":\"artist-queen\",\"name\":\"Queen\",\"images\":[],\"external_urls\":{\"spotify\":\"https://open.spotify.com/artist/artist-queen\"}}]}}"
 
 test "search routes decode apple rows and report sources including spotify fallback" {
     provide { std.sys.Env.Test, std.sys.Clock.Fixed, std.sys.MemFs, antra.upstream.StubUpstreamHttp, AntraApp } {
@@ -3177,6 +3199,124 @@ test "search routes return empty results and map malformed upstream responses to
         assert bad_row.status == 502u16
         assert_error_headers(bad_row, "p60-bad-row")
         assert response_text(bad_row) == "{\"error\":{\"code\":\"upstream_error\",\"message\":\"upstream catalog result must be a JSON object\",\"details\":null},\"request_id\":\"p60-bad-row\"}"
+    }
+}
+
+test "search routes use spotify oauth when configured and keep secrets out of responses" {
+    provide { std.sys.Env.Test, std.sys.Clock.Fixed, std.sys.MemFs, antra.upstream.StubUpstreamHttp, AntraApp } {
+        std.sys.Env.Test.set("ANTRA_ENGINE_PATH", "/missing-engine")
+        std.sys.Env.Test.set("ANTRA_API_RATE_LIMIT", "500")
+        std.sys.Env.Test.set("SPOTIFY_CLIENT_ID", "SPOTIFY_ID_SENTINEL_p61a")
+        std.sys.Env.Test.set("SPOTIFY_CLIENT_SECRET", "SPOTIFY_SECRET_SENTINEL_p61b")
+        std.sys.Env.Test.set("SPOTIFY_MARKET", "IN")
+
+        let token_body: str = "{\"access_token\":\"tok-route\",\"token_type\":\"Bearer\",\"expires_in\":3600}"
+        stub_upstream_json(200u16, token_body)
+        stub_upstream_json(200u16, SPOTIFY_SONG_FIXTURE)
+        let songs: http.Response = app_call(.Get, "/api/v1/search?q=bohemian%20rhapsody&source=spotify&limit=2", "X-Request-ID: p61-songs\r\n")
+        assert songs.status == 200u16
+        assert_error_headers(songs, "p61-songs")
+        let songs_body: str = response_text(songs)
+        assert songs_body.starts_with("{\"query\":\"bohemian rhapsody\",\"kind\":\"song\",\"source\":\"spotify\",\"count\":2,\"results\":[{\"kind\":\"song\",\"id\":\"track-bohemian\"")
+        assert songs_body.contains("\"url\":\"https://open.spotify.com/track/track-bohemian\"")
+        assert songs_body.contains("\"source\":\"spotify\"")
+        assert !songs_body.contains("SPOTIFY_ID_SENTINEL_p61a")
+        assert !songs_body.contains("SPOTIFY_SECRET_SENTINEL_p61b")
+        assert antra.upstream.UpstreamStubCtrl.call_count() == 2u64
+        let token_call: antra.upstream.UpstreamRequest = antra.upstream.UpstreamStubCtrl.call_at(0u64)
+        assert token_call.method == "POST"
+        assert token_call.url == "https://accounts.spotify.com/api/token"
+        let expected_basic: str = std.enc.base64_str(
+            std.bytes.of_str("SPOTIFY_ID_SENTINEL_p61a:SPOTIFY_SECRET_SENTINEL_p61b"), .Standard,
+        )
+        let auth_header: str = ""
+        for pair in token_call.headers {
+            if pair.0 == "Authorization" {
+                auth_header = pair.1.clone()
+            }
+        }
+        assert auth_header == "Basic ${expected_basic}"
+        assert !auth_header.contains("SPOTIFY_SECRET_SENTINEL_p61b")
+        let search_call: antra.upstream.UpstreamRequest = antra.upstream.UpstreamStubCtrl.call_at(1u64)
+        assert search_call.url == "https://api.spotify.com/v1/search?q=bohemian%20rhapsody&type=track&limit=2&market=IN"
+        let bearer: str = ""
+        for pair in search_call.headers {
+            if pair.0 == "Authorization" {
+                bearer = pair.1.clone()
+            }
+        }
+        assert bearer == "Bearer tok-route"
+
+        stub_upstream_json(200u16, SPOTIFY_SONG_FIXTURE)
+        let cached: http.Response = app_call(.Get, "/api/v1/search?q=bohemian%20rhapsody&source=spotify&limit=2", "X-Request-ID: p61-cached\r\n")
+        assert cached.status == 200u16
+        assert antra.upstream.UpstreamStubCtrl.call_count() == 3u64
+        let cached_call: antra.upstream.UpstreamRequest = antra.upstream.UpstreamStubCtrl.call_at(2u64)
+        assert cached_call.url == "https://api.spotify.com/v1/search?q=bohemian%20rhapsody&type=track&limit=2&market=IN"
+
+        stub_upstream_json(200u16, SPOTIFY_ARTIST_FIXTURE)
+        let artists: http.Response = app_call(.Get, "/api/v1/artists/search?q=queen", "X-Request-ID: p61-artists\r\n")
+        assert artists.status == 200u16
+        let artists_body: str = response_text(artists)
+        assert artists_body.starts_with("{\"query\":\"queen\",\"source\":\"spotify\",\"count\":2,\"results\":[{\"kind\":\"artist\",\"id\":\"artist-queen\"")
+        assert !artists_body.contains("SPOTIFY_SECRET_SENTINEL_p61b")
+        assert antra.upstream.UpstreamStubCtrl.call_count() == 4u64
+        let artist_call: antra.upstream.UpstreamRequest = antra.upstream.UpstreamStubCtrl.call_at(3u64)
+        assert artist_call.url == "https://api.spotify.com/v1/search?q=queen&type=artist&limit=8&market=IN"
+
+        let config: http.Response = app_call(.Get, "/api/v1/system/config", "X-Request-ID: p61-config\r\n")
+        assert config.status == 200u16
+        let config_body: str = response_text(config)
+        assert !config_body.contains("SPOTIFY_ID_SENTINEL_p61a")
+        assert !config_body.contains("SPOTIFY_SECRET_SENTINEL_p61b")
+    }
+}
+
+test "search routes fall back to apple on spotify 401 and 429 with source apple" {
+    provide { std.sys.Env.Test, std.sys.Clock.Fixed, std.sys.MemFs, antra.upstream.StubUpstreamHttp, AntraApp } {
+        std.sys.Env.Test.set("ANTRA_ENGINE_PATH", "/missing-engine")
+        std.sys.Env.Test.set("ANTRA_API_RATE_LIMIT", "500")
+        std.sys.Env.Test.set("SPOTIFY_CLIENT_ID", "SPOTIFY_ID_SENTINEL_p61c")
+        std.sys.Env.Test.set("SPOTIFY_CLIENT_SECRET", "SPOTIFY_SECRET_SENTINEL_p61d")
+
+        let token_body: str = "{\"access_token\":\"tok-fallback\",\"expires_in\":3600}"
+        stub_upstream_json(200u16, token_body)
+        stub_upstream_json(401u16, "{}")
+        stub_upstream_json(200u16, SONG_SEARCH_FIXTURE)
+        let unauthorized: http.Response = app_call(.Get, "/api/v1/search?q=bohemian%20rhapsody&source=spotify", "X-Request-ID: p61-401\r\n")
+        assert unauthorized.status == 200u16
+        assert_error_headers(unauthorized, "p61-401")
+        let unauthorized_body: str = response_text(unauthorized)
+        assert unauthorized_body.starts_with("{\"query\":\"bohemian rhapsody\",\"kind\":\"song\",\"source\":\"apple\",\"count\":2,")
+        assert unauthorized_body.contains("\"source\":\"apple\"")
+        assert !unauthorized_body.contains("SPOTIFY_ID_SENTINEL_p61c")
+        assert !unauthorized_body.contains("SPOTIFY_SECRET_SENTINEL_p61d")
+        assert antra.upstream.UpstreamStubCtrl.call_count() == 3u64
+        let first_token: antra.upstream.UpstreamRequest = antra.upstream.UpstreamStubCtrl.call_at(0u64)
+        assert first_token.url == "https://accounts.spotify.com/api/token"
+        let first_api: antra.upstream.UpstreamRequest = antra.upstream.UpstreamStubCtrl.call_at(1u64)
+        assert first_api.url.starts_with("https://api.spotify.com/v1/search?")
+        let first_apple: antra.upstream.UpstreamRequest = antra.upstream.UpstreamStubCtrl.call_at(2u64)
+        assert first_apple.url.starts_with("https://itunes.apple.com/search?term=bohemian%20rhapsody")
+
+        stub_upstream_json(200u16, token_body)
+        stub_upstream_json(429u16, "{}")
+        stub_upstream_json(200u16, SONG_SEARCH_FIXTURE)
+        let throttled: http.Response = app_call(.Get, "/api/v1/search?q=bohemian%20rhapsody&source=spotify", "X-Request-ID: p61-429\r\n")
+        assert throttled.status == 200u16
+        assert_error_headers(throttled, "p61-429")
+        let throttled_body: str = response_text(throttled)
+        assert throttled_body.starts_with("{\"query\":\"bohemian rhapsody\",\"kind\":\"song\",\"source\":\"apple\",\"count\":2,")
+        assert throttled_body.contains("\"source\":\"apple\"")
+        assert !throttled_body.contains("SPOTIFY_SECRET_SENTINEL_p61d")
+        assert antra.upstream.UpstreamStubCtrl.call_count() == 6u64
+        let second_token: antra.upstream.UpstreamRequest = antra.upstream.UpstreamStubCtrl.call_at(3u64)
+        assert second_token.method == "POST"
+        assert second_token.url == "https://accounts.spotify.com/api/token"
+        let second_api: antra.upstream.UpstreamRequest = antra.upstream.UpstreamStubCtrl.call_at(4u64)
+        assert second_api.url.starts_with("https://api.spotify.com/v1/search?")
+        let second_apple: antra.upstream.UpstreamRequest = antra.upstream.UpstreamStubCtrl.call_at(5u64)
+        assert second_apple.url.starts_with("https://itunes.apple.com/search?term=bohemian%20rhapsody")
     }
 }
 

@@ -524,7 +524,7 @@ Upstream reference (`anandprtp/antra` @ `88503658` and `afterlife/app/`):
   - Verify: stub-client tests for song/album/artist JSON decoding, empty/malformed upstream JSON
     → 502 `upstream_error`, `limit` bounds (1..100), `match_score` ordering, and `source` reporting.
 
-- [ ] P61: Optional Spotify OAuth catalog search.
+- [x] P61: Optional Spotify OAuth catalog search.
   - Scope: env-gated `SPOTIFY_CLIENT_ID` / `SPOTIFY_CLIENT_SECRET` / `SPOTIFY_MARKET` token cache
     (client-credentials flow; never logged or exposed in `/system/config`), Spotify track/album/
     artist search, and automatic fallback to Apple iTunes when credentials are absent, 401/403, or
