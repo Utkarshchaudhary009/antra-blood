@@ -585,7 +585,7 @@ Upstream reference (`anandprtp/antra` @ `88503658` and `afterlife/app/`):
     source/format and `stream=false` returning truthful 503, and 502/503 when no mirror is
     configured or all fail.
 
-- [ ] P65: CLI commands for search, metadata, and download.
+- [x] P65: CLI commands for search, metadata, and download.
   - Scope: add `antra search <query>`, `antra metadata <url>`, and `antra download <url>`
     subcommands reusing the Blood catalog/resolver modules with clear exit codes, `--source`,
     `--kind`, `--format`, `--limit`, and `-o` output path safety checks. Files: `src/main.blood`,
