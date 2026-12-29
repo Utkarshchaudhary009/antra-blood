@@ -1642,6 +1642,15 @@ priv fn track_has_lyrics(track: antra.catalog.MetadataTrack) -> bool {
     track.lyrics_plain is .Some(_) || track.lyrics_synced is .Some(_)
 }
 
+priv fn track_was_enriched(track: antra.catalog.MetadataTrack) -> bool {
+    track.isrc is .Some(_)
+        || track.genres.len() > 0u64
+        || track.total_tracks is .Some(_)
+        || track.total_discs is .Some(_)
+        || track.label is .Some(_)
+        || track.barcode is .Some(_)
+}
+
 priv fn handle_track_download(
     req: http.Request,
     settings: antra.config.Settings,
@@ -1729,7 +1738,7 @@ priv fn handle_track_download(
             .with_header("X-Antra-Tagged", if outcome.tagged { "true" } else { "false" })
             .with_header("X-Antra-Tag-Failures", std.text.show(outcome.tag_failures.len()))
         if enrich_album_data {
-            response = response.with_header("X-Antra-Enriched", "true")
+            response = response.with_header("X-Antra-Enriched", if track_was_enriched(meta_track) { "true" } else { "false" })
         }
         if fetch_lyrics {
             response = response.with_header("X-Antra-Lyrics", if track_has_lyrics(meta_track) { "found" } else { "none" })
@@ -1867,7 +1876,7 @@ priv fn handle_track_download(
         "inline; filename=\"${target.filename}\"",
     )
     if enrich_album_data {
-        response = response.with_header("X-Antra-Enriched", "true")
+        response = response.with_header("X-Antra-Enriched", if track_was_enriched(stream_meta_track) { "true" } else { "false" })
     }
     if fetch_lyrics {
         response = response.with_header("X-Antra-Lyrics", if track_has_lyrics(stream_meta_track) { "found" } else { "none" })

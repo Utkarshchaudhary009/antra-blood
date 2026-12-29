@@ -2711,8 +2711,12 @@ priv const MAX_SPOTIFY_METADATA_PAGES: u64 = 20u64
 priv const MAX_METADATA_PAGES_CAP: u64 = 100u64
 priv const MAX_METADATA_TRACKS_CAP: u64 = 10_000u64
 priv const MAX_ISRC_CACHE_CAP: u64 = 10_000u64
-priv const MAX_ENRICH_TRACKS: u64 = 25u64
-priv const MAX_LYRICS_ENRICH_TRACKS: u64 = 25u64
+priv const MAX_ENRICH_TRACKS: u64 = 10u64
+priv const MAX_LYRICS_ENRICH_TRACKS: u64 = 10u64
+priv const MAX_APPLE_SERIALIZED_NODES: u64 = 20_000u64
+priv const MAX_EXP_MS_SAFE: i64 = 9_000_000_000_000i64
+priv const MAX_DURATION_SECONDS_SAFE: i64 = 86_400_000i64
+priv const MAX_MB_TRACK_COUNT_SUM: i64 = 1_000_000i64
 priv const MAX_SP_DC_BYTES: u64 = 2048u64
 priv const MAX_APPLE_PLAYLIST_HTML_BYTES: u64 = 4_194_304u64
 priv const DEFAULT_MUSICBRAINZ_UA: str = "Antra/1.0.0 (+https://github.com/Utkarshchaudhary009/antra-blood)"
@@ -2811,6 +2815,33 @@ pub fn isrc_cache_get(cache: IsrcCache, key: str) -> Option<str> {
     )
 }
 
+pub fn configure_isrc_cache(cache: IsrcCache, max_entries: u64) {
+    let cap: u64 = if max_entries == 0u64 {
+        1u64
+    } else if max_entries > MAX_ISRC_CACHE_CAP {
+        MAX_ISRC_CACHE_CAP
+    } else {
+        max_entries
+    }
+    let _: () = std.sync.Shared.with_mutex<IsrcCacheState, ()>(
+        cache.state,
+        |mut state: IsrcCacheState| -> () {
+            state.max_entries = cap
+            if state.entries.len() > cap {
+                let drop_n: u64 = state.entries.len() - cap
+                let trimmed: Vec<IsrcCacheEntry> = Vec.new()
+                for idx in drop_n..state.entries.len() {
+                    trimmed.push(IsrcCacheEntry {
+                        key: state.entries[idx].key.clone(),
+                        isrc: state.entries[idx].isrc.clone(),
+                    })
+                }
+                state.entries = trimmed
+            }
+        },
+    )
+}
+
 pub fn isrc_cache_put(cache: IsrcCache, key: str, raw_isrc: str) {
     let norm_key: str = key.trim().clone()
     if norm_key.len() == 0u64 {
@@ -2823,24 +2854,32 @@ pub fn isrc_cache_put(cache: IsrcCache, key: str, raw_isrc: str) {
     let _: () = std.sync.Shared.with_mutex<IsrcCacheState, ()>(
         cache.state,
         |mut state: IsrcCacheState| -> () {
-            let kept: Vec<IsrcCacheEntry> = Vec.new()
+            let matching: u64 = 0u64
             for entry in state.entries {
-                if entry.key != norm_key {
-                    kept.push(IsrcCacheEntry {
-                        key: entry.key.clone(),
-                        isrc: entry.isrc.clone(),
-                    })
+                if entry.key == norm_key {
+                    matching = matching + 1u64
                 }
             }
-            while kept.len() >= state.max_entries && kept.len() > 0u64 {
-                let trimmed: Vec<IsrcCacheEntry> = Vec.new()
-                for idx in 1..kept.len() {
-                    trimmed.push(IsrcCacheEntry {
-                        key: kept[idx].key.clone(),
-                        isrc: kept[idx].isrc.clone(),
-                    })
+            let next_len: u64 = state.entries.len() - matching + 1u64
+            let drop_n: u64 = if next_len > state.max_entries {
+                next_len - state.max_entries
+            } else {
+                0u64
+            }
+            let kept: Vec<IsrcCacheEntry> = Vec.new()
+            let skipped: u64 = 0u64
+            for entry in state.entries {
+                if entry.key == norm_key {
+                    continue
                 }
-                kept = trimmed
+                if skipped < drop_n {
+                    skipped = skipped + 1u64
+                    continue
+                }
+                kept.push(IsrcCacheEntry {
+                    key: entry.key.clone(),
+                    isrc: entry.isrc.clone(),
+                })
             }
             kept.push(IsrcCacheEntry { key: norm_key.clone(), isrc: clean_isrc.clone() })
             state.entries = kept
@@ -3220,6 +3259,10 @@ priv fn is_safe_path_segment(seg: str) -> bool {
     if seg.len() == 0u64 || seg.len() > 256u64 || seg == "." || seg == ".." {
         return false
     }
+    let low: str = std.text.ascii_lower_str(seg)
+    if low.contains("%2e") || low.contains("%0d") || low.contains("%0a") || low.contains("%5c") {
+        return false
+    }
     for i in 0..seg.len() {
         let b: u8 = seg.byte(i)
         let ok: bool = (b >= 48u8 && b <= 57u8)
@@ -3388,7 +3431,8 @@ priv fn parse_youtube_target(host: str, path: str, query: str) -> MetadataTarget
             canonical_url: "https://music.youtube.com/watch?v=${vid}",
         }
     }
-    if segs.len() == 1u64 && segs[0u64] == "watch" {
+    let head: str = std.text.ascii_lower_str(segs[0u64])
+    if segs.len() == 1u64 && head == "watch" {
         match query_value_raw(query, "v") {
             .Some(vid) => {
                 if !is_safe_token_id(vid, 32u64) {
@@ -3403,7 +3447,7 @@ priv fn parse_youtube_target(host: str, path: str, query: str) -> MetadataTarget
             .None => fail antra.errors.bad_request("invalid YouTube watch URL"),
         }
     }
-    if segs.len() == 1u64 && segs[0u64] == "playlist" {
+    if segs.len() == 1u64 && head == "playlist" {
         match query_value_raw(query, "list") {
             .Some(lid) => {
                 if !is_safe_token_id(lid, 96u64) {
@@ -3418,7 +3462,7 @@ priv fn parse_youtube_target(host: str, path: str, query: str) -> MetadataTarget
             .None => fail antra.errors.bad_request("invalid YouTube playlist URL"),
         }
     }
-    if segs.len() == 2u64 && segs[0u64] == "browse" && is_safe_token_id(segs[1u64], 96u64) {
+    if segs.len() == 2u64 && head == "browse" && is_safe_token_id(segs[1u64], 96u64) {
         let bid: str = segs[1u64].clone()
         return MetadataTarget.YouTubeMusicItem {
             kind: "album",
@@ -4615,7 +4659,7 @@ priv fn sanitize_sp_dc(raw: str) -> Option<str> {
     }
     for i in 0..t.len() {
         let b: u8 = t.byte(i)
-        if b <= 32u8 || b == 127u8 || b == 59u8 || b == 44u8 || b == 34u8 || b == 92u8 {
+        if b <= 32u8 || b >= 127u8 || b == 59u8 || b == 44u8 || b == 34u8 || b == 92u8 {
             return .None
         }
     }
@@ -4662,6 +4706,22 @@ priv fn store_spotify_web_token(
     )
 }
 
+priv fn invalidate_spotify_web_token(cache: SpotifyTokenCache, token: str) {
+    let _: () = std.sync.Shared.with_mutex<SpotifyTokenState, ()>(
+        cache.state,
+        |mut state: SpotifyTokenState| -> () {
+            match state.web_token {
+                .Some(entry) => {
+                    if entry.token == token {
+                        state.web_token = .None
+                    }
+                },
+                .None => (),
+            }
+        },
+    )
+}
+
 priv fn fetch_spotify_web_token(
     sp_dc: str,
     cache: SpotifyTokenCache,
@@ -4692,7 +4752,7 @@ priv fn fetch_spotify_web_token(
             "upstream Spotify web authentication response is missing accessToken")
     }
     let exp_ms: i64 = json_i64(parsed, "accessTokenExpirationTimestampMs") ?? 0i64
-    let expires_at_ns: u64 = if exp_ms > 0i64 {
+    let expires_at_ns: u64 = if exp_ms > 0i64 && exp_ms <= MAX_EXP_MS_SAFE {
         let candidate: u64 = exp_ms.to_u64() * 1_000_000u64
         if candidate > now_ns { candidate } else { now_ns + 60_000_000_000u64 }
     } else {
@@ -4703,6 +4763,7 @@ priv fn fetch_spotify_web_token(
 }
 
 priv fn spotify_partner_gql_query(
+    cache: SpotifyTokenCache,
     token: str,
     operation_name: str,
     variables: std.json.Value,
@@ -4719,6 +4780,10 @@ priv fn spotify_partner_gql_query(
         antra.upstream.UpstreamHttp.send(req)?
     } catch {
         antra.errors.AppError { .. } => return .None,
+    }
+    if resp.status == 401u16 {
+        invalidate_spotify_web_token(cache, token)
+        return .None
     }
     if resp.status < 200u16 || resp.status >= 300u16 {
         return .None
@@ -4991,7 +5056,7 @@ priv fn resolve_spotify_sp_dc_metadata(
     if kind == "track" {
         let vars: std.json.ObjectBuilder = antra.jsonutil.obj()
         antra.jsonutil.put_str(mut vars, "uri", uri)
-        match spotify_partner_gql_query(token, "getTrack", antra.jsonutil.finish(move vars)) {
+        match spotify_partner_gql_query(cache, token, "getTrack", antra.jsonutil.finish(move vars)) {
             .Some(parsed) => {
                 let track_node: Option<std.json.Value> = match json_field(parsed, "data") {
                     .Some(d) => json_field(d, "trackUnion"),
@@ -5022,74 +5087,103 @@ priv fn resolve_spotify_sp_dc_metadata(
         return resolve_spotify_oembed_fallback(raw_url, kind, id)?
     }
     if kind == "album" {
-        let vars: std.json.ObjectBuilder = antra.jsonutil.obj()
-        antra.jsonutil.put_str(mut vars, "uri", uri)
-        antra.jsonutil.put_i64(mut vars, "offset", 0i64)
-        antra.jsonutil.put_i64(mut vars, "limit", 100i64)
-        match spotify_partner_gql_query(token, "getAlbum", antra.jsonutil.finish(move vars)) {
-            .Some(parsed) => {
-                let alb_node: Option<std.json.Value> = match json_field(parsed, "data") {
-                    .Some(d) => json_field(d, "albumUnion"),
-                    .None => .None,
-                }
-                match alb_node {
-                    .Some(alb) => {
-                        let alb_name: str = json_string(alb, "name") ?? ""
-                        let cover: Option<str> = spotify_cover_from_sources(alb)
-                        let alb_date: Option<str> = match json_field(alb, "date") {
-                            .Some(d) => normalize_release_date(json_string(d, "isoString")),
-                            .None => .None,
-                        }
-                        let alb_artists: Vec<str> = spotify_gql_artists(alb)
-                        let album_artist: Option<str> = if alb_artists.len() > 0u64 {
-                            .Some(join_strings(alb_artists, ", "))
-                        } else {
-                            .None
-                        }
-                        let label: Option<str> = match json_string(alb, "label") {
-                            .Some(v) => if v.trim().len() > 0u64 { .Some(v.trim().clone()) } else { .None },
-                            .None => .None,
-                        }
-                        let tracks: Vec<MetadataTrack> = Vec.new()
-                        let total_count: Option<i64> = .None
-                        match json_field(alb, "tracks") {
-                            .Some(tc) => {
-                                total_count = json_i64(tc, "totalCount")
-                                match json_list(tc, "items") {
-                                    .Some(items) => {
-                                        for i in 0..std.buf.len(items) {
-                                            if tracks.len() >= max_tracks {
-                                                break
-                                            }
-                                            let entry: std.json.Value = std.buf.get(items, i)
-                                            let tnode: std.json.Value = json_field(entry, "track") ?? entry
-                                            match decode_spotify_gql_track(tnode, alb_name, cover, alb_date, empty_genres) {
-                                                .Some(t) => tracks.push(t),
-                                                .None => (),
-                                            }
-                                        }
-                                    },
-                                    .None => (),
-                                }
-                            },
-                            .None => (),
-                        }
-                        if tracks.len() > 0u64 {
-                            apply_album_totals(mut tracks, total_count, .None, album_artist, label, .None)
-                            return MetadataResponse {
-                                url: raw_url.clone(),
-                                track_count: tracks.len().to_i64(),
-                                playlist_name: if alb_name.len() > 0u64 { .Some(alb_name) } else { .None },
-                                playlist_owner: .None,
-                                cover_art_url: cover,
-                                tracks,
+        let tracks: Vec<MetadataTrack> = Vec.new()
+        let alb_name: str = ""
+        let cover: Option<str> = .None
+        let alb_date: Option<str> = .None
+        let album_artist: Option<str> = .None
+        let label: Option<str> = .None
+        let total_count: Option<i64> = .None
+        let offset: i64 = 0i64
+        let pages: u64 = 0u64
+        let more: bool = true
+        while more && pages < max_pages && tracks.len() < max_tracks {
+            let vars: std.json.ObjectBuilder = antra.jsonutil.obj()
+            antra.jsonutil.put_str(mut vars, "uri", uri)
+            antra.jsonutil.put_i64(mut vars, "offset", offset)
+            antra.jsonutil.put_i64(mut vars, "limit", 100i64)
+            match spotify_partner_gql_query(cache, token, "getAlbum", antra.jsonutil.finish(move vars)) {
+                .Some(parsed) => {
+                    let alb_node: Option<std.json.Value> = match json_field(parsed, "data") {
+                        .Some(d) => json_field(d, "albumUnion"),
+                        .None => .None,
+                    }
+                    match alb_node {
+                        .Some(alb) => {
+                            if alb_name.len() == 0u64 {
+                                alb_name = json_string(alb, "name") ?? ""
                             }
-                        }
-                    },
-                    .None => (),
-                }
-            },
-            .None => (),
+                            if cover is .None {
+                                cover = spotify_cover_from_sources(alb)
+                            }
+                            if alb_date is .None {
+                                alb_date = match json_field(alb, "date") {
+                                    .Some(d) => normalize_release_date(json_string(d, "isoString")),
+                                    .None => .None,
+                                }
+                            }
+                            if album_artist is .None {
+                                let alb_artists: Vec<str> = spotify_gql_artists(alb)
+                                if alb_artists.len() > 0u64 {
+                                    album_artist = .Some(join_strings(alb_artists, ", "))
+                                }
+                            }
+                            if label is .None {
+                                label = match json_string(alb, "label") {
+                                    .Some(v) => if v.trim().len() > 0u64 { .Some(v.trim().clone()) } else { .None },
+                                    .None => .None,
+                                }
+                            }
+                            let raw_count: u64 = 0u64
+                            let total_i64: i64 = 0i64
+                            match json_field(alb, "tracks") {
+                                .Some(tc) => {
+                                    if total_count is .None {
+                                        total_count = json_i64(tc, "totalCount")
+                                    }
+                                    total_i64 = total_count ?? 0i64
+                                    match json_list(tc, "items") {
+                                        .Some(items) => {
+                                            raw_count = std.buf.len(items)
+                                            for i in 0..raw_count {
+                                                if tracks.len() >= max_tracks {
+                                                    break
+                                                }
+                                                let entry: std.json.Value = std.buf.get(items, i)
+                                                let tnode: std.json.Value = json_field(entry, "track") ?? entry
+                                                match decode_spotify_gql_track(tnode, alb_name, cover, alb_date, empty_genres) {
+                                                    .Some(t) => tracks.push(t),
+                                                    .None => (),
+                                                }
+                                            }
+                                        },
+                                        .None => (),
+                                    }
+                                },
+                                .None => (),
+                            }
+                            offset = offset + raw_count.to_i64()
+                            pages = pages + 1u64
+                            if raw_count == 0u64 || (total_i64 > 0i64 && offset >= total_i64) {
+                                more = false
+                            }
+                        },
+                        .None => more = false,
+                    }
+                },
+                .None => more = false,
+            }
+        }
+        if tracks.len() > 0u64 {
+            apply_album_totals(mut tracks, total_count, .None, album_artist, label, .None)
+            return MetadataResponse {
+                url: raw_url.clone(),
+                track_count: tracks.len().to_i64(),
+                playlist_name: if alb_name.len() > 0u64 { .Some(alb_name) } else { .None },
+                playlist_owner: .None,
+                cover_art_url: cover,
+                tracks,
+            }
         }
         return resolve_spotify_oembed_fallback(raw_url, kind, id)?
     }
@@ -5105,7 +5199,7 @@ priv fn resolve_spotify_sp_dc_metadata(
         antra.jsonutil.put_str(mut vars, "uri", uri)
         antra.jsonutil.put_i64(mut vars, "offset", offset)
         antra.jsonutil.put_i64(mut vars, "limit", 100i64)
-        match spotify_partner_gql_query(token, "fetchPlaylist", antra.jsonutil.finish(move vars)) {
+        match spotify_partner_gql_query(cache, token, "fetchPlaylist", antra.jsonutil.finish(move vars)) {
             .Some(parsed) => {
                 let pl_node: Option<std.json.Value> = match json_field(parsed, "data") {
                     .Some(d) => json_field(d, "playlistV2"),
@@ -5142,14 +5236,15 @@ priv fn resolve_spotify_sp_dc_metadata(
                                 .None => (),
                             }
                         }
-                        let added: u64 = 0u64
+                        let raw_count: u64 = 0u64
                         let total: i64 = 0i64
                         match json_field(pl, "content") {
                             .Some(content) => {
                                 total = json_i64(content, "totalCount") ?? 0i64
                                 match json_list(content, "items") {
                                     .Some(items) => {
-                                        for i in 0..std.buf.len(items) {
+                                        raw_count = std.buf.len(items)
+                                        for i in 0..raw_count {
                                             if tracks.len() >= max_tracks {
                                                 break
                                             }
@@ -5161,10 +5256,7 @@ priv fn resolve_spotify_sp_dc_metadata(
                                             match tnode_opt {
                                                 .Some(tnode) => {
                                                     match decode_spotify_gql_track(tnode, "", .None, .None, empty_genres) {
-                                                        .Some(t) => {
-                                                            tracks.push(t)
-                                                            added = added + 1u64
-                                                        },
+                                                        .Some(t) => tracks.push(t),
                                                         .None => (),
                                                     }
                                                 },
@@ -5177,9 +5269,9 @@ priv fn resolve_spotify_sp_dc_metadata(
                             },
                             .None => (),
                         }
-                        offset = offset + added.to_i64()
+                        offset = offset + raw_count.to_i64()
                         pages = pages + 1u64
-                        if added == 0u64 || (total > 0i64 && offset >= total) {
+                        if raw_count == 0u64 || (total > 0i64 && offset >= total) {
                             more = false
                         }
                     },
@@ -5228,8 +5320,12 @@ priv fn parse_iso_duration_ms(raw: str) -> Option<i64> {
     let hours: i64 = 0i64
     let mins: i64 = 0i64
     let secs: i64 = 0i64
+    let seen_h: bool = false
+    let seen_m: bool = false
+    let seen_s: bool = false
     let acc: i64 = 0i64
-    let has_digit: bool = false
+    let pending_digits: bool = false
+    let has_unit: bool = false
     for i in 2..raw.len() {
         let b: u8 = raw.byte(i)
         if b >= 48u8 && b <= 57u8 {
@@ -5237,25 +5333,34 @@ priv fn parse_iso_duration_ms(raw: str) -> Option<i64> {
                 return .None
             }
             acc = acc * 10i64 + (b - 48u8).to_i64()
-            has_digit = true
-        } else if b == 72u8 {
+            pending_digits = true
+        } else if b == 72u8 && !seen_h && pending_digits {
             hours = acc
             acc = 0i64
-        } else if b == 77u8 {
+            seen_h = true
+            pending_digits = false
+            has_unit = true
+        } else if b == 77u8 && !seen_m && pending_digits {
             mins = acc
             acc = 0i64
-        } else if b == 83u8 {
+            seen_m = true
+            pending_digits = false
+            has_unit = true
+        } else if b == 83u8 && !seen_s && pending_digits {
             secs = acc
             acc = 0i64
+            seen_s = true
+            pending_digits = false
+            has_unit = true
         } else {
             return .None
         }
     }
-    if !has_digit {
+    if !has_unit || pending_digits {
         return .None
     }
     let total_s: i64 = hours * 3600i64 + mins * 60i64 + secs
-    if total_s <= 0i64 { .None } else { .Some(total_s * 1000i64) }
+    if total_s <= 0i64 || total_s > MAX_DURATION_SECONDS_SAFE { .None } else { .Some(total_s * 1000i64) }
 }
 
 priv fn parse_apple_playlist_json_ld(
@@ -5296,7 +5401,16 @@ priv fn parse_apple_playlist_json_ld(
                     continue
                 }
                 let artist_name: str = match json_field(item, "byArtist") {
-                    .Some(ba) => (json_string(ba, "name") ?? "").trim().clone(),
+                    .Some(ba) => match ba {
+                        .List { items } => {
+                            if std.buf.len(items) > 0u64 {
+                                (json_string(std.buf.get(items, 0u64), "name") ?? "").trim().clone()
+                            } else {
+                                ""
+                            }
+                        },
+                        _ => (json_string(ba, "name") ?? "").trim().clone(),
+                    },
                     .None => "",
                 }
                 let artists: Vec<str> = if artist_name.len() > 0u64 {
@@ -5371,10 +5485,12 @@ priv fn collect_apple_serialized_tracks(
     fallback_cover: Option<str>,
     max_tracks: u64,
     depth: u64,
+    mut visited: u64,
 ) {
-    if depth > 12u64 || tracks.len() >= max_tracks {
+    if depth > 12u64 || tracks.len() >= max_tracks || visited >= MAX_APPLE_SERIALIZED_NODES {
         return
     }
+    visited = visited + 1u64
     match node {
         .Object { keys, values } => {
             match json_field(node, "attributes") {
@@ -5442,18 +5558,18 @@ priv fn collect_apple_serialized_tracks(
                 .None => (),
             }
             for i in 0..std.buf.len(keys) {
-                if tracks.len() >= max_tracks {
+                if tracks.len() >= max_tracks || visited >= MAX_APPLE_SERIALIZED_NODES {
                     return
                 }
-                collect_apple_serialized_tracks(values[i].clone(), mut tracks, fallback_cover, max_tracks, depth + 1u64)
+                collect_apple_serialized_tracks(values[i].clone(), mut tracks, fallback_cover, max_tracks, depth + 1u64, mut visited)
             }
         },
         .List { items } => {
             for i in 0..std.buf.len(items) {
-                if tracks.len() >= max_tracks {
+                if tracks.len() >= max_tracks || visited >= MAX_APPLE_SERIALIZED_NODES {
                     return
                 }
-                collect_apple_serialized_tracks(std.buf.get(items, i), mut tracks, fallback_cover, max_tracks, depth + 1u64)
+                collect_apple_serialized_tracks(std.buf.get(items, i), mut tracks, fallback_cover, max_tracks, depth + 1u64, mut visited)
             }
         },
         _ => (),
@@ -5488,7 +5604,8 @@ priv fn resolve_apple_playlist_metadata(
             match parsed_res {
                 .Some(parsed) => {
                     let tracks: Vec<MetadataTrack> = Vec.new()
-                    collect_apple_serialized_tracks(parsed, mut tracks, .None, max_tracks, 0u64)
+                    let visited: u64 = 0u64
+                    collect_apple_serialized_tracks(parsed, mut tracks, .None, max_tracks, 0u64, mut visited)
                     if tracks.len() > 0u64 {
                         let cover: Option<str> = tracks[0u64].artwork_url.clone()
                         return MetadataResponse {
@@ -5614,7 +5731,7 @@ priv fn decode_deezer_track(
     }
     let dur_s: Option<i64> = json_i64(row, "duration")
     let duration_ms: Option<i64> = match dur_s {
-        .Some(s) => if s > 0i64 { .Some(s * 1000i64) } else { .None },
+        .Some(s) => if s > 0i64 && s <= MAX_DURATION_SECONDS_SAFE { .Some(s * 1000i64) } else { .None },
         .None => .None,
     }
     let isrc: Option<str> = match json_string(row, "isrc") {
@@ -5772,6 +5889,7 @@ priv fn resolve_deezer_album_metadata(
         }
         seen_urls.push(page_url.clone())
         let page: std.json.Value = metadata_get_json(page_url)?
+        check_deezer_error(page)?
         next_url = safe_deezer_next_url(page)
         let added: u64 = append_deezer_tracks(mut tracks, page, album_name, cover, release_date, genres, max_tracks)
         if added == 0u64 {
@@ -5847,6 +5965,7 @@ priv fn resolve_deezer_playlist_metadata(
         }
         seen_urls.push(page_url.clone())
         let page: std.json.Value = metadata_get_json(page_url)?
+        check_deezer_error(page)?
         next_url = safe_deezer_next_url(page)
         let added: u64 = append_deezer_tracks(mut tracks, page, "", .None, .None, empty_genres, max_tracks)
         if added == 0u64 {
@@ -6032,10 +6151,17 @@ priv fn resolve_musicbrainz_release(
         .Some(media) => {
             total_discs_i64 = std.buf.len(media).to_i64()
             for mi in 0..std.buf.len(media) {
+                if tracks.len() >= max_tracks {
+                    break
+                }
                 let disc: std.json.Value = std.buf.get(media, mi)
                 let disc_num: i64 = json_i64(disc, "position") ?? (mi + 1u64).to_i64()
                 match json_i64(disc, "track-count") {
-                    .Some(tc) => total_tracks_i64 = total_tracks_i64 + tc,
+                    .Some(tc) => {
+                        if tc > 0i64 && tc <= MAX_MB_TRACK_COUNT_SUM && total_tracks_i64 <= MAX_MB_TRACK_COUNT_SUM {
+                            total_tracks_i64 = total_tracks_i64 + tc
+                        }
+                    },
                     .None => (),
                 }
                 match json_list(disc, "tracks") {
@@ -6296,7 +6422,7 @@ priv fn isrc_lookup_key(track: MetadataTrack) -> str {
         normalize(track.artist_string)
     }
     let title: str = normalize(track.title)
-    if title.len() == 0u64 {
+    if artist.len() == 0u64 || title.len() == 0u64 {
         return ""
     }
     let bucket: i64 = match track.duration_ms {
@@ -6461,8 +6587,9 @@ priv fn enrich_metadata_response(
     if opts.enrich_album_data {
         let computed_discs: Option<i64> = max_disc_number(tracks)
         let enriched_count: u64 = 0u64
-        for i in 0..tracks.len() {
-            let t: MetadataTrack = tracks[i].clone()
+        let next_tracks: Vec<MetadataTrack> = Vec.new()
+        for item in tracks {
+            let t: MetadataTrack = item.clone()
             let key: str = isrc_lookup_key(t)
             if t.isrc is .Some(existing) {
                 match normalize_isrc(existing) {
@@ -6470,7 +6597,7 @@ priv fn enrich_metadata_response(
                         t.isrc = .Some(clean.clone())
                         isrc_cache_put(isrc_cache, key, clean)
                     },
-                    .None => (),
+                    .None => t.isrc = .None,
                 }
             } else {
                 match isrc_cache_get(isrc_cache, key) {
@@ -6514,11 +6641,9 @@ priv fn enrich_metadata_response(
             if t.total_discs is .None && computed_discs is .Some(_) {
                 t.total_discs = computed_discs
             }
-            if t.total_tracks is .None && tracks.len() > 1u64 && resp.playlist_name is .Some(_) {
-                t.total_tracks = .Some(tracks.len().to_i64())
-            }
-            tracks[i] = t
+            next_tracks.push(t)
         }
+        tracks = next_tracks
     }
     if opts.fetch_lyrics {
         let lyrics_count: u64 = 0u64
@@ -6564,6 +6689,7 @@ pub fn resolve_metadata_with_options(
     now_ns: u64,
     opts: MetadataOptions,
 ) -> MetadataResponse needs { antra.upstream.UpstreamHttp } fails { antra.errors.AppError } {
+    configure_isrc_cache(isrc_cache, effective_isrc_cache_cap(settings))
     let base_resp: MetadataResponse = resolve_metadata(raw_url, settings, cache, now_ns)?
     if opts.enrich_album_data || opts.fetch_lyrics {
         enrich_metadata_response(move base_resp, settings, isrc_cache, opts)
@@ -6927,6 +7053,7 @@ test "p68c parse_metadata_url supports all metadata hosts and rejects SSRF input
     expect_metadata_bad_request("https://deezer.com:8443/track/123")
     expect_metadata_bad_request("https://tidal.com/browse/track/abc")
     expect_metadata_bad_request("https://song.link/")
+    expect_metadata_bad_request("https://soundcloud.com/user/%2e%2e/secret")
 }
 
 test "p68c apple playlist supports serialized-server-data and fails truthfully when invalid" {
@@ -7050,6 +7177,22 @@ test "p68c paging enforces max_pages max_tracks loop guard and allowlisted next 
         let looped: MetadataResponse = resolve_metadata("https://deezer.com/playlist/88", settings, cache, 0u64)?
         assert looped.track_count == 2i64
         assert antra.upstream.UpstreamStubCtrl.call_count() == 4u64
+
+        // Deezer error payload on page 2 fails loudly with 502 instead of truncating silently
+        stub_json_response(200u16, "{\"title\":\"Err PL\",\"tracks\":{\"data\":[{\"title\":\"E1\",\"duration\":100,\"artist\":{\"name\":\"A\"}}],\"next\":\"https://api.deezer.com/playlist/99/tracks?index=1\"}}")
+        stub_json_response(200u16, "{\"error\":{\"type\":\"DataException\",\"message\":\"quota\"}}")
+        let p2_err: Result<MetadataResponse, antra.errors.AppError> = try {
+            .Ok(resolve_metadata("https://deezer.com/playlist/99", settings, cache, 0u64)?)
+        } catch {
+            err => .Err(err),
+        }
+        match p2_err {
+            .Ok(_) => assert false,
+            .Err(err) => {
+                assert err.status == 502u16
+                assert err.code == "upstream_error"
+            },
+        }
     }
 }
 
@@ -7062,8 +7205,8 @@ test "p68c spotify sp_dc uses Partner GraphQL oembed fallback and never leaks se
         let cache: SpotifyTokenCache = new_spotify_token_cache()
         defer release_spotify_token_cache(move cache)
 
-        // Track via Partner GraphQL
-        stub_json_response(200u16, "{\"accessToken\":\"${web_tok}\",\"accessTokenExpirationTimestampMs\":9999999999000}")
+        // Track via Partner GraphQL (with extreme exp_ms verifying no u64 overflow)
+        stub_json_response(200u16, "{\"accessToken\":\"${web_tok}\",\"accessTokenExpirationTimestampMs\":9223372036854775807}")
         stub_json_response(200u16, "{\"data\":{\"trackUnion\":{\"name\":\"Midnight City\",\"uri\":\"spotify:track:1eyzqe2QqGZUmfcPZtrIyt\",\"trackNumber\":1,\"discNumber\":1,\"duration\":{\"totalMilliseconds\":243000},\"isrc\":\"FR6V81100010\",\"firstArtist\":{\"items\":[{\"profile\":{\"name\":\"M83\"}}]},\"albumOfTrack\":{\"name\":\"Hurry Up, We're Dreaming\",\"date\":{\"isoString\":\"2011-10-18T00:00:00Z\"},\"coverArt\":{\"sources\":[{\"url\":\"https://i.scdn.co/m83.jpg\",\"width\":640}]}}}}}")
         let sp: MetadataResponse = resolve_metadata("https://open.spotify.com/track/1eyzqe2QqGZUmfcPZtrIyt", settings, cache, 1000u64)?
         assert sp.tracks[0u64].title == "Midnight City"
@@ -7109,6 +7252,10 @@ test "p68c isrc cache bounds eviction and enrich_album_data fills isrc genre and
     assert isrc_cache_len(tiny) == 2u64
     assert isrc_cache_get(tiny, "k1") is .None
     assert isrc_cache_get(tiny, "k2") == .Some("GBXYZ7654321")
+    assert isrc_cache_get(tiny, "k3") == .Some("FRQWE1122334")
+    configure_isrc_cache(tiny, 1u64)
+    assert isrc_cache_len(tiny) == 1u64
+    assert isrc_cache_get(tiny, "k2") is .None
     assert isrc_cache_get(tiny, "k3") == .Some("FRQWE1122334")
 
     provide { antra.upstream.StubUpstreamHttp } {
