@@ -1690,6 +1690,16 @@ priv fn handle_track_download(
             .with_header("X-Antra-Lossless", if outcome.info.is_lossless { "true" } else { "false" })
             .with_header("X-Antra-Attempts", std.text.show(outcome.attempts))
             .with_header("X-Antra-Tagged", if outcome.tagged { "true" } else { "false" })
+            .with_header("X-Antra-Tag-Failures", std.text.show(outcome.tag_failures.len()))
+        if outcome.sidecars.len() > 0u64 {
+            response = response.with_header("X-Antra-Sidecars", std.text.show(outcome.sidecars.len()))
+        }
+        if outcome.sidecar_failures.len() > 0u64 {
+            response = response.with_header("X-Antra-Sidecar-Failures", std.text.show(outcome.sidecar_failures.len()))
+        }
+        if outcome.hook_executed {
+            response = response.with_header("X-Antra-Hook", if outcome.hook_ok { "ok" } else { "failed" })
+        }
         if outcome.library_path.len() > 0u64 {
             response = response.with_header("X-Antra-Saved", "true")
         }
@@ -1865,7 +1875,7 @@ priv fn handle_file_tag(
     req: http.Request,
     settings: antra.config.Settings,
     request_id: str,
-) -> http.Response needs { std.sys.Env, std.sys.Fs } {
+) -> http.Response needs { std.sys.Env, std.sys.Clock, std.sys.Fs } {
     let parsed: antra.tagger.TagRequest = try {
         antra.tagger.parse_tag_request(req.body_bytes())?
     } catch {
@@ -1882,12 +1892,34 @@ priv fn handle_file_tag(
     } catch {
         error => return error_response_with_id(error, request_id),
     }
-    let result: antra.tagger.TagResult = try {
-        antra.tagger.tag_file(resolved, parsed.path, parsed.data, parsed.options)?
+    let stash_policy: antra.tagger.StashPolicy = antra.tagger.stash_policy_from_settings(settings)
+    match parsed.keep_backup {
+        .Some(keep) => stash_policy.keep_backup = keep,
+        .None => (),
+    }
+    let sidecar_opts: antra.tagger.SidecarOptions = if parsed.has_sidecars {
+        parsed.sidecars
+    } else {
+        antra.tagger.sidecar_options_from_list(
+            settings.sidecars,
+            parsed.options.max_cover_bytes,
+        )
+    }
+    let now_ns: u64 = std.sys.Clock.now()
+    let outcome: antra.tagger.TagFileOutcome = try {
+        antra.tagger.tag_file_with_context(
+            resolved,
+            parsed.path,
+            parsed.data,
+            parsed.options,
+            stash_policy,
+            sidecar_opts,
+            now_ns,
+        )?
     } catch {
         error => return error_response_with_id(error, request_id),
     }
-    http.Response.json(200u16, antra.tagger.tag_result_value(result))
+    http.Response.json(200u16, antra.tagger.tag_file_outcome_value(outcome))
 }
 
 priv fn handle_file_inspect(
@@ -3293,6 +3325,21 @@ test "tag route writes FLAC MP3 MP4 tags with inspect round-trips and enforces w
         let trav: http.Response = app_call(.Post, "/api/v1/files/tag", "Content-Type: application/json\r\nX-Request-ID: ft-trav\r\n", "{\"path\":\"../outside.flac\",\"track\":{\"title\":\"X\"}}")
         assert trav.status == 400u16
         assert response_text(trav).contains("\"code\":\"unsafe_request\"")
+
+        let sc_body: str = "{\"path\":\"song.flac\",\"track\":{\"title\":\"Sidecar Song\",\"artists\":[\"Artist\"],\"album\":\"Rec\",\"isrc\":\"USRC17607839\"},\"lyrics\":\"Plain\",\"synced_lyrics\":\"[00:01.00]Synced\",\"cover_base64\":\"${jpg_b64}\",\"keep_backup\":true,\"sidecars\":[\"lrc\",\"txt\",\"cue\",\"nfo\",\"json\",\"cover\",\"m3u\"]}"
+        let sc_resp: http.Response = app_call(.Post, "/api/v1/files/tag", "Content-Type: application/json\r\nX-Request-ID: ft-sc\r\n", sc_body)
+        assert sc_resp.status == 200u16
+        let sc_json: str = response_text(sc_resp)
+        assert sc_json.contains("\"backup_path\":\".antra-stash/bak-")
+        assert sc_json.contains("\"song.lrc\"")
+        assert sc_json.contains("\"song.txt\"")
+        assert sc_json.contains("\"song.cue\"")
+        assert sc_json.contains("\"song.nfo\"")
+        assert sc_json.contains("\"song.json\"")
+        assert sc_json.contains("\"song.jpg\"")
+        assert sc_json.contains("\"song.m3u\"")
+        assert std.sys.Fs.exists("/lib/song.lrc")?
+        assert std.sys.Fs.exists("/lib/song.json")?
     }
 }
 

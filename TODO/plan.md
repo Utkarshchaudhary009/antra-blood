@@ -678,7 +678,7 @@ of scope; only backend capabilities usable through the HTTP API, CLI, and librar
     toggles, text transforms, 403 writes-disabled, traversal/symlink/missing/non-audio errors, and
     P67 download pipeline integration.
 
-- [ ] P68b: Overwrite recovery stash, sidecar generation, and safe post-download hook.
+- [x] P68b: Overwrite recovery stash, sidecar generation, and safe post-download hook.
   - Scope: extend `src/tagger.blood` (and wire into `src/app.blood` / `src/download.blood`) with
     bounded overwrite recovery stash (backup + restore on write/tag failure + cleanup), sidecar
     generation (`.lrc`, `.txt`, `.cue`, `.nfo`, `.json`, cover art, `.m3u`) using confined atomic
