@@ -1133,11 +1133,7 @@ priv fn validate_artwork_size_query(req: http.Request) -> bool fails { antra.err
 }
 
 priv fn download_format_supported(raw: str) -> bool {
-    let value: str = std.text.ascii_lower_str(raw.trim())
-    value == "source" || value == "flac" || value == "lossless" || value == "alac"
-        || value == "m4a" || value == "aac" || value == "mp3"
-        || value == "lossless-16" || value == "lossless-24"
-        || value == "alac-16" || value == "alac-24"
+    antra.download.is_supported_format(raw)
 }
 
 priv fn has_http_url_scheme(url: str) -> bool {

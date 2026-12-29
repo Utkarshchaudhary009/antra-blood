@@ -35,6 +35,14 @@ pub struct DownloadOutcome {
     pub tagged: bool
 }
 
+pub fn is_supported_format(raw: str) -> bool {
+    let value: str = std.text.ascii_lower_str(raw.trim())
+    value == "source" || value == "flac" || value == "lossless" || value == "alac"
+        || value == "m4a" || value == "aac" || value == "mp3"
+        || value == "lossless-16" || value == "lossless-24"
+        || value == "alac-16" || value == "alac-24"
+}
+
 pub fn format_spec(raw: str) -> FormatSpec {
     let fmt: str = antra.resolver.format_key(raw)
     if fmt == "flac" || fmt == "lossless" {
@@ -1089,7 +1097,10 @@ pub fn save_to_library(
     }
     let root: str = antra.library.resolve_library_root(settings, .None)?
     let dest: str = std.path.join(root, filename)
-    let tmp: str = temp_path_for(filename, ".antra-tmp")
+    // Stage inside the library root so `link_os` stays on the same filesystem (no EXDEV) and remains atomic.
+    let base: str = std.path.join(root, ".${filename}")
+    let seed = std.sys.Fs.temp_seed(base)
+    let tmp: str = "${base}.${std.text.show(seed.0)}-${std.text.show(seed.1)}.antra-tmp"
     match write_temp_file(tmp, bytes.view_of()) {
         .Ok { .. } => (),
         .Err { .. } => fail antra.errors.upstream_error("failed to write temporary download file"),

@@ -410,7 +410,10 @@ priv fn parse_download_args(args: Vec<str>) -> Result<DownloadOptions, str> {
                 if value.len() == 0u64 {
                     return Result.Err { error: "--format requires a non-empty value" }
                 }
-                opts.format = value
+                if !antra.download.is_supported_format(value) {
+                    return Result.Err { error: "format is not supported" }
+                }
+                opts.format = std.text.ascii_lower_str(value)
                 i += 2u64
                 continue
             }
@@ -1198,6 +1201,15 @@ test "cli usage errors exit two without upstream calls" {
         std.sys.Stdio.CaptureControl.clear_stderr()
         assert cli_command(output_missing) == 2u8
         assert std.sys.Stdio.CaptureControl.stderr_text()?.starts_with("antra: -o requires a path\n")
+
+        let bad_format: Vec<str> = Vec.new()
+        bad_format.push("download")
+        bad_format.push("--format")
+        bad_format.push("bogus")
+        bad_format.push("https://music.apple.com/us/song/test/1")
+        std.sys.Stdio.CaptureControl.clear_stderr()
+        assert cli_command(bad_format) == 2u8
+        assert std.sys.Stdio.CaptureControl.stderr_text()?.starts_with("antra: format is not supported\n")
         assert antra.upstream.UpstreamStubCtrl.call_count() == 0u64
     }
 }
