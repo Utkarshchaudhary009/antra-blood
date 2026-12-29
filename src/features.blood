@@ -10,9 +10,9 @@ pub fn registry() -> Vec<FeatureSpec> {
     let out: Vec<FeatureSpec> = Vec.new()
     out.push(FeatureSpec { key: "search", module: "antra.core.service", native: true })
     out.push(FeatureSpec { key: "metadata", module: "antra.core.service", native: true })
-    out.push(FeatureSpec { key: "discography", module: "antra.core.apple_fetcher", native: false })
-    out.push(FeatureSpec { key: "discovery", module: "antra.core.discovery", native: false })
-    out.push(FeatureSpec { key: "availability", module: "antra.core.availability", native: false })
+    out.push(FeatureSpec { key: "discography", module: "antra.core.apple_fetcher", native: true })
+    out.push(FeatureSpec { key: "discovery", module: "antra.core.discovery", native: true })
+    out.push(FeatureSpec { key: "availability", module: "antra.core.availability", native: true })
     out.push(FeatureSpec { key: "library", module: "antra.utils.library_maintenance", native: true })
     out.push(FeatureSpec { key: "cleanup", module: "antra.utils.cleanup", native: true })
     out.push(FeatureSpec { key: "files", module: "antra.utils.inspector", native: false })
@@ -100,9 +100,9 @@ test "feature registry matches Antra feature module order and native set" {
     let expected: [FeatureRegistryCase; 12] = [
         FeatureRegistryCase { key: "search", module: "antra.core.service", native: true },
         FeatureRegistryCase { key: "metadata", module: "antra.core.service", native: true },
-        FeatureRegistryCase { key: "discography", module: "antra.core.apple_fetcher", native: false },
-        FeatureRegistryCase { key: "discovery", module: "antra.core.discovery", native: false },
-        FeatureRegistryCase { key: "availability", module: "antra.core.availability", native: false },
+        FeatureRegistryCase { key: "discography", module: "antra.core.apple_fetcher", native: true },
+        FeatureRegistryCase { key: "discovery", module: "antra.core.discovery", native: true },
+        FeatureRegistryCase { key: "availability", module: "antra.core.availability", native: true },
         FeatureRegistryCase { key: "library", module: "antra.utils.library_maintenance", native: true },
         FeatureRegistryCase { key: "cleanup", module: "antra.utils.cleanup", native: true },
         FeatureRegistryCase { key: "files", module: "antra.utils.inspector", native: false },
@@ -127,10 +127,7 @@ test "feature registry matches Antra feature module order and native set" {
 }
 
 test "feature unavailable reasons distinguish unported partial and unknown keys" {
-    let unported_keys: [str; 5] = [
-        "discography",
-        "discovery",
-        "availability",
+    let unported_keys: [str; 2] = [
         "lyrics",
         "loudness",
     ]
@@ -140,6 +137,9 @@ test "feature unavailable reasons distinguish unported partial and unknown keys"
     }
     assert unavailable_reason("files") == "only POST /api/v1/files/inspect is ported; analyze, lyrics and tagging are not"
     assert unavailable_reason("metadata") == "feature is not fully ported to the Blood-native engine"
+    assert unavailable_reason("discography") == "feature is not fully ported to the Blood-native engine"
+    assert unavailable_reason("discovery") == "feature is not fully ported to the Blood-native engine"
+    assert unavailable_reason("availability") == "feature is not fully ported to the Blood-native engine"
     assert unavailable_reason("tagger") == "feature is not fully ported to the Blood-native engine"
     assert unavailable_reason("playlist") == "feature is not fully ported to the Blood-native engine"
     assert unavailable_reason("library") == "feature is not fully ported to the Blood-native engine"
@@ -153,7 +153,7 @@ test "feature map encodes exact availability and error keys in registry order" {
     let native_on: str = "{\"available\":true}"
     let files: str = "{\"available\":false,\"error\":\"only POST /api/v1/files/inspect is ported; analyze, lyrics and tagging are not\"}"
     let found_engine: str = antra.jsonutil.encode(feature_map("/engine", true))
-    let found_expected: str = "{\"search\":${native_on},\"metadata\":${native_on},\"discography\":${unported},\"discovery\":${unported},\"availability\":${unported},\"library\":${native_on},\"cleanup\":${native_on},\"files\":${files},\"lyrics\":${unported},\"tagger\":${native_on},\"playlist\":${native_on},\"loudness\":${unported}}"
+    let found_expected: str = "{\"search\":${native_on},\"metadata\":${native_on},\"discography\":${native_on},\"discovery\":${native_on},\"availability\":${native_on},\"library\":${native_on},\"cleanup\":${native_on},\"files\":${files},\"lyrics\":${unported},\"tagger\":${native_on},\"playlist\":${native_on},\"loudness\":${unported}}"
     assert found_engine == found_expected
 
     let missing_err: str = "{\"available\":false,\"error\":\"engine not found: /missing/../engine\"}"
@@ -167,7 +167,7 @@ test "feature map encodes exact availability and error keys in registry order" {
 
 test "feature flags encode flat booleans matching engine availability" {
     let found: str = antra.jsonutil.encode(feature_flags(true))
-    assert found == "{\"search\":true,\"metadata\":true,\"discography\":false,\"discovery\":false,\"availability\":false,\"library\":true,\"cleanup\":true,\"files\":false,\"lyrics\":false,\"tagger\":true,\"playlist\":true,\"loudness\":false}"
+    assert found == "{\"search\":true,\"metadata\":true,\"discography\":true,\"discovery\":true,\"availability\":true,\"library\":true,\"cleanup\":true,\"files\":false,\"lyrics\":false,\"tagger\":true,\"playlist\":true,\"loudness\":false}"
     let missing: str = antra.jsonutil.encode(feature_flags(false))
     assert missing == "{\"search\":false,\"metadata\":false,\"discography\":false,\"discovery\":false,\"availability\":false,\"library\":false,\"cleanup\":false,\"files\":false,\"lyrics\":false,\"tagger\":false,\"playlist\":false,\"loudness\":false}"
 }

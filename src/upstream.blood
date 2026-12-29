@@ -101,6 +101,12 @@ pub fn UpstreamConfig.from_settings(settings: antra.config.Settings) -> Upstream
 
 pub service UpstreamHttp {
     fn send(req: UpstreamRequest) -> UpstreamResponse fails { antra.errors.AppError };
+    fn send_artwork(
+        req: UpstreamRequest,
+        allowed_suffixes: Vec<str>,
+        max_bytes: u64,
+        timeout_seconds: u64,
+    ) -> UpstreamResponse fails { antra.errors.AppError };
 }
 
 priv struct ParsedTarget {
@@ -150,16 +156,23 @@ priv fn reserved_hostname(host: str) -> bool {
         || host.ends_with(".home.arpa")
 }
 
-priv fn host_allowed(host: str, allowed_hosts: Vec<str>) -> bool {
+priv fn host_allowed(host: str, allowed_hosts: Vec<str>, suffix_match: bool) -> bool {
     for entry in allowed_hosts {
-        if host == entry {
-            return true
+        let candidate: str = std.text.ascii_lower_str(entry.trim())
+        if candidate.len() > 0u64 {
+            if host == candidate || (suffix_match && host.ends_with(".${candidate}")) {
+                return true
+            }
         }
     }
     false
 }
 
-priv fn resolve_target(cfg: UpstreamConfig, raw: str) -> ParsedTarget fails { antra.errors.AppError } {
+priv fn resolve_target_with_mode(
+    cfg: UpstreamConfig,
+    raw: str,
+    suffix_match: bool,
+) -> ParsedTarget fails { antra.errors.AppError } {
     if raw.len() == 0u64 || raw.len() > MAX_URL_BYTES {
         fail antra.errors.unsafe_request("upstream URL is invalid")
     }
@@ -245,7 +258,7 @@ priv fn resolve_target(cfg: UpstreamConfig, raw: str) -> ParsedTarget fails { an
             fail antra.errors.unsafe_request("upstream address is not allowed")
         }
     }
-    if !host_allowed(host, cfg.allowed_hosts) {
+    if !host_allowed(host, cfg.allowed_hosts, suffix_match) {
         fail antra.errors.unsafe_request("upstream host is not allowlisted")
     }
     let host_text: str = if numeric_host && host.contains(":") {
@@ -261,6 +274,10 @@ priv fn resolve_target(cfg: UpstreamConfig, raw: str) -> ParsedTarget fails { an
         tail
     }
     ParsedTarget { url: "https://${host_text}${target}", host }
+}
+
+priv fn resolve_target(cfg: UpstreamConfig, raw: str) -> ParsedTarget fails { antra.errors.AppError } {
+    resolve_target_with_mode(cfg, raw, false)?
 }
 
 pub fn validate_url(cfg: UpstreamConfig, url: str) -> str fails { antra.errors.AppError } {
@@ -285,10 +302,14 @@ pub layer PublicHostLookup: http.HostLookup needs { http.HostLookup } {
     }
 }
 
-priv fn resolve_public_target(cfg: UpstreamConfig, raw: str) -> ParsedTarget
+priv fn resolve_public_target_with_mode(
+    cfg: UpstreamConfig,
+    raw: str,
+    suffix_match: bool,
+) -> ParsedTarget
     needs { http.HostLookup }
     fails { antra.errors.AppError } {
-    let target: ParsedTarget = resolve_target(cfg, raw)?
+    let target: ParsedTarget = resolve_target_with_mode(cfg, raw, suffix_match)?
     if http.parse_ip(target.host) is .Some(_) {
         return target
     }
@@ -410,89 +431,132 @@ priv fn in_urls(urls: Vec<str>, url: str) -> bool {
     false
 }
 
+priv const MAX_ARTWORK_HARD_CAP_BYTES: u64 = 67_108_864u64
+
+priv fn send_with_policy(
+    cfg: UpstreamConfig,
+    req: UpstreamRequest,
+    suffix_match: bool,
+) -> UpstreamResponse needs { http.Client, http.HostLookup } fails { antra.errors.AppError } {
+    let UpstreamRequest { method, url, headers, body } = req.clone()
+    let first_method: http.Method = method_from_name(method)?
+    let first: ParsedTarget = resolve_public_target_with_mode(cfg, url, suffix_match)?
+    let current_url: str = first.url
+    let current_host: str = first.host
+    let current_method: http.Method = first_method
+    let current_headers: Vec<(str, str)> = headers
+    let current_body: Vec<u8> = body
+    let redirects: u64 = 0u64
+    let visited: Vec<str> = Vec.new()
+    while true {
+        let request: http.ClientRequest = build_client_request(
+            current_method,
+            current_url,
+            current_headers,
+            current_body,
+            cfg,
+        )?
+        let reply: Result<http.ClientResponse, http.ClientError> = try {
+            .Ok(http.Client.execute(request)?)
+        } catch {
+            err => .Err(err),
+        }
+        let resp: http.ClientResponse = match reply {
+            .Ok(value) => value,
+            .Err(err) => {
+                let mapped: antra.errors.AppError = map_client_error(err)
+                fail mapped
+            },
+        }
+        let http.ClientResponse { status, headers: response_headers, body: response_body, method: _, url: _ } = move resp
+        if !is_redirect_status(status) {
+            return UpstreamResponse {
+                status,
+                headers: response_headers,
+                body: response_body,
+                url: current_url,
+            }
+        }
+        if redirects >= cfg.max_redirects {
+            fail antra.errors.upstream_error("too many upstream redirects")
+        }
+        let location: Option<str> = response_headers.get("Location")
+        let loc: str = match location {
+            .Some(value) => value,
+            .None => fail antra.errors.upstream_error("upstream redirect is missing a location"),
+        }
+        let base_u: http.Url = try {
+            http.parse_url(current_url)?
+        } catch {
+            err => {
+                let _ = err
+                fail antra.errors.upstream_error("upstream redirect is invalid")
+            },
+        }
+        let resolved: http.Url = try {
+            http.resolve_location(base_u, loc)?
+        } catch {
+            err => {
+                let _ = err
+                fail antra.errors.upstream_error("upstream redirect is invalid")
+            },
+        }
+        let next_raw: str = http.url_text(resolved)
+        let next: ParsedTarget = resolve_public_target_with_mode(cfg, next_raw, suffix_match)?
+        if next.url == current_url || in_urls(visited, next.url) {
+            fail antra.errors.upstream_error("upstream redirect loop")
+        }
+        visited.push(current_url.clone())
+        let cross_host: bool = next.host != current_host
+        let to_get: bool = http.redirects_to_get(status, current_method)
+        current_headers = strip_header(current_headers, cross_host, to_get)
+        if to_get {
+            current_method = http.Method.Get
+            current_body = Vec.new()
+        }
+        current_url = next.url
+        current_host = next.host
+        redirects += 1u64
+    }
+    fail antra.errors.upstream_error("upstream request failed")
+}
+
 pub layer LiveUpstreamHttp(cfg: UpstreamConfig): UpstreamHttp needs { http.Client, http.HostLookup } {
     fn send(req: UpstreamRequest) -> UpstreamResponse fails { antra.errors.AppError } {
-        let UpstreamRequest { method, url, headers, body } = req.clone()
-        let first_method: http.Method = method_from_name(method)?
-        let first: ParsedTarget = resolve_public_target(cfg, url)?
-        let current_url: str = first.url
-        let current_host: str = first.host
-        let current_method: http.Method = first_method
-        let current_headers: Vec<(str, str)> = headers
-        let current_body: Vec<u8> = body
-        let redirects: u64 = 0u64
-        let visited: Vec<str> = Vec.new()
-        while true {
-            let request: http.ClientRequest = build_client_request(
-                current_method,
-                current_url,
-                current_headers,
-                current_body,
-                cfg,
-            )?
-            let reply: Result<http.ClientResponse, http.ClientError> = try {
-                .Ok(http.Client.execute(request)?)
-            } catch {
-                err => .Err(err),
-            }
-            let resp: http.ClientResponse = match reply {
-                .Ok(value) => value,
-                .Err(err) => {
-                    let mapped: antra.errors.AppError = map_client_error(err)
-                    fail mapped
-                },
-            }
-            let http.ClientResponse { status, headers: response_headers, body: response_body, method: _, url: _ } = move resp
-            if !is_redirect_status(status) {
-                return UpstreamResponse {
-                    status,
-                    headers: response_headers,
-                    body: response_body,
-                    url: current_url,
-                }
-            }
-            if redirects >= cfg.max_redirects {
-                fail antra.errors.upstream_error("too many upstream redirects")
-            }
-            let location: Option<str> = response_headers.get("Location")
-            let loc: str = match location {
-                .Some(value) => value,
-                .None => fail antra.errors.upstream_error("upstream redirect is missing a location"),
-            }
-            let base_u: http.Url = try {
-                http.parse_url(current_url)?
-            } catch {
-                err => {
-                    let _ = err
-                    fail antra.errors.upstream_error("upstream redirect is invalid")
-                },
-            }
-            let resolved: http.Url = try {
-                http.resolve_location(base_u, loc)?
-            } catch {
-                err => {
-                    let _ = err
-                    fail antra.errors.upstream_error("upstream redirect is invalid")
-                },
-            }
-            let next_raw: str = http.url_text(resolved)
-            let next: ParsedTarget = resolve_public_target(cfg, next_raw)?
-            if next.url == current_url || in_urls(visited, next.url) {
-                fail antra.errors.upstream_error("upstream redirect loop")
-            }
-            visited.push(current_url.clone())
-            let cross_host: bool = next.host != current_host
-            let to_get: bool = http.redirects_to_get(status, current_method)
-            current_headers = strip_header(current_headers, cross_host, to_get)
-            if to_get {
-                current_method = http.Method.Get
-                current_body = Vec.new()
-            }
-            current_url = next.url
-            current_host = next.host
-            redirects += 1u64
+        send_with_policy(cfg, req, false)?
+    }
+    fn send_artwork(
+        req: UpstreamRequest,
+        allowed_suffixes: Vec<str>,
+        max_bytes: u64,
+        timeout_seconds: u64,
+    ) -> UpstreamResponse fails { antra.errors.AppError } {
+        let clamped_bytes: u64 = if max_bytes == 0u64 {
+            DEFAULT_MAX_RESPONSE_BYTES
+        } else if max_bytes > MAX_ARTWORK_HARD_CAP_BYTES {
+            MAX_ARTWORK_HARD_CAP_BYTES
+        } else {
+            max_bytes
         }
-        fail antra.errors.upstream_error("upstream request failed")
+        let clamped_timeout: u64 = if timeout_seconds == 0u64 {
+            DEFAULT_TIMEOUT_SECONDS
+        } else {
+            timeout_seconds
+        }
+        let normalized: Vec<str> = Vec.new()
+        for raw in allowed_suffixes {
+            let entry: str = std.text.ascii_lower_str(raw.trim())
+            if entry.len() > 0u64 {
+                normalized.push(entry)
+            }
+        }
+        let artwork_cfg: UpstreamConfig = UpstreamConfig {
+            allowed_hosts: normalized,
+            timeout_seconds: clamped_timeout,
+            max_response_bytes: clamped_bytes,
+            max_redirects: cfg.max_redirects,
+        }
+        send_with_policy(artwork_cfg, req, true)?
     }
 }
 
@@ -518,6 +582,31 @@ pub shareable service UpstreamStubCtrl {
 pub layer StubUpstreamHttp: UpstreamHttp, UpstreamStubCtrl {
     let state: std.sync.Shared<std.sync.Mutex<StubState>> = std.sync.Shared.new_mutex<StubState>(StubState {})
     fn send(req: UpstreamRequest) -> UpstreamResponse fails { antra.errors.AppError } {
+        let url: str = req.url.clone()
+        let outcome: StubOutcome = std.sync.Shared.with_mutex<StubState, StubOutcome>(state, |mut st: StubState| -> StubOutcome {
+            st.calls.push(req.clone())
+            if st.cursor < st.replies.len() {
+                let next: StubOutcome = st.replies[st.cursor].clone()
+                st.cursor += 1u64
+                next
+            } else {
+                StubOutcome.Reply { status: 200u16, headers: http.ClientHeaders.new(), body: Vec.new() }
+            }
+        })
+        match outcome {
+            StubOutcome.Reply { status, headers, body } => UpstreamResponse { status, headers, body, url },
+            StubOutcome.Fail { status, code, message } => fail antra.errors.custom(message, code, status),
+        }
+    }
+    fn send_artwork(
+        req: UpstreamRequest,
+        allowed_suffixes: Vec<str>,
+        max_bytes: u64,
+        timeout_seconds: u64,
+    ) -> UpstreamResponse fails { antra.errors.AppError } {
+        let _ = allowed_suffixes
+        let _ = max_bytes
+        let _ = timeout_seconds
         let url: str = req.url.clone()
         let outcome: StubOutcome = std.sync.Shared.with_mutex<StubState, StubOutcome>(state, |mut st: StubState| -> StubOutcome {
             st.calls.push(req.clone())
@@ -764,5 +853,99 @@ test "offline stub upstream records requests and replays scripted responses and 
         assert first.headers[1u64].0 == "Authorization"
         assert first.headers[2u64].0 == "Content-Type"
         assert (std.text.from_utf8_slice(first.body.view_of()) ?? "") == "{\"x\":1}"
+    }
+}
+
+test "live upstream send_artwork allows HTTPS CDN subdomains and enforces suffix and redirect safety" {
+    provide { http.Client.Stub(http.ClientStubConfig.empty()), PublicTestLookup } {
+        let redir_headers: http.ClientHeaders = http.ClientHeaders.new()
+        redir_headers.set("Location", "https://is2-ssl.mzstatic.com/final.jpg") ?? ()
+        http.ClientStubCtrl.add_route(http.StubRoute.ok(
+            http.Method.Get,
+            http.StubMatch.Exact { path: "/redir.jpg" },
+            302u16,
+            move redir_headers,
+            Vec.new(),
+        ))
+        let bad_redir_headers: http.ClientHeaders = http.ClientHeaders.new()
+        bad_redir_headers.set("Location", "https://evil.example/steal.jpg") ?? ()
+        http.ClientStubCtrl.add_route(http.StubRoute.ok(
+            http.Method.Get,
+            http.StubMatch.Exact { path: "/escape.jpg" },
+            302u16,
+            move bad_redir_headers,
+            Vec.new(),
+        ))
+        http.ClientStubCtrl.on_get("/final.jpg", 200u16, "img")
+        http.ClientStubCtrl.on_get("/big.jpg", 200u16, "0123456789abcdef0123456789abcdef")
+
+        provide { LiveUpstreamHttp(test_config(64u64)) } {
+            let suffixes: Vec<str> = Vec.new()
+            suffixes.push("mzstatic.com")
+
+            let ok_resp: UpstreamResponse = UpstreamHttp.send_artwork(
+                UpstreamRequest.get("https://is1-ssl.mzstatic.com/redir.jpg"),
+                suffixes,
+                16u64,
+                5u64,
+            )?
+            assert ok_resp.status == 200u16
+            assert ok_resp.url == "https://is2-ssl.mzstatic.com/final.jpg"
+
+            let bad_escape: Result<UpstreamResponse, antra.errors.AppError> = try {
+                .Ok(UpstreamHttp.send_artwork(
+                    UpstreamRequest.get("https://is1-ssl.mzstatic.com/escape.jpg"),
+                    suffixes,
+                    16u64,
+                    5u64,
+                )?)
+            } catch {
+                err => .Err(err),
+            }
+            match bad_escape {
+                .Ok(_) => assert false,
+                .Err(err) => {
+                    assert err.status == 400u16
+                    assert err.code == "unsafe_request"
+                },
+            }
+
+            let bad_trap: Result<UpstreamResponse, antra.errors.AppError> = try {
+                .Ok(UpstreamHttp.send_artwork(
+                    UpstreamRequest.get("https://mzstatic.com.evil.example/a.jpg"),
+                    suffixes,
+                    16u64,
+                    5u64,
+                )?)
+            } catch {
+                err => .Err(err),
+            }
+            match bad_trap {
+                .Ok(_) => assert false,
+                .Err(err) => {
+                    assert err.status == 400u16
+                    assert err.code == "unsafe_request"
+                },
+            }
+
+            let too_big: Result<UpstreamResponse, antra.errors.AppError> = try {
+                .Ok(UpstreamHttp.send_artwork(
+                    UpstreamRequest.get("https://is1-ssl.mzstatic.com/big.jpg"),
+                    suffixes,
+                    16u64,
+                    5u64,
+                )?)
+            } catch {
+                err => .Err(err),
+            }
+            match too_big {
+                .Ok(_) => assert false,
+                .Err(err) => {
+                    assert err.status == 502u16
+                    assert err.code == "upstream_error"
+                    assert err.message == "upstream response exceeded size limit"
+                },
+            }
+        }
     }
 }

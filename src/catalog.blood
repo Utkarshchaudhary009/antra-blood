@@ -121,7 +121,7 @@ pub fn sort_catalog_items(mut items: Vec<CatalogItem>) {
 
 pub const ITUNES_SEARCH_URL: str = "https://itunes.apple.com/search"
 
-priv fn json_field(root: std.json.Value, key: str) -> Option<std.json.Value> {
+pub fn json_field(root: std.json.Value, key: str) -> Option<std.json.Value> {
     try {
         .Some(root.get(key)?)
     } catch {
@@ -129,7 +129,7 @@ priv fn json_field(root: std.json.Value, key: str) -> Option<std.json.Value> {
     }
 }
 
-priv fn json_string(root: std.json.Value, key: str) -> Option<str> {
+pub fn json_string(root: std.json.Value, key: str) -> Option<str> {
     match json_field(root, key) {
         .Some(value) => match value.as_str() {
             .Some(text) => .Some(text.clone()),
@@ -139,7 +139,7 @@ priv fn json_string(root: std.json.Value, key: str) -> Option<str> {
     }
 }
 
-priv fn json_i64(root: std.json.Value, key: str) -> Option<i64> {
+pub fn json_i64(root: std.json.Value, key: str) -> Option<i64> {
     match json_field(root, key) {
         .Some(value) => match value.as_i64() {
             .Some(number) => .Some(number),
@@ -184,7 +184,7 @@ pub fn itunes_year(raw: Option<str>) -> Option<i64> {
     }
 }
 
-priv fn all_digits(text: str) -> bool {
+pub fn all_digits(text: str) -> bool {
     if text.len() == 0u64 {
         return false
     }
@@ -485,7 +485,7 @@ pub fn spotify_credentials(settings: antra.config.Settings) -> Option<SpotifyCre
     .Some(SpotifyCredentials { client_id: id, client_secret: secret, market })
 }
 
-priv fn spotify_fallback_status(status: u16) -> bool {
+pub fn spotify_fallback_status(status: u16) -> bool {
     status == 401u16 || status == 403u16 || status == 429u16
 }
 
@@ -533,7 +533,7 @@ priv fn store_spotify_token(
     )
 }
 
-priv fn invalidate_spotify_token(cache: SpotifyTokenCache, token: str) {
+pub fn invalidate_spotify_token(cache: SpotifyTokenCache, token: str) {
     let _: () = std.sync.Shared.with_mutex<SpotifyTokenState, ()>(
         cache.state,
         |mut state: SpotifyTokenState| -> () {
@@ -547,7 +547,7 @@ priv fn invalidate_spotify_token(cache: SpotifyTokenCache, token: str) {
     )
 }
 
-priv fn fetch_spotify_token(
+pub fn fetch_spotify_token(
     credentials: SpotifyCredentials,
     cache: SpotifyTokenCache,
     now_ns: u64,
@@ -624,7 +624,7 @@ pub fn spotify_search_url(query: str, kind: str, limit: u64, market: str) -> str
     "${SPOTIFY_SEARCH_URL}?q=${encoded}&type=${media_type}&limit=${limit}&market=${market_encoded}"
 }
 
-priv fn json_bool(root: std.json.Value, key: str) -> Option<bool> {
+pub fn json_bool(root: std.json.Value, key: str) -> Option<bool> {
     match json_field(root, key) {
         .Some(value) => match value.as_bool() {
             .Some(flag) => .Some(flag),
@@ -634,7 +634,7 @@ priv fn json_bool(root: std.json.Value, key: str) -> Option<bool> {
     }
 }
 
-priv fn json_list(root: std.json.Value, key: str) -> Option<buf<std.json.Value>> {
+pub fn json_list(root: std.json.Value, key: str) -> Option<buf<std.json.Value>> {
     match json_field(root, key) {
         .Some(value) => match value {
             .List { items } => .Some(items),
@@ -644,7 +644,7 @@ priv fn json_list(root: std.json.Value, key: str) -> Option<buf<std.json.Value>>
     }
 }
 
-priv fn spotify_artist_names(row: std.json.Value) -> str {
+pub fn spotify_artist_names(row: std.json.Value) -> str {
     let out: str = ""
     match json_list(row, "artists") {
         .Some(items) => {
@@ -664,7 +664,7 @@ priv fn spotify_artist_names(row: std.json.Value) -> str {
     out
 }
 
-priv fn spotify_image(row: std.json.Value) -> Option<str> {
+pub fn spotify_image(row: std.json.Value) -> Option<str> {
     match json_list(row, "images") {
         .Some(images) => {
             for i in 0..std.buf.len(images) {
@@ -680,7 +680,7 @@ priv fn spotify_image(row: std.json.Value) -> Option<str> {
     }
 }
 
-priv fn spotify_external_url(row: std.json.Value, kind: str, id: str) -> str {
+pub fn spotify_external_url(row: std.json.Value, kind: str, id: str) -> str {
     match json_field(row, "external_urls") {
         .Some(urls) => {
             let url: str = json_string(urls, "spotify") ?? ""
@@ -2167,6 +2167,9 @@ priv fn test_settings() -> antra.config.Settings {
         ollama_model: "",
         ollama_timeout_seconds: 120i64,
         artwork_hosts: Vec.new(),
+        artwork_cache_ttl_seconds: 86400i64,
+        artwork_cache_max_entries: 256i64,
+        artwork_timeout_seconds: 15i64,
         spotify_client_id: "",
         spotify_client_secret: "",
         spotify_market: "US",
@@ -3076,7 +3079,7 @@ pub enum MetadataTarget {
     MusicBrainzRelease { mbid: str }
 }
 
-priv fn is_two_letter_storefront(seg: str) -> bool {
+pub fn is_two_letter_storefront(seg: str) -> bool {
     if seg.len() != 2u64 {
         return false
     }
@@ -3085,7 +3088,7 @@ priv fn is_two_letter_storefront(seg: str) -> bool {
     a >= 97u8 && a <= 122u8 && b >= 97u8 && b <= 122u8
 }
 
-priv fn is_spotify_id(id: str) -> bool {
+pub fn is_spotify_id(id: str) -> bool {
     if id.len() == 0u64 || id.len() > 64u64 {
         return false
     }
@@ -3118,7 +3121,7 @@ priv fn is_apple_playlist_id(id: str) -> bool {
     true
 }
 
-priv fn query_value_raw(query: str, key: str) -> Option<str> {
+pub fn query_value_raw(query: str, key: str) -> Option<str> {
     if query.len() == 0u64 {
         return .None
     }
@@ -3134,7 +3137,7 @@ priv fn query_value_raw(query: str, key: str) -> Option<str> {
     .None
 }
 
-priv fn split_path_segments(path: str) -> Vec<str> {
+pub fn split_path_segments(path: str) -> Vec<str> {
     let out: Vec<str> = Vec.new()
     for part in path.split("/") {
         if part.len() > 0u64 {
@@ -3252,7 +3255,7 @@ priv fn is_mbid(raw: str) -> bool {
     true
 }
 
-priv fn is_amazon_music_host(host: str) -> bool {
+pub fn is_amazon_music_host(host: str) -> bool {
     host == "music.amazon.com"
         || host == "music.amazon.co.uk"
         || host == "music.amazon.de"
@@ -3714,7 +3717,7 @@ priv fn split_apple_artists(artist_name: str) -> Vec<str> {
     out
 }
 
-priv fn upscale_itunes_artwork_size(url: str, size_text: str) -> str {
+pub fn upscale_itunes_artwork_size(url: str, size_text: str) -> str {
     if !url.ends_with("bb.jpg") {
         return url.clone()
     }
@@ -3758,7 +3761,7 @@ priv fn itunes_metadata_artwork(raw: Option<str>) -> Option<str> {
     }
 }
 
-priv fn normalize_release_date(raw: Option<str>) -> Option<str> {
+pub fn normalize_release_date(raw: Option<str>) -> Option<str> {
     match raw {
         .Some(text) => {
             let trimmed: str = text.trim().clone()
@@ -4655,13 +4658,13 @@ priv fn metadata_get_json_with_ua(
     parsed
 }
 
-priv fn metadata_get_json(
+pub fn metadata_get_json(
     url: str,
 ) -> std.json.Value needs { antra.upstream.UpstreamHttp } fails { antra.errors.AppError } {
     metadata_get_json_with_ua(url, "")?
 }
 
-priv fn url_encode_value(value: str) -> str {
+pub fn url_encode_value(value: str) -> str {
     let out: str = ""
     std.url.encode_component(mut out, value)
     out
@@ -4681,7 +4684,7 @@ priv fn push_unique_genre(mut genres: Vec<str>, raw: str) {
     genres.push(t)
 }
 
-priv fn sanitize_sp_dc(raw: str) -> Option<str> {
+pub fn sanitize_sp_dc(raw: str) -> Option<str> {
     let t: str = raw.trim().clone()
     if t.len() == 0u64 || t.len() > MAX_SP_DC_BYTES {
         return .None
@@ -4751,7 +4754,7 @@ priv fn invalidate_spotify_web_token(cache: SpotifyTokenCache, token: str) {
     )
 }
 
-priv fn fetch_spotify_web_token(
+pub fn fetch_spotify_web_token(
     sp_dc: str,
     cache: SpotifyTokenCache,
     now_ns: u64,
@@ -4823,7 +4826,7 @@ priv fn spotify_partner_gql_query_once(
     (resp.status, .Some(parsed))
 }
 
-priv fn spotify_partner_gql_query(
+pub fn spotify_partner_gql_query(
     cache: SpotifyTokenCache,
     sp_dc: str,
     mut token: str,
@@ -4852,7 +4855,7 @@ priv fn spotify_partner_gql_query(
     retry_val
 }
 
-priv fn spotify_cover_from_sources(container: std.json.Value) -> Option<str> {
+pub fn spotify_cover_from_sources(container: std.json.Value) -> Option<str> {
     match json_field(container, "coverArt") {
         .Some(ca) => match json_list(ca, "sources") {
             .Some(sources) => {

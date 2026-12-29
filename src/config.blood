@@ -24,6 +24,9 @@ pub struct Settings {
     pub ollama_model: str
     pub ollama_timeout_seconds: i64
     pub artwork_hosts: Vec<str>
+    pub artwork_cache_ttl_seconds: i64
+    pub artwork_cache_max_entries: i64
+    pub artwork_timeout_seconds: i64
     pub spotify_client_id: str
     pub spotify_client_secret: str
     pub spotify_market: str
@@ -249,6 +252,9 @@ pub fn load() -> Settings needs { std.sys.Env } {
         ollama_model: env_trimmed_or("OLLAMA_MODEL", "qwen3.5:0.8b-mlx"),
         ollama_timeout_seconds: env_positive_int("OLLAMA_TIMEOUT", 120i64),
         artwork_hosts: env_list("ANTRA_API_ARTWORK_HOSTS", default_artwork_hosts()),
+        artwork_cache_ttl_seconds: env_nonnegative_int("ANTRA_API_ARTWORK_CACHE_TTL_SECONDS", 86400i64),
+        artwork_cache_max_entries: env_positive_int("ANTRA_API_ARTWORK_CACHE_MAX_ENTRIES", 256i64),
+        artwork_timeout_seconds: env_positive_int("ANTRA_API_ARTWORK_TIMEOUT_SECONDS", 15i64),
         spotify_client_id: env_trimmed("SPOTIFY_CLIENT_ID", ""),
         spotify_client_secret: env_trimmed("SPOTIFY_CLIENT_SECRET", ""),
         spotify_market: env_trimmed_or("SPOTIFY_MARKET", "US"),
@@ -803,5 +809,36 @@ test "p69 library organizer env settings parse safely and keep snapshot unchange
         assert !snap.contains("library_single_template")
         assert !snap.contains("library_playlist_folder")
         assert !snap.contains("Mixes")
+    }
+}
+
+test "p70 artwork cache and timeout env settings parse safely and stay out of snapshot" {
+    provide { std.sys.Env.Test } {
+        let d: Settings = load()
+        assert d.artwork_cache_ttl_seconds == 86400i64
+        assert d.artwork_cache_max_entries == 256i64
+        assert d.artwork_timeout_seconds == 15i64
+
+        std.sys.Env.Test.set("ANTRA_API_ARTWORK_CACHE_TTL_SECONDS", "3600")
+        std.sys.Env.Test.set("ANTRA_API_ARTWORK_CACHE_MAX_ENTRIES", "64")
+        std.sys.Env.Test.set("ANTRA_API_ARTWORK_TIMEOUT_SECONDS", "9")
+        let s: Settings = load()
+        assert s.artwork_cache_ttl_seconds == 3600i64
+        assert s.artwork_cache_max_entries == 64i64
+        assert s.artwork_timeout_seconds == 9i64
+
+        std.sys.Env.Test.set("ANTRA_API_ARTWORK_CACHE_TTL_SECONDS", "0")
+        assert load().artwork_cache_ttl_seconds == 0i64
+        std.sys.Env.Test.set("ANTRA_API_ARTWORK_CACHE_TTL_SECONDS", "-1")
+        std.sys.Env.Test.set("ANTRA_API_ARTWORK_CACHE_MAX_ENTRIES", "0")
+        std.sys.Env.Test.set("ANTRA_API_ARTWORK_TIMEOUT_SECONDS", "bad")
+        let fb: Settings = load()
+        assert fb.artwork_cache_ttl_seconds == 86400i64
+        assert fb.artwork_cache_max_entries == 256i64
+        assert fb.artwork_timeout_seconds == 15i64
+
+        let snap: str = snapshot_json(s)
+        assert !snap.contains("artwork_cache")
+        assert !snap.contains("artwork_timeout")
     }
 }

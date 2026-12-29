@@ -716,7 +716,7 @@ of scope; only backend capabilities usable through the HTTP API, CLI, and librar
     identity-index rebuild and smart-dedup moving sidecars and rewriting `.m3u`, path traversal
     and symlink escape rejection, dry-run vs write behavior, and restart persistence tests.
 
-- [ ] P70: Catalog, discovery, availability, and artwork proxy (working HTTP surfaces).
+- [x] P70: Catalog, discovery, availability, and artwork proxy (working HTTP surfaces).
   - Scope: add `src/discovery.blood` and extend `src/catalog.blood` to implement artist
     discography grouped by release type with paging (Apple, Amazon, Spotify with `sp_dc`
     fallback), discovery charts/home feed and genre facets (Apple plus optional Spotify),

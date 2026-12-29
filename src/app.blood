@@ -1120,30 +1120,8 @@ priv fn validate_optional_bool_query(req: http.Request, name: str) -> bool fails
     true
 }
 
-priv fn validate_artwork_size_query(req: http.Request) -> bool fails { antra.errors.AppError } {
-    match query_param(req.query(), "size")? {
-        .None => (),
-        .Some(raw) => {
-            let value: i64 = try {
-                std.text.parse_i64(raw.trim())?
-            } catch {
-                _ => fail antra.errors.bad_request("size must be an integer between 16 and 3000"),
-            }
-            if value < 16i64 || value > 3000i64 {
-                fail antra.errors.bad_request("size must be an integer between 16 and 3000")
-            }
-        },
-    }
-    true
-}
-
 priv fn download_format_supported(raw: str) -> bool {
     antra.download.is_supported_format(raw)
-}
-
-priv fn has_http_url_scheme(url: str) -> bool {
-    let value: str = std.text.lower(url.trim())
-    value.starts_with("http://") || value.starts_with("https://")
 }
 
 priv fn unicode_char_count(s: str) -> u64 {
@@ -1157,99 +1135,10 @@ priv fn unicode_char_count(s: str) -> u64 {
     count
 }
 
-priv fn artwork_url_host(url: str) -> str {
-    let lower: str = std.text.lower(url.trim())
-    let rest: str = if lower.starts_with("https://") {
-        lower[8u64..lower.len()].clone()
-    } else if lower.starts_with("http://") {
-        lower[7u64..lower.len()].clone()
-    } else {
-        return ""
-    }
-    let end: u64 = 0u64
-    let done: bool = false
-    while end < rest.len() && !done {
-        let b: u8 = rest.byte(end)
-        if b == 47u8 || b == 63u8 || b == 35u8 {
-            done = true
-        } else {
-            end = end + 1u64
-        }
-    }
-    let authority: str = rest[0u64..end].clone()
-    let at: u64 = 0u64
-    let seen_at: bool = false
-    for i in 0..authority.len() {
-        if authority.byte(i) == 64u8 {
-            at = i
-            seen_at = true
-        }
-    }
-    let host_port: str = if seen_at {
-        authority[at + 1u64..authority.len()].clone()
-    } else {
-        authority
-    }
-    if host_port.starts_with("[") {
-        for i in 1..host_port.len() {
-            if host_port.byte(i) == 93u8 {
-                return host_port[1u64..i].clone()
-            }
-        }
-        return host_port
-    }
-    let colon: u64 = 0u64
-    let seen_colon: bool = false
-    for i in 0..host_port.len() {
-        if host_port.byte(i) == 58u8 && !seen_colon {
-            colon = i
-            seen_colon = true
-        }
-    }
-    if seen_colon {
-        return host_port[0u64..colon].clone()
-    }
-    host_port
-}
-
-priv fn artwork_host_allowed(host: str, allowed_hosts: Vec<str>) -> bool {
-    if host.len() == 0u64 {
-        return false
-    }
-    for entry in allowed_hosts {
-        let candidate: str = std.text.lower(entry.trim())
-        if candidate.len() > 0u64 {
-            if host == candidate || host.ends_with(".${candidate}") {
-                return true
-            }
-        }
-    }
-    false
-}
-
 priv fn validate_track_metadata_query(req: http.Request) -> bool fails { antra.errors.AppError } {
     let _url: str = required_query_trimmed(req, "url", "url is required")?
     let _: bool = validate_optional_bool_query(req, "fetch_lyrics")?
     let _: bool = validate_optional_bool_query(req, "enrich_album_data")?
-    true
-}
-
-priv fn validate_artwork_query(
-    req: http.Request,
-    settings: antra.config.Settings,
-) -> bool fails { antra.errors.AppError } {
-    let url: str = required_query_trimmed(req, "url", "url is required")?
-    let _: bool = validate_artwork_size_query(req)?
-    if !has_http_url_scheme(url) {
-        fail antra.errors.unsafe_request("artwork url must be http(s)")
-    }
-    if url.contains("\\") {
-        fail antra.errors.unsafe_request("artwork url must not contain backslashes")
-    }
-    let host: str = artwork_url_host(url)
-    if !artwork_host_allowed(host, settings.artwork_hosts) {
-        fail antra.errors.unsafe_request("artwork host '${host}' is not allowlisted")
-    }
     true
 }
 
@@ -1266,11 +1155,6 @@ priv fn validate_track_download_query(req: http.Request) -> bool fails { antra.e
             }
         },
     }
-    true
-}
-
-priv fn validate_availability_query(req: http.Request) -> bool fails { antra.errors.AppError } {
-    let _url: str = required_query_trimmed(req, "url", "url is required")?
     true
 }
 
@@ -1511,14 +1395,231 @@ priv fn handle_artists_search(
 priv fn handle_artwork(
     req: http.Request,
     settings: antra.config.Settings,
+    artwork_cache: antra.discovery.ArtworkCache,
     request_id: str,
-) -> http.Response {
-    let _: bool = try {
-        validate_artwork_query(req, settings)?
+) -> http.Response needs { antra.upstream.UpstreamHttp, std.sys.Clock } {
+    let url: str = try {
+        required_query_raw(req, "url", "url is required")?
     } catch {
         error => return error_response_with_id(error, request_id),
     }
-    feature_unavailable_response(request_id, "metadata")
+    let size_raw: Option<str> = try {
+        query_param(req.query(), "size")?
+    } catch {
+        error => return error_response_with_id(error, request_id),
+    }
+    let now_ns: u64 = std.sys.Clock.now()
+    let fetched: antra.discovery.ArtworkFetchResult = try {
+        antra.discovery.fetch_artwork_proxy(url, size_raw, settings, artwork_cache, now_ns)?
+    } catch {
+        error => return error_response_with_id(error, request_id),
+    }
+    let len_text: str = std.text.show(fetched.bytes.len())
+    http.Response.bytes(200u16, fetched.bytes)
+        .with_header("Content-Type", fetched.content_type)
+        .with_header("Content-Length", len_text)
+        .with_header("Cache-Control", "public, max-age=86400")
+        .with_header("X-Content-Type-Options", "nosniff")
+        .with_header("X-Artwork-Cache", fetched.cache_status)
+}
+
+priv fn parse_optional_u64_query(
+    req: http.Request,
+    name: str,
+    fallback: u64,
+    min_val: u64,
+    max_val: u64,
+) -> u64 fails { antra.errors.AppError } {
+    match query_param(req.query(), name)? {
+        .None => fallback,
+        .Some(raw) => {
+            let t: str = raw.trim().clone()
+            if t.len() == 0u64 {
+                return fallback
+            }
+            let parsed: i64 = try {
+                std.text.parse_i64(t)?
+            } catch {
+                _ => fail antra.errors.bad_request("${name} must be an integer between ${min_val} and ${max_val}"),
+            }
+            if parsed < min_val.to_i64() || parsed > max_val.to_i64() {
+                fail antra.errors.bad_request("${name} must be an integer between ${min_val} and ${max_val}")
+            }
+            parsed.to_u64()
+        },
+    }
+}
+
+priv fn handle_discography(
+    req: http.Request,
+    settings: antra.config.Settings,
+    spotify_cache: antra.catalog.SpotifyTokenCache,
+    request_id: str,
+) -> http.Response needs { antra.upstream.UpstreamHttp, std.sys.Clock } {
+    let artist_url_opt: Option<str> = try {
+        query_param(req.query(), "artist_url")?
+    } catch {
+        error => return error_response_with_id(error, request_id),
+    }
+    let url_fallback: Option<str> = try {
+        match artist_url_opt {
+            .Some(v) => if v.trim().len() > 0u64 { .Some(v) } else { query_param(req.query(), "url")? },
+            .None => query_param(req.query(), "url")?,
+        }
+    } catch {
+        error => return error_response_with_id(error, request_id),
+    }
+    let artist_name_opt: Option<str> = try {
+        query_param(req.query(), "artist")?
+    } catch {
+        error => return error_response_with_id(error, request_id),
+    }
+    let source_raw: str = try {
+        (query_param(req.query(), "source")? ?? "apple").clone()
+    } catch {
+        error => return error_response_with_id(error, request_id),
+    }
+    let storefront_raw: str = try {
+        (query_param(req.query(), "storefront")? ?? "us").clone()
+    } catch {
+        error => return error_response_with_id(error, request_id),
+    }
+    let release_type_raw: Option<str> = try {
+        match query_param(req.query(), "release_type")? {
+            .Some(v) => if v.trim().len() > 0u64 { .Some(v) } else { query_param(req.query(), "group")? },
+            .None => query_param(req.query(), "group")?,
+        }
+    } catch {
+        error => return error_response_with_id(error, request_id),
+    }
+    let limit: u64 = try {
+        parse_optional_u64_query(req, "limit", 50u64, 1u64, 200u64)?
+    } catch {
+        error => return error_response_with_id(error, request_id),
+    }
+    let offset: u64 = try {
+        parse_optional_u64_query(req, "offset", 0u64, 0u64, 10000i64.to_u64())?
+    } catch {
+        error => return error_response_with_id(error, request_id),
+    }
+    let source: str = try {
+        antra.discovery.validate_discovery_source(source_raw, true)?
+    } catch {
+        error => return error_response_with_id(error, request_id),
+    }
+    let release_type: str = try {
+        antra.discovery.validate_release_type_filter(release_type_raw)?
+    } catch {
+        error => return error_response_with_id(error, request_id),
+    }
+    let now_ns: u64 = std.sys.Clock.now()
+    let clean_url: Option<str> = match url_fallback {
+        .Some(v) => if v.trim().len() > 0u64 { .Some(v) } else { .None },
+        .None => .None,
+    }
+    let clean_name: Option<str> = match artist_name_opt {
+        .Some(v) => if v.trim().len() > 0u64 { .Some(v) } else { .None },
+        .None => .None,
+    }
+    let res: antra.discovery.DiscographyResponse = try {
+        antra.discovery.fetch_discography(
+            antra.discovery.DiscographyQuery {
+                artist_url: clean_url,
+                artist_name: clean_name,
+                source,
+                storefront: storefront_raw,
+                release_type,
+                limit,
+                offset,
+            },
+            settings,
+            spotify_cache,
+            now_ns,
+        )?
+    } catch {
+        error => return error_response_with_id(error, request_id),
+    }
+    http.Response.json(200u16, antra.discovery.discography_response_value(res))
+}
+
+priv fn handle_discovery(
+    req: http.Request,
+    settings: antra.config.Settings,
+    spotify_cache: antra.catalog.SpotifyTokenCache,
+    request_id: str,
+) -> http.Response needs { antra.upstream.UpstreamHttp, std.sys.Clock } {
+    let source_raw: str = try {
+        (query_param(req.query(), "source")? ?? "apple").clone()
+    } catch {
+        error => return error_response_with_id(error, request_id),
+    }
+    let storefront_raw: str = try {
+        (query_param(req.query(), "storefront")? ?? "us").clone()
+    } catch {
+        error => return error_response_with_id(error, request_id),
+    }
+    let kind_raw: str = try {
+        (query_param(req.query(), "kind")? ?? "song").clone()
+    } catch {
+        error => return error_response_with_id(error, request_id),
+    }
+    let genre_id_raw: Option<str> = try {
+        query_param(req.query(), "genre_id")?
+    } catch {
+        error => return error_response_with_id(error, request_id),
+    }
+    let limit: u64 = try {
+        parse_optional_u64_query(req, "limit", 25u64, 1u64, 100u64)?
+    } catch {
+        error => return error_response_with_id(error, request_id),
+    }
+    let now_ns: u64 = std.sys.Clock.now()
+    let res: antra.discovery.DiscoveryResponse = try {
+        antra.discovery.fetch_discovery_feed(
+            source_raw,
+            storefront_raw,
+            kind_raw,
+            genre_id_raw,
+            limit,
+            settings,
+            spotify_cache,
+            now_ns,
+        )?
+    } catch {
+        error => return error_response_with_id(error, request_id),
+    }
+    http.Response.json(200u16, antra.discovery.discovery_response_value(res))
+}
+
+priv fn handle_discovery_genres(
+    req: http.Request,
+    settings: antra.config.Settings,
+    spotify_cache: antra.catalog.SpotifyTokenCache,
+    request_id: str,
+) -> http.Response needs { antra.upstream.UpstreamHttp, std.sys.Clock } {
+    let source_raw: str = try {
+        (query_param(req.query(), "source")? ?? "apple").clone()
+    } catch {
+        error => return error_response_with_id(error, request_id),
+    }
+    let storefront_raw: str = try {
+        (query_param(req.query(), "storefront")? ?? "us").clone()
+    } catch {
+        error => return error_response_with_id(error, request_id),
+    }
+    let now_ns: u64 = std.sys.Clock.now()
+    let res: antra.discovery.GenresResponse = try {
+        antra.discovery.fetch_discovery_genres(
+            source_raw,
+            storefront_raw,
+            settings,
+            spotify_cache,
+            now_ns,
+        )?
+    } catch {
+        error => return error_response_with_id(error, request_id),
+    }
+    http.Response.json(200u16, antra.discovery.genres_response_value(res))
 }
 
 priv fn parse_optional_bool_query(
@@ -1889,13 +1990,29 @@ priv fn handle_track_download(
     response
 }
 
-priv fn handle_availability(req: http.Request, request_id: str) -> http.Response {
-    let _: bool = try {
-        validate_availability_query(req)?
+priv fn handle_availability(
+    req: http.Request,
+    settings: antra.config.Settings,
+    spotify_cache: antra.catalog.SpotifyTokenCache,
+    request_id: str,
+) -> http.Response needs { antra.upstream.UpstreamHttp, std.sys.Clock } {
+    let url: str = try {
+        required_query_trimmed(req, "url", "url is required")?
     } catch {
         error => return error_response_with_id(error, request_id),
     }
-    feature_unavailable_response(request_id, "availability")
+    let markets_raw: Option<str> = try {
+        query_param(req.query(), "markets")?
+    } catch {
+        error => return error_response_with_id(error, request_id),
+    }
+    let now_ns: u64 = std.sys.Clock.now()
+    let res: antra.discovery.AvailabilityResponse = try {
+        antra.discovery.fetch_availability(url, markets_raw, settings, spotify_cache, now_ns)?
+    } catch {
+        error => return error_response_with_id(error, request_id),
+    }
+    http.Response.json(200u16, antra.discovery.availability_response_value(res))
 }
 
 priv fn handle_suggest_get(req: http.Request, request_id: str) -> http.Response {
@@ -2032,6 +2149,11 @@ layer AntraApp: http.App needs { std.sys.Env, std.sys.Clock, std.sys.Fs, std.sys
     defer antra.catalog.release_spotify_token_cache(move spotify_cache)
     let isrc_cache: antra.catalog.IsrcCache = antra.catalog.new_isrc_cache(1024u64)
     defer antra.catalog.release_isrc_cache(move isrc_cache)
+    let artwork_cache: antra.discovery.ArtworkCache = antra.discovery.new_artwork_cache(
+        antra.discovery.DEFAULT_ARTWORK_CACHE_MAX_ENTRIES,
+        antra.discovery.DEFAULT_ARTWORK_CACHE_TTL_SECONDS,
+    )
+    defer antra.discovery.release_artwork_cache(move artwork_cache)
 
     fn routes(mut b: http.RouterBuilder) fails { http.RouteConflict } {
         b.add(.Get, "/", 1u32)?
@@ -2125,12 +2247,13 @@ layer AntraApp: http.App needs { std.sys.Env, std.sys.Clock, std.sys.Fs, std.sys
             21u32 => handle_file_tag(req, settings, request_id),
             22u32 => handle_search(req, settings, spotify_cache, request_id),
             23u32 => handle_artists_search(req, settings, spotify_cache, request_id),
-            24u32 => feature_unavailable_response(request_id, "discography"),
-            25u32 | 26u32 => feature_unavailable_response(request_id, "discovery"),
+            24u32 => handle_discography(req, settings, spotify_cache, request_id),
+            25u32 => handle_discovery(req, settings, spotify_cache, request_id),
+            26u32 => handle_discovery_genres(req, settings, spotify_cache, request_id),
             27u32 => handle_track_metadata(req, settings, spotify_cache, isrc_cache, request_id),
-            28u32 => handle_artwork(req, settings, request_id),
+            28u32 => handle_artwork(req, settings, artwork_cache, request_id),
             29u32 => handle_track_download(req, settings, spotify_cache, isrc_cache, request_id),
-            30u32 => handle_availability(req, request_id),
+            30u32 => handle_availability(req, settings, spotify_cache, request_id),
             31u32 => handle_suggest_get(req, request_id),
             32u32 => handle_suggest_post(req, request_id),
             _ => error_response_with_id(antra.errors.not_found("route not found"), request_id),
@@ -2578,7 +2701,7 @@ test "system status reports partial feature availability with real booleans" {
         let unported: str = "{\"available\":false,\"error\":\"feature is not yet ported to the Blood-native engine\"}"
         let native_on: str = "{\"available\":true}"
         let files: str = "{\"available\":false,\"error\":\"only POST /api/v1/files/inspect is ported; analyze, lyrics and tagging are not\"}"
-        let expected: str = "{\"engine_path\":\"/engine\",\"engine_found\":true,\"available\":true,\"features\":{\"search\":${native_on},\"metadata\":${native_on},\"discography\":${unported},\"discovery\":${unported},\"availability\":${unported},\"library\":${native_on},\"cleanup\":${native_on},\"files\":${files},\"lyrics\":${unported},\"tagger\":${native_on},\"playlist\":${native_on},\"loudness\":${unported}}}"
+        let expected: str = "{\"engine_path\":\"/engine\",\"engine_found\":true,\"available\":true,\"features\":{\"search\":${native_on},\"metadata\":${native_on},\"discography\":${native_on},\"discovery\":${native_on},\"availability\":${native_on},\"library\":${native_on},\"cleanup\":${native_on},\"files\":${files},\"lyrics\":${unported},\"tagger\":${native_on},\"playlist\":${native_on},\"loudness\":${unported}}}"
         assert response_text(resp) == expected
     }
 }
@@ -3476,24 +3599,36 @@ priv struct CatalogRouteCase {
     request_id: str
 }
 
-test "catalog routes return exact feature unavailable envelopes" {
+test "catalog routes return native responses and map malformed upstream JSON to 502" {
     provide { std.sys.Env.Test, std.sys.Clock.Fixed, std.sys.MemFs, std.sys.Process.Test, antra.upstream.StubUpstreamHttp, AntraApp } {
         std.sys.Env.Test.set("ANTRA_ENGINE_PATH", "/missing-engine")
         std.sys.Env.Test.set("ANTRA_API_RATE_LIMIT", "30")
-        let reason: str = "feature is not yet ported to the Blood-native engine"
-        let cases: [CatalogRouteCase; 3] = [
-            CatalogRouteCase { target: "/api/v1/discography?artist_url=http%3A%2F%2F127.0.0.1%3A9%2Fnot-a-real-host", request_id: "cat-disc" },
-            CatalogRouteCase { target: "/api/v1/discovery?source=apple&storefront=us&genre_id=1", request_id: "cat-discovery" },
-            CatalogRouteCase { target: "/api/v1/discovery/genres?source=spotify&storefront=gb", request_id: "cat-genres" },
-        ]
-        for c in cases {
-            let resp: http.Response = app_call(.Get, c.target, "X-Request-ID: ${c.request_id}\r\n")
-            assert resp.status == 503u16
-            assert_error_headers(resp, c.request_id)
-            let body: str = response_text(resp)
-            assert body == "{\"error\":{\"code\":\"feature_unavailable\",\"message\":\"${reason}\",\"details\":null},\"request_id\":\"${c.request_id}\"}"
-            assert !body.contains("127.0.0.1")
-        }
+
+        // Disallowed artist URL host returns 400 without echoing host/IP.
+        let bad_disc: http.Response = app_call(.Get, "/api/v1/discography?artist_url=http%3A%2F%2F127.0.0.1%3A9%2Fnot-a-real-host", "X-Request-ID: cat-disc\r\n")
+        assert bad_disc.status == 400u16
+        assert_error_headers(bad_disc, "cat-disc")
+        let bad_disc_body: str = response_text(bad_disc)
+        assert bad_disc_body.contains("\"code\":\"bad_request\"")
+        assert !bad_disc_body.contains("127.0.0.1")
+
+        // Malformed upstream JSON maps to 502 upstream_error.
+        stub_upstream_json(200u16, "{not-json")
+        let bad_json: http.Response = app_call(.Get, "/api/v1/discovery?source=apple&storefront=us&genre_id=14", "X-Request-ID: cat-discovery-bad\r\n")
+        assert bad_json.status == 502u16
+        assert_error_headers(bad_json, "cat-discovery-bad")
+        assert response_text(bad_json).contains("\"code\":\"upstream_error\"")
+
+        // Genres endpoint works natively with Apple fallback when Spotify creds are absent.
+        let genres: http.Response = app_call(.Get, "/api/v1/discovery/genres?source=spotify&storefront=gb", "X-Request-ID: cat-genres\r\n")
+        assert genres.status == 200u16
+        assert genres.header(REQUEST_ID_HEADER) == .Some("cat-genres")
+        let genres_body: str = response_text(genres)
+        assert genres_body.contains("\"source\":\"apple\"")
+        assert genres_body.contains("\"storefront\":\"gb\"")
+        assert genres_body.contains("\"count\":24")
+
+        // Missing query on search and artists/search returns 400.
         let missing_query: http.Response = app_call(.Get, "/api/v1/search", "X-Request-ID: cat-empty\r\n")
         assert missing_query.status == 400u16
         assert_error_headers(missing_query, "cat-empty")
@@ -3502,6 +3637,17 @@ test "catalog routes return exact feature unavailable envelopes" {
         assert missing_artist_query.status == 400u16
         assert_error_headers(missing_artist_query, "cat-artist-empty")
         assert response_text(missing_artist_query) == "{\"error\":{\"code\":\"bad_request\",\"message\":\"q is required\",\"details\":null},\"request_id\":\"cat-artist-empty\"}"
+
+        // Native Apple discography grouped & paged response over HTTP.
+        stub_upstream_json(200u16, "{\"resultCount\":3,\"results\":[{\"wrapperType\":\"artist\",\"artistId\":3296287,\"artistName\":\"Queen\",\"artistLinkUrl\":\"https://music.apple.com/us/artist/queen/3296287\"},{\"wrapperType\":\"collection\",\"collectionId\":1,\"collectionName\":\"A Night At The Opera\",\"artistName\":\"Queen\",\"collectionType\":\"Album\",\"trackCount\":12,\"releaseDate\":\"1975-11-21T08:00:00Z\"},{\"wrapperType\":\"collection\",\"collectionId\":2,\"collectionName\":\"Killer Queen - Single\",\"artistName\":\"Queen\",\"collectionType\":\"Album\",\"trackCount\":1,\"releaseDate\":\"1974-10-11T08:00:00Z\"}]}")
+        let disc: http.Response = app_call(.Get, "/api/v1/discography?artist_url=https%3A%2F%2Fmusic.apple.com%2Fus%2Fartist%2Fqueen%2F3296287&limit=1&offset=0", "X-Request-ID: cat-disc-ok\r\n")
+        assert disc.status == 200u16
+        let disc_body: str = response_text(disc)
+        assert disc_body.contains("\"total_count\":2")
+        assert disc_body.contains("\"has_more\":true")
+        assert disc_body.contains("\"next_offset\":1")
+        assert disc_body.contains("\"album\":1")
+        assert disc_body.contains("\"single\":1")
     }
 }
 
@@ -3652,14 +3798,13 @@ priv struct StubErrorCase {
     message: str
 }
 
-test "metadata download and availability stubs validate inputs before feature unavailability" {
+test "metadata download and availability validate inputs and report market availability" {
     provide { std.sys.Env.Test, std.sys.Clock.Fixed, std.sys.MemFs, std.sys.Process.Test, antra.upstream.StubUpstreamHttp, AntraApp } {
         std.sys.Env.Test.set("ANTRA_ENGINE_PATH", "/missing-engine")
         std.sys.Env.Test.set("ANTRA_API_RATE_LIMIT", "100")
         std.sys.Env.Test.set("APPLE_MIRROR_URL", "")
         std.sys.Env.Test.set("QOBUZ_MIRROR_URL", "")
         std.sys.Env.Test.set("TIDAL_MIRROR_URL", "")
-        let reason: str = "feature is not yet ported to the Blood-native engine"
         let stream_off: http.Response = app_call(
             .Get,
             "/api/v1/track/download?url=http%3A%2F%2F127.0.0.1%3A9%2Ftrack",
@@ -3680,14 +3825,29 @@ test "metadata download and availability stubs validate inputs before feature un
         assert_error_headers(no_mirror, "p44-dl-flac")
         assert response_text(no_mirror) == "{\"error\":{\"code\":\"feature_unavailable\",\"message\":\"no streaming mirror is configured; set APPLE_MIRROR_URL, QOBUZ_MIRROR_URL, or TIDAL_MIRROR_URL and allowlist its host\",\"details\":null},\"request_id\":\"p44-dl-flac\"}"
 
+        stub_upstream_json(200u16, "{\"resultCount\":2,\"results\":[{\"wrapperType\":\"collection\",\"collectionId\":1440818890,\"collectionName\":\"Opera\",\"artistName\":\"Queen\",\"copyright\":\"EMI\",\"upc\":\"123456\",\"trackCount\":1},{\"wrapperType\":\"track\",\"kind\":\"song\",\"trackId\":1}]}")
+        stub_upstream_json(200u16, "{\"resultCount\":0,\"results\":[]}")
         let avail: http.Response = app_call(
             .Get,
-            "/api/v1/availability?url=https%3A%2F%2Fexample.com%2Falbum",
+            "/api/v1/availability?url=https%3A%2F%2Fmusic.apple.com%2Fus%2Falbum%2Fopera%2F1440818890&markets=us,gb",
             "X-Request-ID: p44-avail\r\n",
         )
-        assert avail.status == 503u16
-        assert_error_headers(avail, "p44-avail")
-        assert response_text(avail) == "{\"error\":{\"code\":\"feature_unavailable\",\"message\":\"${reason}\",\"details\":null},\"request_id\":\"p44-avail\"}"
+        assert avail.status == 200u16
+        assert avail.header(REQUEST_ID_HEADER) == .Some("p44-avail")
+        let avail_body: str = response_text(avail)
+        assert avail_body.contains("\"market_count\":2,\"available_count\":1")
+        assert avail_body.contains("\"label\":\"EMI\",\"upc\":\"123456\"")
+        assert avail_body.contains("\"confirmed_track_count\":1")
+
+        stub_upstream_json(200u16, "not json")
+        let avail_bad: http.Response = app_call(
+            .Get,
+            "/api/v1/availability?url=https%3A%2F%2Fmusic.apple.com%2Fus%2Falbum%2Fopera%2F1440818890&markets=us",
+            "X-Request-ID: p44-avail-bad\r\n",
+        )
+        assert avail_bad.status == 502u16
+        assert_error_headers(avail_bad, "p44-avail-bad")
+        assert response_text(avail_bad).contains("\"code\":\"upstream_error\"")
 
         let errors: [StubErrorCase; 10] = [
             StubErrorCase { target: "/api/v1/track/metadata", request_id: "p44-missing", code: "bad_request", message: "url is required" },
@@ -3717,24 +3877,69 @@ test "metadata download and availability stubs validate inputs before feature un
     }
 }
 
-test "artwork stub enforces scheme and host allowlist before feature unavailability" {
+test "artwork proxy streams validated image bytes with cache and enforces SSRF allowlist" {
     provide { std.sys.Env.Test, std.sys.Clock.Fixed, std.sys.MemFs, std.sys.Process.Test, antra.upstream.StubUpstreamHttp, AntraApp } {
         std.sys.Env.Test.set("ANTRA_ENGINE_PATH", "/missing-engine")
         std.sys.Env.Test.set("ANTRA_API_RATE_LIMIT", "100")
-        let reason: str = "feature is not fully ported to the Blood-native engine"
-        let success: [StubRouteCase; 3] = [
-            StubRouteCase { target: "/api/v1/artwork?url=https%3A%2F%2Fis1-ssl.mzstatic.com%2Fimage%2F300x300bb.jpg&size=300", request_id: "p44-art-ok" },
-            StubRouteCase { target: "/api/v1/artwork?url=http%3A%2F%2Fcdn.scdn.co%2Fa.jpg", request_id: "p44-art-sub" },
-            StubRouteCase { target: "/api/v1/artwork?url=https%3A%2F%2Fuser%40mzstatic.com%3A443%2Fa.jpg", request_id: "p44-art-userinfo" },
-        ]
-        for c in success {
-            let resp: http.Response = app_call(.Get, c.target, "X-Request-ID: ${c.request_id}\r\n")
-            assert resp.status == 503u16
-            assert_error_headers(resp, c.request_id)
-            assert response_text(resp) == "{\"error\":{\"code\":\"feature_unavailable\",\"message\":\"${reason}\",\"details\":null},\"request_id\":\"${c.request_id}\"}"
-        }
 
-        let errors: [StubErrorCase; 16] = [
+        let jpeg: Vec<u8> = Vec.new()
+        jpeg.push(255u8)
+        jpeg.push(216u8)
+        jpeg.push(255u8)
+        jpeg.push(224u8)
+        jpeg.push(0u8)
+        jpeg.push(16u8)
+        let jpeg_headers: http.ClientHeaders = http.ClientHeaders.new()
+        jpeg_headers.set("Content-Type", "image/jpeg") ?? ()
+        antra.upstream.UpstreamStubCtrl.respond(200u16, jpeg_headers, jpeg)
+
+        let first: http.Response = app_call(
+            .Get,
+            "/api/v1/artwork?url=https%3A%2F%2Fis1-ssl.mzstatic.com%2Fimage%2F300x300bb.jpg&size=600",
+            "X-Request-ID: p70-art-miss\r\n",
+        )
+        assert first.status == 200u16
+        assert first.header("Content-Type") == .Some("image/jpeg")
+        assert first.header("Cache-Control") == .Some("public, max-age=86400")
+        assert first.header("X-Content-Type-Options") == .Some("nosniff")
+        assert first.header("X-Artwork-Cache") == .Some("MISS")
+        assert first.body == http.Body.Bytes(jpeg.clone())
+        let sent_req: antra.upstream.UpstreamRequest = antra.upstream.UpstreamStubCtrl.call_at(0u64)
+        assert sent_req.url == "https://is1-ssl.mzstatic.com/image/600x600bb.jpg"
+
+        let cached: http.Response = app_call(
+            .Get,
+            "/api/v1/artwork?url=https%3A%2F%2Fis1-ssl.mzstatic.com%2Fimage%2F300x300bb.jpg&size=600",
+            "X-Request-ID: p70-art-hit\r\n",
+        )
+        assert cached.status == 200u16
+        assert cached.header("X-Artwork-Cache") == .Some("HIT")
+        assert cached.body == http.Body.Bytes(jpeg.clone())
+        assert antra.upstream.UpstreamStubCtrl.call_count() == 1u64
+
+        let png: Vec<u8> = Vec.new()
+        png.push(137u8)
+        png.push(80u8)
+        png.push(78u8)
+        png.push(71u8)
+        png.push(13u8)
+        png.push(10u8)
+        png.push(26u8)
+        png.push(10u8)
+        let png_headers: http.ClientHeaders = http.ClientHeaders.new()
+        png_headers.set("Content-Type", "image/png") ?? ()
+        antra.upstream.UpstreamStubCtrl.respond(200u16, png_headers, png)
+        let upgraded: http.Response = app_call(
+            .Get,
+            "/api/v1/artwork?url=http%3A%2F%2Fcdn.scdn.co%2Fa.png",
+            "X-Request-ID: p70-art-png\r\n",
+        )
+        assert upgraded.status == 200u16
+        assert upgraded.header("Content-Type") == .Some("image/png")
+        assert upgraded.body == http.Body.Bytes(png)
+        assert antra.upstream.UpstreamStubCtrl.call_at(1u64).url == "https://cdn.scdn.co/a.png"
+
+        let errors: [StubErrorCase; 17] = [
             StubErrorCase { target: "/api/v1/artwork", request_id: "p44-art-missing", code: "bad_request", message: "url is required" },
             StubErrorCase { target: "/api/v1/artwork?url=https%3A%2F%2F127.0.0.1%5C%40mzstatic.com%2Fa.jpg", request_id: "p44-art-backslash", code: "unsafe_request", message: "artwork url must not contain backslashes" },
             StubErrorCase { target: "/api/v1/artwork?url=%20", request_id: "p44-art-blank", code: "bad_request", message: "url is required" },
@@ -3745,10 +3950,11 @@ test "artwork stub enforces scheme and host allowlist before feature unavailabil
             StubErrorCase { target: "/api/v1/artwork?url=ftp%3A%2F%2Fmzstatic.com%2Fa.jpg", request_id: "p44-art-ftp", code: "unsafe_request", message: "artwork url must be http(s)" },
             StubErrorCase { target: "/api/v1/artwork?url=file%3A%2F%2F%2Fetc%2Fpasswd", request_id: "p44-art-file", code: "unsafe_request", message: "artwork url must be http(s)" },
             StubErrorCase { target: "/api/v1/artwork?url=mzstatic.com%2Fa.jpg", request_id: "p44-art-noscheme", code: "unsafe_request", message: "artwork url must be http(s)" },
+            StubErrorCase { target: "/api/v1/artwork?url=https%3A%2F%2Fuser%40mzstatic.com%3A443%2Fa.jpg", request_id: "p44-art-userinfo", code: "unsafe_request", message: "artwork url must not contain userinfo" },
             StubErrorCase { target: "/api/v1/artwork?url=https%3A%2F%2Fevil.example%2Fa.jpg", request_id: "p44-art-host", code: "unsafe_request", message: "artwork host 'evil.example' is not allowlisted" },
             StubErrorCase { target: "/api/v1/artwork?url=https%3A%2F%2Fmzstatic.com.evil.example%2Fa.jpg", request_id: "p44-art-suffix", code: "unsafe_request", message: "artwork host 'mzstatic.com.evil.example' is not allowlisted" },
-            StubErrorCase { target: "/api/v1/artwork?url=https%3A%2F%2Fmzstatic.com%40evil.example%2Fa.jpg", request_id: "p44-art-userinfo-bad", code: "unsafe_request", message: "artwork host 'evil.example' is not allowlisted" },
-            StubErrorCase { target: "/api/v1/artwork?url=http%3A%2F%2F127.0.0.1%3A8080%2Fa.jpg", request_id: "p44-art-loopback", code: "unsafe_request", message: "artwork host '127.0.0.1' is not allowlisted" },
+            StubErrorCase { target: "/api/v1/artwork?url=https%3A%2F%2Fmzstatic.com%40evil.example%2Fa.jpg", request_id: "p44-art-userinfo-bad", code: "unsafe_request", message: "artwork url must not contain userinfo" },
+            StubErrorCase { target: "/api/v1/artwork?url=http%3A%2F%2F127.0.0.1%3A8080%2Fa.jpg", request_id: "p44-art-loopback", code: "unsafe_request", message: "artwork url port is not allowed" },
             StubErrorCase { target: "/api/v1/artwork?url=http%3A%2F%2F%5B%3A%3A1%5D%2Fa.jpg", request_id: "p44-art-ipv6", code: "unsafe_request", message: "artwork host '::1' is not allowlisted" },
             StubErrorCase { target: "/api/v1/artwork?url=https%3A%2F%2Fmzstatic.com.%2Fa.jpg", request_id: "p44-art-dot", code: "unsafe_request", message: "artwork host 'mzstatic.com.' is not allowlisted" },
         ]
@@ -3760,8 +3966,11 @@ test "artwork stub enforces scheme and host allowlist before feature unavailabil
         }
 
         std.sys.Env.Test.set("ANTRA_API_ARTWORK_HOSTS", "cdn.example")
+        let custom_headers: http.ClientHeaders = http.ClientHeaders.new()
+        custom_headers.set("Content-Type", "image/jpeg") ?? ()
+        antra.upstream.UpstreamStubCtrl.respond(200u16, custom_headers, jpeg)
         let custom: http.Response = app_call(.Get, "/api/v1/artwork?url=https%3A%2F%2Fcdn.example%2Fa.jpg", "X-Request-ID: p44-art-custom\r\n")
-        assert custom.status == 503u16
+        assert custom.status == 200u16
         let blocked: http.Response = app_call(.Get, "/api/v1/artwork?url=https%3A%2F%2Fmzstatic.com%2Fa.jpg", "X-Request-ID: p44-art-blocked\r\n")
         assert blocked.status == 400u16
         assert response_text(blocked) == "{\"error\":{\"code\":\"unsafe_request\",\"message\":\"artwork host 'mzstatic.com' is not allowlisted\",\"details\":null},\"request_id\":\"p44-art-blocked\"}"
@@ -4227,12 +4436,35 @@ test "route inventory matches Antra contract with native, stub, 405, and omitted
         std.sys.Env.Test.set("QOBUZ_MIRROR_URL", "")
         std.sys.Env.Test.set("TIDAL_MIRROR_URL", "")
         std.sys.Env.Test.set("ANTRA_MIRROR_API_KEY", "")
+        // 1. search
         stub_upstream_json(200u16, "{\"resultCount\":0,\"results\":[]}")
+        // 2. artists/search
         stub_upstream_json(200u16, "{\"resultCount\":0,\"results\":[]}")
+        // 3. discography (?artist=test -> iTunes artist search, empty)
+        stub_upstream_json(200u16, "{\"resultCount\":0,\"results\":[]}")
+        // 4. discovery (iTunes RSS top songs)
+        stub_upstream_json(200u16, "{\"feed\":{\"title\":{\"label\":\"Top Songs\"},\"entry\":[]}}")
+        // 5. track/metadata
         stub_upstream_json(200u16, "{\"resultCount\":1,\"results\":[{\"wrapperType\":\"track\",\"kind\":\"song\",\"trackId\":6781024437,\"trackName\":\"Bohemian Rhapsody\",\"artistName\":\"Queen\",\"collectionName\":\"A Night At The Opera\",\"trackTimeMillis\":355155,\"releaseDate\":\"1975-10-31T12:00:00Z\"}]}")
+        // 6. artwork (is1-ssl.mzstatic.com PNG bytes)
+        let inv_png: Vec<u8> = Vec.new()
+        inv_png.push(137u8)
+        inv_png.push(80u8)
+        inv_png.push(78u8)
+        inv_png.push(71u8)
+        inv_png.push(13u8)
+        inv_png.push(10u8)
+        inv_png.push(26u8)
+        inv_png.push(10u8)
+        let inv_png_h: http.ClientHeaders = http.ClientHeaders.new()
+        inv_png_h.set("Content-Type", "image/png") ?? ()
+        antra.upstream.UpstreamStubCtrl.respond(200u16, inv_png_h, inv_png)
+        // 7. track/download (lookup, mirror resolve, audio bytes)
         stub_upstream_json(200u16, "{\"resultCount\":1,\"results\":[{\"wrapperType\":\"track\",\"kind\":\"song\",\"trackId\":6781024437,\"trackName\":\"Bohemian Rhapsody\",\"artistName\":\"Queen\",\"collectionName\":\"A Night At The Opera\",\"trackTimeMillis\":355155,\"trackNumber\":11,\"discNumber\":1,\"releaseDate\":\"1975-10-31T12:00:00Z\",\"isrc\":\"GBUM71029604\"}]}")
         stub_upstream_json(200u16, "{\"track_id\":6781024437,\"title\":\"Bohemian Rhapsody\",\"artist\":\"Queen\",\"album\":\"A Night At The Opera\",\"quality\":\"LOSSLESS\",\"bitDepth\":24,\"sampleRate\":48000}")
         stub_upstream_json(200u16, "audio-bytes")
+        // 8. availability (single market probe)
+        stub_upstream_json(200u16, "{\"resultCount\":0,\"results\":[]}")
 
         let inventory: [RouteInventoryCase; 34] = [
             RouteInventoryCase { method: .Get, path: "/", target: "/", body: "", content_type: "", kind: "native", expected_status: 200u16, expected_allow: "GET, HEAD" },
@@ -4258,13 +4490,13 @@ test "route inventory matches Antra contract with native, stub, 405, and omitted
             RouteInventoryCase { method: .Post, path: "/api/v1/files/tag", target: "/api/v1/files/tag", body: "{\"path\":\"a.flac\",\"track\":{}}", content_type: "application/json", kind: "native", expected_status: 200u16, expected_allow: "POST" },
             RouteInventoryCase { method: .Get, path: "/api/v1/search", target: "/api/v1/search?q=test", body: "", content_type: "", kind: "native", expected_status: 200u16, expected_allow: "GET, HEAD" },
             RouteInventoryCase { method: .Get, path: "/api/v1/artists/search", target: "/api/v1/artists/search?q=test", body: "", content_type: "", kind: "native", expected_status: 200u16, expected_allow: "GET, HEAD" },
-            RouteInventoryCase { method: .Get, path: "/api/v1/discography", target: "/api/v1/discography?artist=test", body: "", content_type: "", kind: "stub", expected_status: 503u16, expected_allow: "GET, HEAD" },
-            RouteInventoryCase { method: .Get, path: "/api/v1/discovery", target: "/api/v1/discovery", body: "", content_type: "", kind: "stub", expected_status: 503u16, expected_allow: "GET, HEAD" },
-            RouteInventoryCase { method: .Get, path: "/api/v1/discovery/genres", target: "/api/v1/discovery/genres", body: "", content_type: "", kind: "stub", expected_status: 503u16, expected_allow: "GET, HEAD" },
+            RouteInventoryCase { method: .Get, path: "/api/v1/discography", target: "/api/v1/discography?artist=test", body: "", content_type: "", kind: "native", expected_status: 200u16, expected_allow: "GET, HEAD" },
+            RouteInventoryCase { method: .Get, path: "/api/v1/discovery", target: "/api/v1/discovery", body: "", content_type: "", kind: "native", expected_status: 200u16, expected_allow: "GET, HEAD" },
+            RouteInventoryCase { method: .Get, path: "/api/v1/discovery/genres", target: "/api/v1/discovery/genres", body: "", content_type: "", kind: "native", expected_status: 200u16, expected_allow: "GET, HEAD" },
             RouteInventoryCase { method: .Get, path: "/api/v1/track/metadata", target: "/api/v1/track/metadata?url=https%3A%2F%2Fmusic.apple.com%2Fus%2Fsong%2Fbohemian-rhapsody%2F6781024437", body: "", content_type: "", kind: "native", expected_status: 200u16, expected_allow: "GET, HEAD" },
-            RouteInventoryCase { method: .Get, path: "/api/v1/artwork", target: "/api/v1/artwork?url=https%3A%2F%2Fis1-ssl.mzstatic.com%2Fa.jpg", body: "", content_type: "", kind: "stub", expected_status: 503u16, expected_allow: "GET, HEAD" },
+            RouteInventoryCase { method: .Get, path: "/api/v1/artwork", target: "/api/v1/artwork?url=https%3A%2F%2Fis1-ssl.mzstatic.com%2Fa.jpg", body: "", content_type: "", kind: "native", expected_status: 200u16, expected_allow: "GET, HEAD" },
             RouteInventoryCase { method: .Get, path: "/api/v1/track/download", target: "/api/v1/track/download?url=https%3A%2F%2Fmusic.apple.com%2Fus%2Fsong%2Fbohemian-rhapsody%2F6781024437&stream=true", body: "", content_type: "", kind: "native", expected_status: 200u16, expected_allow: "GET, HEAD" },
-            RouteInventoryCase { method: .Get, path: "/api/v1/availability", target: "/api/v1/availability?url=https%3A%2F%2Fexample.com%2Fa", body: "", content_type: "", kind: "stub", expected_status: 503u16, expected_allow: "GET, HEAD" },
+            RouteInventoryCase { method: .Get, path: "/api/v1/availability", target: "/api/v1/availability?url=https%3A%2F%2Fmusic.apple.com%2Fus%2Falbum%2Fa%2F1&markets=us", body: "", content_type: "", kind: "native", expected_status: 200u16, expected_allow: "GET, HEAD" },
             RouteInventoryCase { method: .Get, path: "/api/v1/suggest", target: "/api/v1/suggest?artist=A&song=B", body: "", content_type: "", kind: "stub", expected_status: 503u16, expected_allow: "GET, HEAD, POST" },
             RouteInventoryCase { method: .Post, path: "/api/v1/suggest", target: "/api/v1/suggest", body: "\"night\"", content_type: "application/json", kind: "stub", expected_status: 503u16, expected_allow: "GET, HEAD, POST" },
             RouteInventoryCase { method: .Get, path: "/docs", target: "/docs", body: "", content_type: "", kind: "omitted", expected_status: 404u16, expected_allow: "" },
