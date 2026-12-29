@@ -651,27 +651,54 @@ of scope; only backend capabilities usable through the HTTP API, CLI, and librar
     validation failure and truncation detection, bounded/temporary-file cleanup, secret-free
     errors, and an opt-in live configured-mirror download smoke test.
 
-- [ ] P68: Metadata enrichment and real tag writing (working auto-tagger).
-  - Scope: add `src/tagger.blood` and extend `src/catalog.blood` with broader URL extraction
-    (Apple playlists, Amazon, Tidal, Qobuz, Deezer, YouTube Music, SoundCloud, Odesli,
+- P68 split into three ordered PRs before implementation so each sub-phase stays focused and
+  independently reviewable:
+
+- [x] P68a: Core auto-tagger, real FLAC/ID3/MP4 tag writing, text transforms, and `POST /api/v1/files/tag`.
+  - Scope: add `src/tagger.blood` with full `TagData`, `TagOptions` (per-tag toggles, date
+    rendering, legacy ID3v1 option, cover max-byte/size guard, text transforms: casing,
+    album-version stripping, dedupe artists, featured artists, separator, Various Artists,
+    provenance toggle), and `TagResult` (tagged flag, fields written/skipped, failures, container).
+    Write real tags into FLAC/Vorbis (all comments + `PICTURE` type 6 + `LYRICS`/`SYNCEDLYRICS` +
+    provenance), ID3v2.4 (replacing existing ID3v2/ID3v1 tags, full frames + `APIC` + `USLT` +
+    `SYLT` parsed from LRC + `TXXX` provenance + optional ID3v1 128-byte footer), and MP4/M4A
+    (`moov/udta/meta/ilst` with `©nam`, `©ART`, `©alb`, `aART`, `trkn`, `disk`, `©day`, `©gen`,
+    `©wrt`, freeform `----` atoms for label/ISRC/barcode/ISWC/provenance, `covr`, `©lyr`, and
+    `stco`/`co64` chunk-offset adjustment when `moov` precedes `mdat`). Support confined atomic
+    retagging of existing files without redownloading, wire `POST /api/v1/files/tag` (keeping
+    `ANTRA_ALLOW_WRITES` and library-root confinement enforced), integrate `antra.tagger` into
+    P67's `src/download.blood`, flip `tagger` to `native: true` in `src/features.blood` (keeping
+    the fixed 12-key order and updating P41/P42 assertions), and retire the `/api/v1/files/tag`
+    503 stub (updating P45 route inventory: 23 → 24 native, 9 → 8 stubs).
+    Files: `src/tagger.blood`, `src/library.blood`, `src/download.blood`, `src/app.blood`,
+    `src/features.blood`.
+  - Verify: synthetic FLAC/MP3/MP4 fixture round-trips read back through `/api/v1/files/inspect`
+    and binary tag verification asserting every written tag, cover and plain/synced lyric bytes,
+    ID3v1 footer, MP4 `stco`/`co64` adjustment, retag replacement (no duplicate tags), per-tag
+    toggles, text transforms, 403 writes-disabled, traversal/symlink/missing/non-audio errors, and
+    P67 download pipeline integration.
+
+- [ ] P68b: Overwrite recovery stash, sidecar generation, and safe post-download hook.
+  - Scope: extend `src/tagger.blood` (and wire into `src/app.blood` / `src/download.blood`) with
+    bounded overwrite recovery stash (backup + restore on write/tag failure + cleanup), sidecar
+    generation (`.lrc`, `.txt`, `.cue`, `.nfo`, `.json`, cover art, `.m3u`) using confined atomic
+    writes, and safe post-download hook argv templating (no shell interpolation, allowlisted
+    placeholder tokens, explicit timeout).
+    Files: `src/tagger.blood`, `src/download.blood`, `src/config.blood`, `src/app.blood`.
+  - Verify: unit and route tests for stash backup/rollback on injected write failure, exact sidecar
+    bytes and confinement, and hook argv expansion/rejection/timeout safety.
+
+- [ ] P68c: Metadata enrichment (broader URL extraction, paging, ISRC/genre/disc-total, query flags).
+  - Scope: extend `src/catalog.blood`, `src/config.blood`, and `src/app.blood` with broader URL
+    extraction (Apple playlists, Amazon, Tidal, Qobuz, Deezer, YouTube Music, SoundCloud, Odesli,
     MusicBrainz, Spotify `sp_dc` Partner GraphQL / web-page fallback), large playlist/album
     paging, ISRC cache/enrichment, Deezer/MusicBrainz genre fill, album/disc-total enrichment,
-    and actually apply `fetch_lyrics` / `enrich_album_data` query flags. Write real tags into
-    ID3v2, FLAC/Vorbis, and MP4/M4A containers (title, artists, album, album artist, track,
-    disc, date/year, genre, composer, label, ISRC, barcode, ISWC, embedded cover, plain and
-    synced lyrics, Antra provenance) with per-tag toggles, date rendering, legacy ID3v1 option,
-    cover sizing, text transforms (casing, album-version stripping, dedupe artists, featured
-    artists, separator, Various Artists), retagging of existing files without redownloading,
-    overwrite recovery stash, tag-failure reporting, sidecar generation (`.lrc`, `.txt`, `.cue`,
-    `.nfo`, `.json`, cover art, `.m3u`), and safe post-download hook argv templating with
-    timeout. Wire `POST /api/v1/files/tag` and integrate with P67's pipeline; flip `tagger`
-    to `native: true` and retire its stub.
-    Files: `src/tagger.blood`, `src/catalog.blood`, `src/config.blood`, `src/app.blood`,
-    `src/features.blood`, `src/resolver.blood`.
-  - Verify: synthetic FLAC/MP3/MP4 fixture round-trips read back through `/api/v1/files/inspect`
-    asserting every written tag, cover and lyric/synced-lyric bytes, sidecar contents, retag and
-    stash recovery, per-tag toggle and text-transform cases, 403 writes-disabled and validation
-    error cases, and hook argv/timeout safety.
+    and actually apply `fetch_lyrics` / `enrich_album_data` query flags on
+    `/api/v1/track/metadata` and `/api/v1/track/download`.
+    Files: `src/catalog.blood`, `src/config.blood`, `src/app.blood`, `src/resolver.blood`.
+  - Verify: stub tests for each URL host/parser, playlist/album paging, ISRC/genre/disc-total
+    enrichment, `fetch_lyrics`/`enrich_album_data` flag application, secret-free Spotify `sp_dc`
+    handling, and opt-in live metadata probe.
 
 - [ ] P69: Library organizer and maintenance (working naming, identity index, state).
   - Scope: extend `src/library.blood` with template-based single-track, album-track, and folder

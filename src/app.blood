@@ -1865,10 +1865,9 @@ priv fn handle_file_tag(
     req: http.Request,
     settings: antra.config.Settings,
     request_id: str,
-) -> http.Response {
-    let _: bool = try {
-        validate_file_feature_request(req.body_bytes(), .Tag)?
-        true
+) -> http.Response needs { std.sys.Env, std.sys.Fs } {
+    let parsed: antra.tagger.TagRequest = try {
+        antra.tagger.parse_tag_request(req.body_bytes())?
     } catch {
         error => return error_response_with_id(error, request_id),
     }
@@ -1878,7 +1877,17 @@ priv fn handle_file_tag(
             request_id,
         )
     }
-    feature_unavailable_response(request_id, "tagger")
+    let resolved: str = try {
+        antra.library.resolve_library_root(settings, .None)?
+    } catch {
+        error => return error_response_with_id(error, request_id),
+    }
+    let result: antra.tagger.TagResult = try {
+        antra.tagger.tag_file(resolved, parsed.path, parsed.data, parsed.options)?
+    } catch {
+        error => return error_response_with_id(error, request_id),
+    }
+    http.Response.json(200u16, antra.tagger.tag_result_value(result))
 }
 
 priv fn handle_file_inspect(
@@ -2470,7 +2479,7 @@ test "system status reports partial feature availability with real booleans" {
         let unported: str = "{\"available\":false,\"error\":\"feature is not yet ported to the Blood-native engine\"}"
         let native_on: str = "{\"available\":true}"
         let files: str = "{\"available\":false,\"error\":\"only POST /api/v1/files/inspect is ported; analyze, lyrics and tagging are not\"}"
-        let expected: str = "{\"engine_path\":\"/engine\",\"engine_found\":true,\"available\":true,\"features\":{\"search\":${native_on},\"metadata\":${native_on},\"discography\":${unported},\"discovery\":${unported},\"availability\":${unported},\"library\":${native_on},\"cleanup\":${native_on},\"files\":${files},\"lyrics\":${unported},\"tagger\":${unported},\"playlist\":${native_on},\"loudness\":${unported}}}"
+        let expected: str = "{\"engine_path\":\"/engine\",\"engine_found\":true,\"available\":true,\"features\":{\"search\":${native_on},\"metadata\":${native_on},\"discography\":${unported},\"discovery\":${unported},\"availability\":${unported},\"library\":${native_on},\"cleanup\":${native_on},\"files\":${files},\"lyrics\":${unported},\"tagger\":${native_on},\"playlist\":${native_on},\"loudness\":${unported}}}"
         assert response_text(resp) == expected
     }
 }
@@ -3195,14 +3204,21 @@ test "unported analyze returns 503 and lyrics route fetches provider results" {
     }
 }
 
-test "tag stub validates requests and gates disabled writes before feature unavailability" {
+test "tag route writes FLAC MP3 MP4 tags with inspect round-trips and enforces write and path safety" {
     provide { std.sys.Env.Test, std.sys.Clock.Fixed, std.sys.MemFs, std.sys.Process.Test, antra.upstream.StubUpstreamHttp, AntraApp } {
         std.sys.Env.Test.set("HOME", "/home/tester")
         std.sys.Env.Test.set("ANTRA_ENGINE_PATH", "/missing-engine")
         std.sys.Env.Test.set("ANTRA_LIBRARY_ROOT", "/lib")
+        std.sys.Env.Test.set("ANTRA_ALLOW_WRITES", "0")
         std.sys.Env.Test.set("ANTRA_API_RATE_LIMIT", "30")
-        let unported: str = "feature is not yet ported to the Blood-native engine"
-        let body: str = "{\"path\":\"/lib/Missing.flac\",\"track\":{\"title\":\"Song\",\"artists\":[\"Artist\"]}}"
+        std.sys.Fs.make_dir_all("/lib")?
+        std.sys.Fs.write("/lib/song.flac", antra.download.synthetic_flac(44100u64, 16u64, 44100u64))?
+        std.sys.Fs.write("/lib/song.mp3", antra.download.synthetic_mp3(1200u64))?
+        std.sys.Fs.write("/lib/song.m4a", antra.download.synthetic_mp4("aac", 16u8, 120u64))?
+        std.sys.Fs.write("/lib/notes.txt", b"hello")?
+
+        let jpg_b64: str = "/9j/4AAQ/9k="
+        let body: str = "{\"path\":\"/lib/song.flac\",\"track\":{\"title\":\"Song\",\"artists\":[\"Artist\"],\"album\":\"Record\",\"track_number\":1,\"track_total\":10,\"date\":\"2024-05-12\",\"genre\":\"Pop\",\"composer\":\"Writer\",\"label\":\"LabelCo\",\"isrc\":\"USRC17607839\",\"barcode\":\"123456\",\"iswc\":\"T-000.000.001-0\"},\"lyrics\":\"Plain line\",\"synced_lyrics\":\"[00:01.00]Line one\\n[00:02.00]Line two\",\"cover_base64\":\"${jpg_b64}\",\"cover_mime\":\"image/jpeg\"}"
 
         let denied: http.Response = app_call(.Post, "/api/v1/files/tag", "Content-Type: application/json\r\nX-Request-ID: ft-denied\r\n", body)
         assert denied.status == 403u16
@@ -3226,14 +3242,57 @@ test "tag stub validates requests and gates disabled writes before feature unava
         assert response_text(bad_prov) == "{\"error\":{\"code\":\"bad_request\",\"message\":\"provenance must be a boolean\",\"details\":null},\"request_id\":\"ft-prov\"}"
 
         std.sys.Env.Test.set("ANTRA_ALLOW_WRITES", "1")
-        let enabled: http.Response = app_call(.Post, "/api/v1/files/tag", "Content-Type: application/json\r\nX-Request-ID: ft-enabled\r\n", body)
-        assert enabled.status == 503u16
-        assert_error_headers(enabled, "ft-enabled")
-        assert response_text(enabled) == "{\"error\":{\"code\":\"feature_unavailable\",\"message\":\"${unported}\",\"details\":null},\"request_id\":\"ft-enabled\"}"
+        let flac_resp: http.Response = app_call(.Post, "/api/v1/files/tag", "Content-Type: application/json\r\nX-Request-ID: ft-flac\r\n", body)
+        assert flac_resp.status == 200u16
+        assert flac_resp.header(REQUEST_ID_HEADER) == .Some("ft-flac")
+        let flac_json: str = response_text(flac_resp)
+        assert flac_json.contains("\"container\":\"flac\"")
+        assert flac_json.contains("\"tagged\":true")
+        assert flac_json.contains("\"provenance\"")
+        assert flac_json.contains("\"cover\"")
+        let fi_flac: http.Response = app_call(.Post, "/api/v1/files/inspect", "Content-Type: application/json\r\nX-Request-ID: fi-flac\r\n", "{\"path\":\"song.flac\"}")
+        assert fi_flac.status == 200u16
+        let fi_flac_body: str = response_text(fi_flac)
+        assert fi_flac_body.contains("\"embedded_artwork\":true")
+        assert fi_flac_body.contains("\"embedded_lyrics\":true")
+        assert fi_flac_body.contains("\"title\":\"Song\"")
+        assert fi_flac_body.contains("\"artist\":\"Artist\"")
+        assert fi_flac_body.contains("\"album\":\"Record\"")
 
-        let with_prov: http.Response = app_call(.Post, "/api/v1/files/tag", "Content-Type: application/json\r\nX-Request-ID: ft-provenance\r\n", "{\"path\":\"a.flac\",\"track\":{},\"provenance\":true,\"ignored\":true}")
-        assert with_prov.status == 503u16
-        assert response_text(with_prov) == "{\"error\":{\"code\":\"feature_unavailable\",\"message\":\"${unported}\",\"details\":null},\"request_id\":\"ft-provenance\"}"
+        let mp3_body: str = "{\"path\":\"song.mp3\",\"track\":{\"title\":\"MP3 Song\",\"artists\":[\"MP3 Artist\"],\"album\":\"MP3 Album\"},\"lyrics\":\"Verse\",\"synced_lyrics\":\"[00:01.00]Verse\",\"cover_base64\":\"${jpg_b64}\",\"options\":{\"write_id3v1\":true}}"
+        let mp3_resp: http.Response = app_call(.Post, "/api/v1/files/tag", "Content-Type: application/json\r\nX-Request-ID: ft-mp3\r\n", mp3_body)
+        assert mp3_resp.status == 200u16
+        assert response_text(mp3_resp).contains("\"id3v1_written\":true")
+        let fi_mp3: http.Response = app_call(.Post, "/api/v1/files/inspect", "Content-Type: application/json\r\nX-Request-ID: fi-mp3\r\n", "{\"path\":\"song.mp3\"}")
+        assert fi_mp3.status == 200u16
+        let fi_mp3_body: str = response_text(fi_mp3)
+        assert fi_mp3_body.contains("\"embedded_artwork\":true")
+        assert fi_mp3_body.contains("\"embedded_lyrics\":true")
+        assert fi_mp3_body.contains("\"synced_lyrics\":true")
+        assert fi_mp3_body.contains("\"title\":\"MP3 Song\"")
+
+        let m4a_body: str = "{\"path\":\"song.m4a\",\"track\":{\"title\":\"M4A Song\",\"artists\":[\"M4A Artist\"],\"album\":\"M4A Album\"},\"lyrics\":\"Line\",\"cover_base64\":\"${jpg_b64}\"}"
+        let m4a_resp: http.Response = app_call(.Post, "/api/v1/files/tag", "Content-Type: application/json\r\nX-Request-ID: ft-m4a\r\n", m4a_body)
+        assert m4a_resp.status == 200u16
+        assert response_text(m4a_resp).contains("\"container\":\"mp4\"")
+        let fi_m4a: http.Response = app_call(.Post, "/api/v1/files/inspect", "Content-Type: application/json\r\nX-Request-ID: fi-m4a\r\n", "{\"path\":\"song.m4a\"}")
+        assert fi_m4a.status == 200u16
+        let fi_m4a_body: str = response_text(fi_m4a)
+        assert fi_m4a_body.contains("\"embedded_artwork\":true")
+        assert fi_m4a_body.contains("\"embedded_lyrics\":true")
+        assert fi_m4a_body.contains("\"title\":\"M4A Song\"")
+
+        let missing: http.Response = app_call(.Post, "/api/v1/files/tag", "Content-Type: application/json\r\nX-Request-ID: ft-missing\r\n", "{\"path\":\"missing.flac\",\"track\":{\"title\":\"X\"}}")
+        assert missing.status == 404u16
+        assert response_text(missing).contains("\"code\":\"not_found\"")
+
+        let non_audio: http.Response = app_call(.Post, "/api/v1/files/tag", "Content-Type: application/json\r\nX-Request-ID: ft-txt\r\n", "{\"path\":\"notes.txt\",\"track\":{\"title\":\"X\"}}")
+        assert non_audio.status == 400u16
+        assert response_text(non_audio).contains("\"code\":\"bad_request\"")
+
+        let trav: http.Response = app_call(.Post, "/api/v1/files/tag", "Content-Type: application/json\r\nX-Request-ID: ft-trav\r\n", "{\"path\":\"../outside.flac\",\"track\":{\"title\":\"X\"}}")
+        assert trav.status == 400u16
+        assert response_text(trav).contains("\"code\":\"unsafe_request\"")
     }
 }
 
@@ -3982,6 +4041,7 @@ test "route inventory matches Antra contract with native, stub, 405, and omitted
     provide { std.sys.Env.Test, std.sys.Clock.Fixed, std.sys.MemFs, std.sys.Process.Test, antra.upstream.StubUpstreamHttp, AntraApp } {
         let root: str = "/music-p45"
         std.sys.Fs.make_dir_all(root)?
+        std.sys.Fs.write("${root}/a.flac", antra.download.synthetic_flac(44100u64, 16u64, 44100u64))?
         std.sys.Env.Test.set("ANTRA_ENGINE_PATH", "/missing-engine")
         std.sys.Env.Test.set("ANTRA_LIBRARY_ROOT", root)
         std.sys.Env.Test.set("ANTRA_ALLOW_WRITES", "1")
@@ -4020,7 +4080,7 @@ test "route inventory matches Antra contract with native, stub, 405, and omitted
             RouteInventoryCase { method: .Post, path: "/api/v1/files/inspect", target: "/api/v1/files/inspect", body: "{\"path\":\"absent.flac\"}", content_type: "application/json", kind: "native", expected_status: 404u16, expected_allow: "POST" },
             RouteInventoryCase { method: .Post, path: "/api/v1/files/analyze", target: "/api/v1/files/analyze", body: "{\"path\":\"a.flac\"}", content_type: "application/json", kind: "stub", expected_status: 503u16, expected_allow: "POST" },
             RouteInventoryCase { method: .Post, path: "/api/v1/files/lyrics", target: "/api/v1/files/lyrics", body: "{\"track\":{}}", content_type: "application/json", kind: "native", expected_status: 200u16, expected_allow: "POST" },
-            RouteInventoryCase { method: .Post, path: "/api/v1/files/tag", target: "/api/v1/files/tag", body: "{\"path\":\"a.flac\",\"track\":{}}", content_type: "application/json", kind: "stub", expected_status: 503u16, expected_allow: "POST" },
+            RouteInventoryCase { method: .Post, path: "/api/v1/files/tag", target: "/api/v1/files/tag", body: "{\"path\":\"a.flac\",\"track\":{}}", content_type: "application/json", kind: "native", expected_status: 200u16, expected_allow: "POST" },
             RouteInventoryCase { method: .Get, path: "/api/v1/search", target: "/api/v1/search?q=test", body: "", content_type: "", kind: "native", expected_status: 200u16, expected_allow: "GET, HEAD" },
             RouteInventoryCase { method: .Get, path: "/api/v1/artists/search", target: "/api/v1/artists/search?q=test", body: "", content_type: "", kind: "native", expected_status: 200u16, expected_allow: "GET, HEAD" },
             RouteInventoryCase { method: .Get, path: "/api/v1/discography", target: "/api/v1/discography?artist=test", body: "", content_type: "", kind: "stub", expected_status: 503u16, expected_allow: "GET, HEAD" },

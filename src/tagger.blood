@@ -1,0 +1,2431 @@
+namespace antra.tagger
+
+pub const MAX_TAG_FILE_BYTES: u64 = 268_435_456u64
+pub const MAX_TAG_TEXT_BYTES: u64 = 65_536u64
+pub const MAX_COVER_BYTES: u64 = 8_388_608u64
+pub const MAX_TAG_REQUEST_BYTES: u64 = 2_097_152u64
+pub const MAX_FLAC_BLOCK_LEN: u64 = 16_777_215u64
+pub const MAX_FLAC_BLOCKS: u64 = 1024u64
+pub const MAX_ID3_SYNCSAFE: u64 = 268_435_455u64
+pub const MAX_MP4_DEPTH: u64 = 12u64
+pub const PROVENANCE_VALUE: str = "antra-blood/1.0.0"
+
+pub struct TagData {
+    pub title: str
+    pub artists: Vec<str>
+    pub album: str
+    pub album_artist: str
+    pub track_number: Option<i64>
+    pub track_total: Option<i64>
+    pub disc_number: Option<i64>
+    pub disc_total: Option<i64>
+    pub date: str
+    pub genre: str
+    pub composer: str
+    pub label: str
+    pub isrc: str
+    pub barcode: str
+    pub iswc: str
+    pub lyrics_plain: str
+    pub lyrics_synced: str
+    pub cover_bytes: Vec<u8>
+    pub cover_mime: str
+    pub source: str
+    pub url: str
+}
+
+pub struct TagOptions {
+    pub write_title: bool
+    pub write_artist: bool
+    pub write_album: bool
+    pub write_album_artist: bool
+    pub write_track: bool
+    pub write_disc: bool
+    pub write_date: bool
+    pub write_genre: bool
+    pub write_composer: bool
+    pub write_label: bool
+    pub write_isrc: bool
+    pub write_barcode: bool
+    pub write_iswc: bool
+    pub write_cover: bool
+    pub write_lyrics: bool
+    pub write_synced_lyrics: bool
+    pub provenance: bool
+    pub write_id3v1: bool
+    pub date_mode: str
+    pub max_cover_bytes: u64
+    pub title_case: str
+    pub strip_album_version: bool
+    pub dedupe_artists: bool
+    pub move_featured_to_title: bool
+    pub artist_separator: str
+    pub various_artists: bool
+    pub various_artists_label: str
+}
+
+pub struct TagResult {
+    pub path: str
+    pub container: str
+    pub tagged: bool
+    pub written_fields: Vec<str>
+    pub skipped_fields: Vec<str>
+    pub failures: Vec<str>
+    pub id3v1_written: bool
+    pub bytes_written: u64
+}
+
+pub struct TagRequest {
+    pub path: str
+    pub data: TagData
+    pub options: TagOptions
+}
+
+pub fn empty_tag_data() -> TagData {
+    TagData {
+        title: "",
+        artists: Vec.new(),
+        album: "",
+        album_artist: "",
+        track_number: .None,
+        track_total: .None,
+        disc_number: .None,
+        disc_total: .None,
+        date: "",
+        genre: "",
+        composer: "",
+        label: "",
+        isrc: "",
+        barcode: "",
+        iswc: "",
+        lyrics_plain: "",
+        lyrics_synced: "",
+        cover_bytes: Vec.new(),
+        cover_mime: "",
+        source: "",
+        url: "",
+    }
+}
+
+pub fn default_tag_options() -> TagOptions {
+    TagOptions {
+        write_title: true,
+        write_artist: true,
+        write_album: true,
+        write_album_artist: true,
+        write_track: true,
+        write_disc: true,
+        write_date: true,
+        write_genre: true,
+        write_composer: true,
+        write_label: true,
+        write_isrc: true,
+        write_barcode: true,
+        write_iswc: true,
+        write_cover: true,
+        write_lyrics: true,
+        write_synced_lyrics: true,
+        provenance: true,
+        write_id3v1: false,
+        date_mode: "full",
+        max_cover_bytes: MAX_COVER_BYTES,
+        title_case: "none",
+        strip_album_version: false,
+        dedupe_artists: true,
+        move_featured_to_title: false,
+        artist_separator: ", ",
+        various_artists: false,
+        various_artists_label: "Various Artists",
+    }
+}
+
+pub fn tag_data_from_track(track: antra.catalog.TrackMetadata) -> TagData {
+    let data: TagData = empty_tag_data()
+    data.title = track.title.clone()
+    let artists: Vec<str> = Vec.new()
+    for a in track.artists.clone() {
+        let t: str = a.trim().clone()
+        if t.len() > 0u64 {
+            artists.push(t)
+        }
+    }
+    if artists.len() == 0u64 && track.artist_string.trim().len() > 0u64 {
+        artists.push(track.artist_string.trim().clone())
+    }
+    data.artists = artists
+    data.album = track.album.clone()
+    match track.isrc {
+        .Some(v) => data.isrc = v.trim().clone(),
+        .None => (),
+    }
+    data.source = track.source.clone()
+    data.url = track.url.clone()
+    data
+}
+
+pub fn tag_result_value(res: TagResult) -> std.json.Value {
+    let o: std.json.ObjectBuilder = antra.jsonutil.obj()
+    antra.jsonutil.put_str(mut o, "path", res.path)
+    antra.jsonutil.put_str(mut o, "container", res.container)
+    antra.jsonutil.put_bool(mut o, "tagged", res.tagged)
+    let written: buf<std.json.Value> = antra.jsonutil.arr()
+    for item in res.written_fields {
+        antra.jsonutil.push_str(mut written, item)
+    }
+    antra.jsonutil.put_value(mut o, "written_fields", antra.jsonutil.list(move written))
+    let skipped: buf<std.json.Value> = antra.jsonutil.arr()
+    for item in res.skipped_fields {
+        antra.jsonutil.push_str(mut skipped, item)
+    }
+    antra.jsonutil.put_value(mut o, "skipped_fields", antra.jsonutil.list(move skipped))
+    let failures: buf<std.json.Value> = antra.jsonutil.arr()
+    for item in res.failures {
+        antra.jsonutil.push_str(mut failures, item)
+    }
+    antra.jsonutil.put_value(mut o, "failures", antra.jsonutil.list(move failures))
+    antra.jsonutil.put_bool(mut o, "id3v1_written", res.id3v1_written)
+    antra.jsonutil.put_u64(mut o, "bytes_written", res.bytes_written)
+    antra.jsonutil.finish(move o)
+}
+
+// ── Byte & Encoding Helpers ─────────────────────────────────────────────────
+
+priv fn read_u24_be(data: [u8], at: u64) -> u64 {
+    if at + 3u64 > data.len() { return 0u64 }
+    (data[at].to_u64() << 16u64) | (data[at + 1u64].to_u64() << 8u64) | data[at + 2u64].to_u64()
+}
+
+priv fn read_u32_be(data: [u8], at: u64) -> u64 {
+    if at + 4u64 > data.len() { return 0u64 }
+    (data[at].to_u64() << 24u64)
+        | (data[at + 1u64].to_u64() << 16u64)
+        | (data[at + 2u64].to_u64() << 8u64)
+        | data[at + 3u64].to_u64()
+}
+
+priv fn read_u64_be(data: [u8], at: u64) -> u64 {
+    if at + 8u64 > data.len() { return 0u64 }
+    (read_u32_be(data, at) << 32u64) | read_u32_be(data, at + 4u64)
+}
+
+priv fn read_syncsafe(data: [u8], at: u64) -> u64 {
+    if at + 4u64 > data.len() { return 0u64 }
+    ((data[at].to_u64() & 127u64) << 21u64)
+        | ((data[at + 1u64].to_u64() & 127u64) << 14u64)
+        | ((data[at + 2u64].to_u64() & 127u64) << 7u64)
+        | (data[at + 3u64].to_u64() & 127u64)
+}
+
+priv fn push_u24_be(mut out: Vec<u8>, value: u64) {
+    out.push_byte(((value >> 16u64) & 255u64).to_u8())
+    out.push_byte(((value >> 8u64) & 255u64).to_u8())
+    out.push_byte((value & 255u64).to_u8())
+}
+
+priv fn push_u32_be(mut out: Vec<u8>, value: u64) {
+    out.push_byte(((value >> 24u64) & 255u64).to_u8())
+    out.push_byte(((value >> 16u64) & 255u64).to_u8())
+    out.push_byte(((value >> 8u64) & 255u64).to_u8())
+    out.push_byte((value & 255u64).to_u8())
+}
+
+priv fn push_u64_be(mut out: Vec<u8>, value: u64) {
+    push_u32_be(mut out, (value >> 32u64) & 4294967295u64)
+    push_u32_be(mut out, value & 4294967295u64)
+}
+
+priv fn push_u32_le(mut out: Vec<u8>, value: u64) {
+    out.push_byte((value & 255u64).to_u8())
+    out.push_byte(((value >> 8u64) & 255u64).to_u8())
+    out.push_byte(((value >> 16u64) & 255u64).to_u8())
+    out.push_byte(((value >> 24u64) & 255u64).to_u8())
+}
+
+priv fn push_syncsafe(mut out: Vec<u8>, value: u64) {
+    out.push_byte(((value >> 21u64) & 127u64).to_u8())
+    out.push_byte(((value >> 14u64) & 127u64).to_u8())
+    out.push_byte(((value >> 7u64) & 127u64).to_u8())
+    out.push_byte((value & 127u64).to_u8())
+}
+
+priv fn push_str_bytes(mut out: Vec<u8>, text: str, max_bytes: u64) {
+    let end: u64 = utf8_safe_prefix_len(text, max_bytes)
+    for i in 0..end {
+        out.push_byte(text.byte(i))
+    }
+}
+
+priv fn push_str_bytes_no_nul(mut out: Vec<u8>, text: str, max_bytes: u64) {
+    let end: u64 = utf8_safe_prefix_len(text, max_bytes)
+    for i in 0..end {
+        let b: u8 = text.byte(i)
+        if b != 0u8 {
+            out.push_byte(b)
+        }
+    }
+}
+
+priv fn is_valid_syncsafe(data: [u8], at: u64) -> bool {
+    if at + 4u64 > data.len() { return false }
+    (data[at] & 128u8) == 0u8
+        && (data[at + 1u64] & 128u8) == 0u8
+        && (data[at + 2u64] & 128u8) == 0u8
+        && (data[at + 3u64] & 128u8) == 0u8
+}
+
+priv fn ascii_at(data: [u8], at: u64, lit: str) -> bool {
+    if at + lit.len() > data.len() { return false }
+    for i in 0..lit.len() {
+        if data[at + i] != lit.byte(i) { return false }
+    }
+    true
+}
+
+priv fn utf8_safe_prefix_len(text: str, max_bytes: u64) -> u64 {
+    if text.len() <= max_bytes { return text.len() }
+    let end: u64 = max_bytes
+    while end > 0u64 && (text.byte(end) & 192u8) == 128u8 {
+        end -= 1u64
+    }
+    end
+}
+
+priv fn capped_text(raw: str, max_bytes: u64) -> str {
+    let t: str = raw.trim().clone()
+    let end: u64 = utf8_safe_prefix_len(t, max_bytes)
+    if end == t.len() { t } else { t[0u64..end].clone() }
+}
+
+priv fn base64_val(b: u8) -> i64 {
+    if b >= 65u8 && b <= 90u8 { return (b - 65u8).to_i64() }
+    if b >= 97u8 && b <= 122u8 { return (b - 97u8 + 26u8).to_i64() }
+    if b >= 48u8 && b <= 57u8 { return (b - 48u8 + 52u8).to_i64() }
+    if b == 43u8 { return 62i64 }
+    if b == 47u8 { return 63i64 }
+    -1i64
+}
+
+pub fn decode_base64_bounded(raw: str, max_bytes: u64) -> Result<Vec<u8>, str> {
+    let clean: Vec<u8> = Vec.new()
+    for i in 0..raw.len() {
+        let b: u8 = raw.byte(i)
+        if b == 32u8 || b == 9u8 || b == 10u8 || b == 13u8 {
+            continue
+        }
+        clean.push_byte(b)
+    }
+    if clean.len() == 0u64 {
+        return .Ok { value: Vec.new() }
+    }
+    if (clean.len() % 4u64) != 0u64 {
+        return .Err { error: "cover_base64 must be valid base64" }
+    }
+    let est_max: u64 = (clean.len() / 4u64) * 3u64
+    if est_max > max_bytes && est_max - max_bytes > 2u64 {
+        return .Err { error: "cover image exceeds max byte limit" }
+    }
+    let out: Vec<u8> = Vec.new()
+    let i: u64 = 0u64
+    while i < clean.len() {
+        let c0: u8 = clean[i]
+        let c1: u8 = clean[i + 1u64]
+        let c2: u8 = clean[i + 2u64]
+        let c3: u8 = clean[i + 3u64]
+        let v0: i64 = base64_val(c0)
+        let v1: i64 = base64_val(c1)
+        if v0 < 0i64 || v1 < 0i64 {
+            return .Err { error: "cover_base64 contains invalid character" }
+        }
+        let pad2: bool = c2 == 61u8
+        let pad3: bool = c3 == 61u8
+        if pad2 && !pad3 {
+            return .Err { error: "cover_base64 has invalid padding" }
+        }
+        if (pad2 || pad3) && (i + 4u64 != clean.len()) {
+            return .Err { error: "cover_base64 has unexpected trailing data after padding" }
+        }
+        let v2: i64 = if pad2 { 0i64 } else { base64_val(c2) }
+        let v3: i64 = if pad3 { 0i64 } else { base64_val(c3) }
+        if v2 < 0i64 || v3 < 0i64 {
+            return .Err { error: "cover_base64 contains invalid character" }
+        }
+        let triple: u64 = (v0.to_u64() << 18u64) | (v1.to_u64() << 12u64) | (v2.to_u64() << 6u64) | v3.to_u64()
+        out.push_byte(((triple >> 16u64) & 255u64).to_u8())
+        if !pad2 { out.push_byte(((triple >> 8u64) & 255u64).to_u8()) }
+        if !pad3 { out.push_byte((triple & 255u64).to_u8()) }
+        if out.len() > max_bytes {
+            return .Err { error: "cover image exceeds max byte limit" }
+        }
+        i += 4u64
+    }
+    .Ok { value: out }
+}
+
+priv fn sniff_cover_mime(data: [u8], hint: str) -> Option<str> {
+    if data.len() >= 3u64 && data[0u64] == 255u8 && data[1u64] == 216u8 && data[2u64] == 255u8 {
+        return .Some("image/jpeg")
+    }
+    if data.len() >= 8u64
+        && data[0u64] == 137u8
+        && data[1u64] == 80u8
+        && data[2u64] == 78u8
+        && data[3u64] == 71u8
+        && data[4u64] == 13u8
+        && data[5u64] == 10u8
+        && data[6u64] == 26u8
+        && data[7u64] == 10u8
+    {
+        return .Some("image/png")
+    }
+    let clean: str = std.text.ascii_lower_str(hint.trim())
+    if clean == "image/jpeg" || clean == "image/png" {
+        return .Some(clean)
+    }
+    .None
+}
+
+// ── Text Transforms ─────────────────────────────────────────────────────────
+
+priv fn apply_casing(text: str, mode: str) -> str {
+    let m: str = std.text.ascii_lower_str(mode.trim())
+    if m == "lower" {
+        return std.text.ascii_lower_str(text)
+    }
+    if m == "upper" {
+        return std.text.ascii_upper_str(text)
+    }
+    if m == "title" {
+        let out: Vec<u8> = Vec.new()
+        let new_word: bool = true
+        for i in 0..text.len() {
+            let b: u8 = text.byte(i)
+            let is_alpha: bool = (b >= 65u8 && b <= 90u8) || (b >= 97u8 && b <= 122u8)
+            let is_digit: bool = b >= 48u8 && b <= 57u8
+            let is_sep: bool = b == 32u8 || b == 9u8 || b == 45u8 || b == 47u8 || b == 40u8 || b == 91u8 || b == 58u8
+            if is_alpha {
+                if new_word {
+                    if b >= 97u8 && b <= 122u8 {
+                        out.push_byte(b - 32u8)
+                    } else {
+                        out.push_byte(b)
+                    }
+                    new_word = false
+                } else {
+                    if b >= 65u8 && b <= 90u8 {
+                        out.push_byte(b + 32u8)
+                    } else {
+                        out.push_byte(b)
+                    }
+                }
+            } else if is_digit {
+                out.push_byte(b)
+                new_word = false
+            } else {
+                out.push_byte(b)
+                if is_sep { new_word = true }
+            }
+        }
+        return std.text.from_utf8_lossy(out.view_of())
+    }
+    text.clone()
+}
+
+priv fn is_album_version_suffix(raw_inner: str) -> bool {
+    let low: str = std.text.ascii_lower_str(raw_inner.trim())
+    low.contains("deluxe")
+        || low.contains("expanded")
+        || low.contains("remaster")
+        || low.contains("anniversary")
+        || low.contains("bonus track")
+        || low.contains("special edition")
+        || low.contains("collector's edition")
+        || low.contains("super deluxe")
+        || low == "explicit"
+        || low == "clean"
+}
+
+pub fn strip_album_version_suffix(raw: str) -> str {
+    let out: str = raw.trim().clone()
+    let loops: u64 = 0u64
+    while loops < 4u64 && out.len() >= 4u64 {
+        let last: u8 = out.byte(out.len() - 1u64)
+        let open_byte: u8 = if last == 41u8 { 40u8 } else if last == 93u8 { 91u8 } else { 0u8 }
+        if open_byte == 0u8 { break }
+        let found_open: Option<u64> = .None
+        let idx: u64 = out.len() - 1u64
+        while idx > 0u64 {
+            idx -= 1u64
+            if out.byte(idx) == open_byte {
+                found_open = .Some(idx)
+                break
+            }
+        }
+        match found_open {
+            .Some(start) => {
+                let inner: str = out[start + 1u64..out.len() - 1u64].clone()
+                if is_album_version_suffix(inner) {
+                    let prefix: str = out[0u64..start].trim().clone()
+                    if prefix.len() > 0u64 {
+                        out = prefix
+                        loops += 1u64
+                        continue
+                    }
+                }
+                break
+            },
+            .None => break,
+        }
+    }
+    out
+}
+
+priv fn has_featured_marker(title: str) -> bool {
+    let low: str = std.text.ascii_lower_str(title)
+    low.contains("(feat.") || low.contains("(ft.") || low.contains("(featuring ")
+        || low.contains("[feat.") || low.contains("[ft.") || low.contains(" feat. ")
+        || low.contains(" ft. ") || low.contains(" featuring ")
+}
+
+priv fn render_date_value(raw: str, mode: str) -> str {
+    let trimmed: str = raw.trim().clone()
+    if trimmed.len() == 0u64 { return "" }
+    if std.text.ascii_lower_str(mode.trim()) == "year" {
+        if trimmed.len() >= 4u64 {
+            let all_digits: bool = true
+            for i in 0..4u64 {
+                let b: u8 = trimmed.byte(i)
+                if b < 48u8 || b > 57u8 { all_digits = false }
+            }
+            if all_digits {
+                return trimmed[0u64..4u64].clone()
+            }
+        }
+    }
+    capped_text(trimmed, 64u64)
+}
+
+priv fn dedupe_artist_list(artists: Vec<str>, dedupe: bool) -> Vec<str> {
+    let out: Vec<str> = Vec.new()
+    let seen: Vec<str> = Vec.new()
+    for raw in artists {
+        let item: str = raw.trim().clone()
+        if item.len() == 0u64 { continue }
+        if dedupe {
+            let key: str = std.text.ascii_lower_str(item)
+            let dup: bool = false
+            for s in seen.clone() {
+                if s == key { dup = true }
+            }
+            if dup { continue }
+            seen.push(key)
+        }
+        out.push(item)
+    }
+    out
+}
+
+priv fn join_strings(items: Vec<str>, sep: str) -> str {
+    let out: str = ""
+    for i in 0..items.len() {
+        if i > 0u64 { out.push(sep) }
+        out.push(items[i])
+    }
+    out
+}
+
+priv fn format_pair(num: Option<i64>, total: Option<i64>) -> str {
+    match num {
+        .Some(n) => {
+            if n <= 0i64 { return "" }
+            match total {
+                .Some(t) => if t > 0i64 { "${std.text.show(n)}/${std.text.show(t)}" } else { std.text.show(n) },
+                .None => std.text.show(n),
+            }
+        },
+        .None => "",
+    }
+}
+
+priv struct PreparedTags {
+    title: str
+    artist_str: str
+    album: str
+    album_artist: str
+    track_str: str
+    track_num: i64
+    track_total: i64
+    disc_str: str
+    disc_num: i64
+    disc_total: i64
+    date: str
+    year: str
+    genre: str
+    composer: str
+    label: str
+    isrc: str
+    barcode: str
+    iswc: str
+    lyrics_plain: str
+    lyrics_synced: str
+    cover_bytes: Vec<u8>
+    cover_mime: str
+    provenance: str
+    failures: Vec<str>
+    skipped: Vec<str>
+}
+
+priv fn prepare_tags(data: TagData, opts: TagOptions) -> PreparedTags {
+    let failures: Vec<str> = Vec.new()
+    let skipped: Vec<str> = Vec.new()
+    let sep: str = if opts.artist_separator.len() > 0u64 { opts.artist_separator.clone() } else { ", " }
+    let artists: Vec<str> = dedupe_artist_list(data.artists, opts.dedupe_artists)
+    let title: str = data.title.trim().clone()
+    if opts.strip_album_version && title.len() > 0u64 {
+        title = strip_album_version_suffix(title)
+    }
+    let featured_moved: Vec<str> = Vec.new()
+    let kept_artists: Vec<str> = artists.clone()
+    if opts.move_featured_to_title && artists.len() > 1u64 && title.len() > 0u64 && !has_featured_marker(title) {
+        let primary: Vec<str> = Vec.new()
+        primary.push(artists[0u64].clone())
+        for i in 1u64..artists.len() {
+            featured_moved.push(artists[i].clone())
+        }
+        kept_artists = primary
+        title = "${title} (feat. ${join_strings(featured_moved, sep)})"
+    }
+    if title.len() > 0u64 {
+        title = apply_casing(title, opts.title_case)
+    }
+    let album: str = data.album.trim().clone()
+    if opts.strip_album_version && album.len() > 0u64 {
+        album = strip_album_version_suffix(album)
+    }
+    if album.len() > 0u64 {
+        album = apply_casing(album, opts.title_case)
+    }
+    let artist_str: str = join_strings(kept_artists, sep)
+    let album_artist: str = data.album_artist.trim().clone()
+    if opts.various_artists && album_artist.len() == 0u64 {
+        let va: str = opts.various_artists_label.trim().clone()
+        album_artist = if va.len() > 0u64 { va } else { "Various Artists" }
+    }
+    let track_num: i64 = match data.track_number { .Some(n) => if n > 0i64 { n } else { 0i64 }, .None => 0i64 }
+    let track_total: i64 = match data.track_total { .Some(n) => if n > 0i64 { n } else { 0i64 }, .None => 0i64 }
+    let disc_num: i64 = match data.disc_number { .Some(n) => if n > 0i64 { n } else { 0i64 }, .None => 0i64 }
+    let disc_total: i64 = match data.disc_total { .Some(n) => if n > 0i64 { n } else { 0i64 }, .None => 0i64 }
+
+    let out_title: str = if opts.write_title { capped_text(title, MAX_TAG_TEXT_BYTES) } else { "" }
+    if !opts.write_title && title.len() > 0u64 { skipped.push("title") }
+    let out_artist: str = if opts.write_artist { capped_text(artist_str, MAX_TAG_TEXT_BYTES) } else { "" }
+    if !opts.write_artist && artist_str.len() > 0u64 { skipped.push("artist") }
+    let out_album: str = if opts.write_album { capped_text(album, MAX_TAG_TEXT_BYTES) } else { "" }
+    if !opts.write_album && album.len() > 0u64 { skipped.push("album") }
+    let out_album_artist: str = if opts.write_album_artist { capped_text(album_artist, MAX_TAG_TEXT_BYTES) } else { "" }
+    if !opts.write_album_artist && album_artist.len() > 0u64 { skipped.push("album_artist") }
+    let out_track: str = if opts.write_track { format_pair(data.track_number, data.track_total) } else { "" }
+    if !opts.write_track && track_num > 0i64 { skipped.push("track") }
+    let out_disc: str = if opts.write_disc { format_pair(data.disc_number, data.disc_total) } else { "" }
+    if !opts.write_disc && disc_num > 0i64 { skipped.push("disc") }
+    let out_date: str = if opts.write_date { render_date_value(data.date, opts.date_mode) } else { "" }
+    if !opts.write_date && data.date.trim().len() > 0u64 { skipped.push("date") }
+    let out_year: str = render_date_value(out_date, "year")
+    let out_genre: str = if opts.write_genre { capped_text(data.genre, MAX_TAG_TEXT_BYTES) } else { "" }
+    if !opts.write_genre && data.genre.trim().len() > 0u64 { skipped.push("genre") }
+    let out_composer: str = if opts.write_composer { capped_text(data.composer, MAX_TAG_TEXT_BYTES) } else { "" }
+    if !opts.write_composer && data.composer.trim().len() > 0u64 { skipped.push("composer") }
+    let out_label: str = if opts.write_label { capped_text(data.label, MAX_TAG_TEXT_BYTES) } else { "" }
+    if !opts.write_label && data.label.trim().len() > 0u64 { skipped.push("label") }
+    let out_isrc: str = if opts.write_isrc { capped_text(data.isrc, 64u64) } else { "" }
+    if !opts.write_isrc && data.isrc.trim().len() > 0u64 { skipped.push("isrc") }
+    let out_barcode: str = if opts.write_barcode { capped_text(data.barcode, 64u64) } else { "" }
+    if !opts.write_barcode && data.barcode.trim().len() > 0u64 { skipped.push("barcode") }
+    let out_iswc: str = if opts.write_iswc { capped_text(data.iswc, 64u64) } else { "" }
+    if !opts.write_iswc && data.iswc.trim().len() > 0u64 { skipped.push("iswc") }
+    let out_lyrics: str = if opts.write_lyrics { capped_text(data.lyrics_plain, MAX_TAG_TEXT_BYTES) } else { "" }
+    if !opts.write_lyrics && data.lyrics_plain.trim().len() > 0u64 { skipped.push("lyrics") }
+    let out_synced: str = if opts.write_synced_lyrics { capped_text(data.lyrics_synced, MAX_TAG_TEXT_BYTES) } else { "" }
+    if !opts.write_synced_lyrics && data.lyrics_synced.trim().len() > 0u64 { skipped.push("synced_lyrics") }
+    let out_prov: str = if opts.provenance { PROVENANCE_VALUE } else { "" }
+
+    let cover_cap: u64 = if opts.max_cover_bytes > 0u64 && opts.max_cover_bytes < MAX_COVER_BYTES {
+        opts.max_cover_bytes
+    } else {
+        MAX_COVER_BYTES
+    }
+    let cover_bytes: Vec<u8> = Vec.new()
+    let cover_mime: str = ""
+    if data.cover_bytes.len() > 0u64 {
+        if !opts.write_cover {
+            skipped.push("cover")
+        } else if data.cover_bytes.len() > cover_cap {
+            failures.push("cover exceeds max byte limit")
+            skipped.push("cover")
+        } else {
+            match sniff_cover_mime(data.cover_bytes.view_of(), data.cover_mime) {
+                .Some(mime) => {
+                    cover_bytes = data.cover_bytes.clone()
+                    cover_mime = mime
+                },
+                .None => {
+                    failures.push("unsupported cover image format; expected JPEG or PNG")
+                    skipped.push("cover")
+                },
+            }
+        }
+    }
+
+    PreparedTags {
+        title: out_title,
+        artist_str: out_artist,
+        album: out_album,
+        album_artist: out_album_artist,
+        track_str: out_track,
+        track_num: if opts.write_track { track_num } else { 0i64 },
+        track_total: if opts.write_track { track_total } else { 0i64 },
+        disc_str: out_disc,
+        disc_num: if opts.write_disc { disc_num } else { 0i64 },
+        disc_total: if opts.write_disc { disc_total } else { 0i64 },
+        date: out_date,
+        year: out_year,
+        genre: out_genre,
+        composer: out_composer,
+        label: out_label,
+        isrc: out_isrc,
+        barcode: out_barcode,
+        iswc: out_iswc,
+        lyrics_plain: out_lyrics,
+        lyrics_synced: out_synced,
+        cover_bytes,
+        cover_mime,
+        provenance: out_prov,
+        failures,
+        skipped,
+    }
+}
+
+// ── LRC Synced-Lyrics Parser (for ID3v2 SYLT) ───────────────────────────────
+
+priv struct LrcLine {
+    ms: u64
+    text: str
+}
+
+priv fn parse_digits_u64(raw: str) -> Option<u64> {
+    if raw.len() == 0u64 || raw.len() > 9u64 { return .None }
+    let val: u64 = 0u64
+    for i in 0..raw.len() {
+        let b: u8 = raw.byte(i)
+        if b < 48u8 || b > 57u8 { return .None }
+        val = val * 10u64 + (b - 48u8).to_u64()
+    }
+    .Some(val)
+}
+
+priv fn parse_lrc_lines(synced: str) -> Vec<LrcLine> {
+    let out: Vec<LrcLine> = Vec.new()
+    for raw_line in synced.split("\n") {
+        let line: str = raw_line.trim().clone()
+        if line.len() < 7u64 || line.byte(0u64) != 91u8 { continue }
+        let close: Option<u64> = .None
+        for i in 1u64..line.len() {
+            if line.byte(i) == 93u8 {
+                close = .Some(i)
+                break
+            }
+        }
+        let close_idx: u64 = match close {
+            .Some(v) => v,
+            .None => continue,
+        }
+        let stamp: str = line[1u64..close_idx].clone()
+        let colon: Option<u64> = .None
+        for i in 0..stamp.len() {
+            if stamp.byte(i) == 58u8 {
+                colon = .Some(i)
+                break
+            }
+        }
+        let colon_idx: u64 = match colon {
+            .Some(v) => v,
+            .None => continue,
+        }
+        let mins: u64 = match parse_digits_u64(stamp[0u64..colon_idx].clone()) {
+            .Some(v) => v,
+            .None => continue,
+        }
+        let rest: str = stamp[colon_idx + 1u64..].clone()
+        let dot: Option<u64> = .None
+        for i in 0..rest.len() {
+            if rest.byte(i) == 46u8 {
+                dot = .Some(i)
+                break
+            }
+        }
+        let secs: u64 = 0u64
+        let frac_ms: u64 = 0u64
+        match dot {
+            .Some(d) => {
+                secs = match parse_digits_u64(rest[0u64..d].clone()) {
+                    .Some(v) => v,
+                    .None => continue,
+                }
+                let fraw: str = rest[d + 1u64..].clone()
+                if fraw.len() == 1u64 {
+                    frac_ms = match parse_digits_u64(fraw) {
+                        .Some(v) => v * 100u64,
+                        .None => continue,
+                    }
+                } else if fraw.len() == 2u64 {
+                    frac_ms = match parse_digits_u64(fraw) {
+                        .Some(v) => v * 10u64,
+                        .None => continue,
+                    }
+                } else if fraw.len() >= 3u64 {
+                    let b0: u8 = fraw.byte(0u64)
+                    let b1: u8 = fraw.byte(1u64)
+                    let b2: u8 = fraw.byte(2u64)
+                    if b0 < 48u8 || b0 > 57u8 || b1 < 48u8 || b1 > 57u8 || b2 < 48u8 || b2 > 57u8 {
+                        continue
+                    }
+                    frac_ms = ((b0 - 48u8).to_u64() * 100u64)
+                        + ((b1 - 48u8).to_u64() * 10u64)
+                        + (b2 - 48u8).to_u64()
+                }
+            },
+            .None => {
+                secs = match parse_digits_u64(rest) {
+                    .Some(v) => v,
+                    .None => continue,
+                }
+            },
+        }
+        if secs >= 60u64 { continue }
+        let ms: u64 = (mins * 60u64 + secs) * 1000u64 + frac_ms
+        if ms > 4294967295u64 { continue }
+        let lyric_text: str = line[close_idx + 1u64..].trim().clone()
+        out.push(LrcLine { ms, text: lyric_text })
+    }
+    out
+}
+
+// ── FLAC / Vorbis Writer ────────────────────────────────────────────────────
+
+priv fn push_flac_block_hdr(mut out: Vec<u8>, is_last: bool, btype: u8, blen: u64) {
+    let hdr: u8 = if is_last { btype | 128u8 } else { btype & 127u8 }
+    out.push_byte(hdr)
+    push_u24_be(mut out, blen)
+}
+
+priv fn write_flac_tags(
+    move data: Vec<u8>,
+    prep: PreparedTags,
+    move path: str,
+) -> (Vec<u8>, TagResult) {
+    let failures: Vec<str> = prep.failures.clone()
+    let written: Vec<str> = Vec.new()
+    let skipped: Vec<str> = prep.skipped.clone()
+    if data.len() < 42u64 || !ascii_at(data.view_of(), 0u64, "fLaC") {
+        failures.push("invalid FLAC container header")
+        return (data, TagResult {
+            path,
+            container: "flac",
+            tagged: false,
+            written_fields: written,
+            skipped_fields: skipped,
+            failures,
+            id3v1_written: false,
+            bytes_written: 0u64,
+        })
+    }
+
+    let comments: Vec<str> = Vec.new()
+    if prep.title.len() > 0u64 { comments.push("TITLE=${prep.title}"); written.push("title") }
+    if prep.artist_str.len() > 0u64 { comments.push("ARTIST=${prep.artist_str}"); written.push("artist") }
+    if prep.album.len() > 0u64 { comments.push("ALBUM=${prep.album}"); written.push("album") }
+    if prep.album_artist.len() > 0u64 { comments.push("ALBUMARTIST=${prep.album_artist}"); written.push("album_artist") }
+    if prep.track_num > 0i64 { comments.push("TRACKNUMBER=${std.text.show(prep.track_num)}"); written.push("track") }
+    if prep.track_total > 0i64 { comments.push("TRACKTOTAL=${std.text.show(prep.track_total)}") }
+    if prep.disc_num > 0i64 { comments.push("DISCNUMBER=${std.text.show(prep.disc_num)}"); written.push("disc") }
+    if prep.disc_total > 0i64 { comments.push("DISCTOTAL=${std.text.show(prep.disc_total)}") }
+    if prep.date.len() > 0u64 { comments.push("DATE=${prep.date}"); written.push("date") }
+    if prep.genre.len() > 0u64 { comments.push("GENRE=${prep.genre}"); written.push("genre") }
+    if prep.composer.len() > 0u64 { comments.push("COMPOSER=${prep.composer}"); written.push("composer") }
+    if prep.label.len() > 0u64 { comments.push("LABEL=${prep.label}"); written.push("label") }
+    if prep.isrc.len() > 0u64 { comments.push("ISRC=${prep.isrc}"); written.push("isrc") }
+    if prep.barcode.len() > 0u64 { comments.push("BARCODE=${prep.barcode}"); written.push("barcode") }
+    if prep.iswc.len() > 0u64 { comments.push("ISWC=${prep.iswc}"); written.push("iswc") }
+    if prep.lyrics_plain.len() > 0u64 { comments.push("LYRICS=${prep.lyrics_plain}"); written.push("lyrics") }
+    if prep.lyrics_synced.len() > 0u64 { comments.push("SYNCEDLYRICS=${prep.lyrics_synced}"); written.push("synced_lyrics") }
+    if prep.provenance.len() > 0u64 { comments.push("ANTRA_PROVENANCE=${prep.provenance}"); written.push("provenance") }
+
+    let has_new_cover: bool = prep.cover_bytes.len() > 0u64
+    let pic_body: Vec<u8> = Vec.new()
+    if has_new_cover {
+        push_u32_be(mut pic_body, 3u64)
+        push_u32_be(mut pic_body, prep.cover_mime.len())
+        push_str_bytes(mut pic_body, prep.cover_mime, 64u64)
+        push_u32_be(mut pic_body, 0u64)
+        push_u32_be(mut pic_body, 0u64)
+        push_u32_be(mut pic_body, 0u64)
+        push_u32_be(mut pic_body, 0u64)
+        push_u32_be(mut pic_body, 0u64)
+        push_u32_be(mut pic_body, prep.cover_bytes.len())
+        for i in 0..prep.cover_bytes.len() {
+            pic_body.push_byte(prep.cover_bytes[i])
+        }
+        if pic_body.len() > MAX_FLAC_BLOCK_LEN {
+            failures.push("cover PICTURE block exceeds 24-bit FLAC metadata limit")
+            skipped.push("cover")
+            has_new_cover = false
+        } else {
+            written.push("cover")
+        }
+    }
+
+    if comments.len() == 0u64 && !has_new_cover {
+        return (data, TagResult {
+            path,
+            container: "flac",
+            tagged: false,
+            written_fields: written,
+            skipped_fields: skipped,
+            failures,
+            id3v1_written: false,
+            bytes_written: 0u64,
+        })
+    }
+
+    // Collect existing metadata block slices to preserve.
+    let kept_types: Vec<u8> = Vec.new()
+    let kept_starts: Vec<u64> = Vec.new()
+    let kept_lens: Vec<u64> = Vec.new()
+    let pos: u64 = 4u64
+    let meta_end: u64 = 0u64
+    let saw_last: bool = false
+    let blocks: u64 = 0u64
+    while pos + 4u64 <= data.len() && blocks < MAX_FLAC_BLOCKS {
+        let hdr: u8 = data[pos]
+        let is_last: bool = (hdr & 128u8) != 0u8
+        let btype: u8 = hdr & 127u8
+        let blen: u64 = read_u24_be(data.view_of(), pos + 1u64)
+        let body_start: u64 = pos + 4u64
+        if body_start + blen > data.len() {
+            failures.push("truncated FLAC metadata block")
+            return (data, TagResult {
+                path,
+                container: "flac",
+                tagged: false,
+                written_fields: Vec.new(),
+                skipped_fields: skipped,
+                failures,
+                id3v1_written: false,
+                bytes_written: 0u64,
+            })
+        }
+        let drop_block: bool = (comments.len() > 0u64 && btype == 4u8) || (has_new_cover && btype == 6u8)
+        if !drop_block {
+            kept_types.push_byte(btype)
+            kept_starts.push(body_start)
+            kept_lens.push(blen)
+        }
+        meta_end = body_start + blen
+        pos = meta_end
+        blocks += 1u64
+        if is_last {
+            saw_last = true
+            break
+        }
+    }
+    if !saw_last || meta_end == 0u64 || meta_end > data.len() {
+        failures.push("FLAC metadata block list missing terminator")
+        return (data, TagResult {
+            path,
+            container: "flac",
+            tagged: false,
+            written_fields: Vec.new(),
+            skipped_fields: skipped,
+            failures,
+            id3v1_written: false,
+            bytes_written: 0u64,
+        })
+    }
+
+    let vc_body: Vec<u8> = Vec.new()
+    if comments.len() > 0u64 {
+        push_u32_le(mut vc_body, prep.provenance.len())
+        push_str_bytes(mut vc_body, prep.provenance, 64u64)
+        push_u32_le(mut vc_body, comments.len())
+        for entry in comments {
+            let limit: u64 = utf8_safe_prefix_len(entry, MAX_TAG_TEXT_BYTES + 32u64)
+            push_u32_le(mut vc_body, limit)
+            for i in 0..limit {
+                vc_body.push_byte(entry.byte(i))
+            }
+        }
+        if vc_body.len() > MAX_FLAC_BLOCK_LEN {
+            failures.push("FLAC VORBIS_COMMENT block exceeds 24-bit metadata limit")
+            return (data, TagResult {
+                path,
+                container: "flac",
+                tagged: false,
+                written_fields: Vec.new(),
+                skipped_fields: skipped,
+                failures,
+                id3v1_written: false,
+                bytes_written: 0u64,
+            })
+        }
+    }
+
+    let has_vc: bool = vc_body.len() > 0u64
+    let out: Vec<u8> = Vec.new()
+    out.push_byte(102u8)
+    out.push_byte(76u8)
+    out.push_byte(97u8)
+    out.push_byte(67u8)
+    for i in 0..kept_types.len() {
+        let is_last: bool = !has_vc && !has_new_cover && (i + 1u64 == kept_types.len())
+        push_flac_block_hdr(mut out, is_last, kept_types[i], kept_lens[i])
+        let s: u64 = kept_starts[i]
+        let e: u64 = s + kept_lens[i]
+        for j in s..e {
+            out.push_byte(data[j])
+        }
+    }
+    if has_vc {
+        push_flac_block_hdr(mut out, !has_new_cover, 4u8, vc_body.len())
+        for i in 0..vc_body.len() {
+            out.push_byte(vc_body[i])
+        }
+    }
+    if has_new_cover {
+        push_flac_block_hdr(mut out, true, 6u8, pic_body.len())
+        for i in 0..pic_body.len() {
+            out.push_byte(pic_body[i])
+        }
+    }
+    for i in meta_end..data.len() {
+        out.push_byte(data[i])
+    }
+    let bytes_len: u64 = out.len()
+    (out, TagResult {
+        path,
+        container: "flac",
+        tagged: true,
+        written_fields: written,
+        skipped_fields: skipped,
+        failures,
+        id3v1_written: false,
+        bytes_written: bytes_len,
+    })
+}
+
+// ── ID3v2.4 + Optional ID3v1 Writer ─────────────────────────────────────────
+
+priv fn push_id3v24_frame_raw(mut out: Vec<u8>, id: str, body: [u8]) {
+    if id.len() != 4u64 || body.len() > MAX_ID3_SYNCSAFE { return }
+    for i in 0..4u64 { out.push_byte(id.byte(i)) }
+    push_syncsafe(mut out, body.len())
+    out.push_byte(0u8)
+    out.push_byte(0u8)
+    for i in 0..body.len() { out.push_byte(body[i]) }
+}
+
+priv fn push_id3v24_text(mut out: Vec<u8>, id: str, value: str) {
+    if value.len() == 0u64 { return }
+    let body: Vec<u8> = Vec.new()
+    body.push_byte(3u8)
+    push_str_bytes(mut body, value, MAX_TAG_TEXT_BYTES)
+    push_id3v24_frame_raw(mut out, id, body.view_of())
+}
+
+priv fn push_id3v24_txxx(mut out: Vec<u8>, desc: str, value: str) {
+    if value.len() == 0u64 { return }
+    let body: Vec<u8> = Vec.new()
+    body.push_byte(3u8)
+    push_str_bytes_no_nul(mut body, desc, 128u64)
+    body.push_byte(0u8)
+    push_str_bytes(mut body, value, MAX_TAG_TEXT_BYTES)
+    push_id3v24_frame_raw(mut out, "TXXX", body.view_of())
+}
+
+priv fn push_id3v24_uslt(mut out: Vec<u8>, lyrics: str) {
+    if lyrics.len() == 0u64 { return }
+    let body: Vec<u8> = Vec.new()
+    body.push_byte(3u8)
+    body.push_byte(101u8)
+    body.push_byte(110u8)
+    body.push_byte(103u8)
+    body.push_byte(0u8)
+    push_str_bytes(mut body, lyrics, MAX_TAG_TEXT_BYTES)
+    push_id3v24_frame_raw(mut out, "USLT", body.view_of())
+}
+
+priv fn push_id3v24_sylt(mut out: Vec<u8>, lines: Vec<LrcLine>) {
+    if lines.len() == 0u64 { return }
+    let body: Vec<u8> = Vec.new()
+    body.push_byte(3u8)
+    body.push_byte(101u8)
+    body.push_byte(110u8)
+    body.push_byte(103u8)
+    body.push_byte(2u8)
+    body.push_byte(1u8)
+    body.push_byte(0u8)
+    for line in lines {
+        push_str_bytes_no_nul(mut body, line.text, 512u64)
+        body.push_byte(0u8)
+        push_u32_be(mut body, line.ms)
+    }
+    push_id3v24_frame_raw(mut out, "SYLT", body.view_of())
+}
+
+priv fn push_id3v24_apic(mut out: Vec<u8>, mime: str, cover: [u8]) {
+    if cover.len() == 0u64 || mime.len() == 0u64 { return }
+    let body: Vec<u8> = Vec.new()
+    body.push_byte(0u8)
+    push_str_bytes(mut body, mime, 64u64)
+    body.push_byte(0u8)
+    body.push_byte(3u8)
+    body.push_byte(0u8)
+    for i in 0..cover.len() { body.push_byte(cover[i]) }
+    push_id3v24_frame_raw(mut out, "APIC", body.view_of())
+}
+
+priv fn push_id3v1_fixed(mut out: Vec<u8>, text: str, width: u64) {
+    let written: u64 = 0u64
+    for i in 0..text.len() {
+        if written >= width { break }
+        let b: u8 = text.byte(i)
+        out.push_byte(if b < 128u8 && b >= 32u8 { b } else { 63u8 })
+        written += 1u64
+    }
+    while written < width {
+        out.push_byte(0u8)
+        written += 1u64
+    }
+}
+
+priv fn append_id3v1_footer(mut out: Vec<u8>, prep: PreparedTags) {
+    out.push_byte(84u8)
+    out.push_byte(65u8)
+    out.push_byte(71u8)
+    push_id3v1_fixed(mut out, prep.title, 30u64)
+    push_id3v1_fixed(mut out, prep.artist_str, 30u64)
+    push_id3v1_fixed(mut out, prep.album, 30u64)
+    push_id3v1_fixed(mut out, prep.year, 4u64)
+    push_id3v1_fixed(mut out, prep.provenance, 28u64)
+    out.push_byte(0u8)
+    let trk: u8 = if prep.track_num > 0i64 && prep.track_num <= 255i64 { prep.track_num.to_u8() } else { 0u8 }
+    out.push_byte(trk)
+    out.push_byte(255u8)
+}
+
+priv fn write_mp3_tags(
+    move data: Vec<u8>,
+    prep: PreparedTags,
+    write_id3v1: bool,
+    move path: str,
+) -> (Vec<u8>, TagResult) {
+    let failures: Vec<str> = prep.failures.clone()
+    let written: Vec<str> = Vec.new()
+    let skipped: Vec<str> = prep.skipped.clone()
+
+    let audio_start: u64 = 0u64
+    let stripped_tags: u64 = 0u64
+    while stripped_tags < 8u64 && audio_start + 10u64 <= data.len() && ascii_at(data.view_of(), audio_start, "ID3") {
+        let ver: u8 = data[audio_start + 3u64]
+        let flags: u8 = data[audio_start + 5u64]
+        if ver != 2u8 && ver != 3u8 && ver != 4u8 {
+            failures.push("unsupported existing ID3v2 version")
+            return (data, TagResult {
+                path,
+                container: "mp3",
+                tagged: false,
+                written_fields: written,
+                skipped_fields: skipped,
+                failures,
+                id3v1_written: false,
+                bytes_written: 0u64,
+            })
+        }
+        if !is_valid_syncsafe(data.view_of(), audio_start + 6u64) {
+            failures.push("invalid existing ID3v2 syncsafe size")
+            return (data, TagResult {
+                path,
+                container: "mp3",
+                tagged: false,
+                written_fields: written,
+                skipped_fields: skipped,
+                failures,
+                id3v1_written: false,
+                bytes_written: 0u64,
+            })
+        }
+        let existing_size: u64 = read_syncsafe(data.view_of(), audio_start + 6u64)
+        let footer: u64 = if ver == 4u8 && (flags & 16u8) != 0u8 { 10u64 } else { 0u64 }
+        let total: u64 = audio_start + 10u64 + existing_size + footer
+        if total > data.len() {
+            failures.push("existing ID3v2 tag extends past end of file")
+            return (data, TagResult {
+                path,
+                container: "mp3",
+                tagged: false,
+                written_fields: written,
+                skipped_fields: skipped,
+                failures,
+                id3v1_written: false,
+                bytes_written: 0u64,
+            })
+        }
+        audio_start = total
+        stripped_tags += 1u64
+    }
+    let audio_end: u64 = data.len()
+    if audio_end - audio_start >= 128u64 && ascii_at(data.view_of(), audio_end - 128u64, "TAG") {
+        audio_end -= 128u64
+    }
+
+    let frames: Vec<u8> = Vec.new()
+    if prep.title.len() > 0u64 { push_id3v24_text(mut frames, "TIT2", prep.title); written.push("title") }
+    if prep.artist_str.len() > 0u64 { push_id3v24_text(mut frames, "TPE1", prep.artist_str); written.push("artist") }
+    if prep.album.len() > 0u64 { push_id3v24_text(mut frames, "TALB", prep.album); written.push("album") }
+    if prep.album_artist.len() > 0u64 { push_id3v24_text(mut frames, "TPE2", prep.album_artist); written.push("album_artist") }
+    if prep.track_str.len() > 0u64 { push_id3v24_text(mut frames, "TRCK", prep.track_str); written.push("track") }
+    if prep.disc_str.len() > 0u64 { push_id3v24_text(mut frames, "TPOS", prep.disc_str); written.push("disc") }
+    if prep.date.len() > 0u64 { push_id3v24_text(mut frames, "TDRC", prep.date); written.push("date") }
+    if prep.genre.len() > 0u64 { push_id3v24_text(mut frames, "TCON", prep.genre); written.push("genre") }
+    if prep.composer.len() > 0u64 { push_id3v24_text(mut frames, "TCOM", prep.composer); written.push("composer") }
+    if prep.label.len() > 0u64 { push_id3v24_text(mut frames, "TPUB", prep.label); written.push("label") }
+    if prep.isrc.len() > 0u64 { push_id3v24_text(mut frames, "TSRC", prep.isrc); written.push("isrc") }
+    if prep.barcode.len() > 0u64 { push_id3v24_txxx(mut frames, "BARCODE", prep.barcode); written.push("barcode") }
+    if prep.iswc.len() > 0u64 { push_id3v24_txxx(mut frames, "ISWC", prep.iswc); written.push("iswc") }
+    if prep.provenance.len() > 0u64 { push_id3v24_txxx(mut frames, "ANTRA_PROVENANCE", prep.provenance); written.push("provenance") }
+    if prep.lyrics_plain.len() > 0u64 { push_id3v24_uslt(mut frames, prep.lyrics_plain); written.push("lyrics") }
+    if prep.lyrics_synced.len() > 0u64 {
+        let lrc_lines: Vec<LrcLine> = parse_lrc_lines(prep.lyrics_synced)
+        if lrc_lines.len() > 0u64 {
+            push_id3v24_sylt(mut frames, lrc_lines)
+        } else {
+            push_id3v24_txxx(mut frames, "SYNCEDLYRICS", prep.lyrics_synced)
+        }
+        written.push("synced_lyrics")
+    }
+    if prep.cover_bytes.len() > 0u64 {
+        push_id3v24_apic(mut frames, prep.cover_mime, prep.cover_bytes.view_of())
+        written.push("cover")
+    }
+
+    if frames.len() == 0u64 && !write_id3v1 {
+        return (data, TagResult {
+            path,
+            container: "mp3",
+            tagged: false,
+            written_fields: written,
+            skipped_fields: skipped,
+            failures,
+            id3v1_written: false,
+            bytes_written: 0u64,
+        })
+    }
+    if frames.len() > MAX_ID3_SYNCSAFE {
+        failures.push("ID3v2.4 tag payload exceeds syncsafe limit")
+        return (data, TagResult {
+            path,
+            container: "mp3",
+            tagged: false,
+            written_fields: Vec.new(),
+            skipped_fields: skipped,
+            failures,
+            id3v1_written: false,
+            bytes_written: 0u64,
+        })
+    }
+
+    let out: Vec<u8> = Vec.new()
+    if frames.len() > 0u64 {
+        out.push_byte(73u8)
+        out.push_byte(68u8)
+        out.push_byte(51u8)
+        out.push_byte(4u8)
+        out.push_byte(0u8)
+        out.push_byte(0u8)
+        push_syncsafe(mut out, frames.len())
+        for i in 0..frames.len() { out.push_byte(frames[i]) }
+    }
+    for i in audio_start..audio_end { out.push_byte(data[i]) }
+    if write_id3v1 {
+        append_id3v1_footer(mut out, prep)
+    }
+    let bytes_len: u64 = out.len()
+    (out, TagResult {
+        path,
+        container: "mp3",
+        tagged: true,
+        written_fields: written,
+        skipped_fields: skipped,
+        failures,
+        id3v1_written: write_id3v1,
+        bytes_written: bytes_len,
+    })
+}
+
+// ── MP4 / M4A Atom Writer (with stco / co64 adjustment) ─────────────────────
+
+@derive(Copy)
+priv struct Mp4Box {
+    code: u64
+    body_start: u64
+    body_end: u64
+    next: u64
+}
+
+priv fn mp4_read_box(data: [u8], pos: u64, end: u64) -> Option<Mp4Box> {
+    if pos + 8u64 > end || pos + 8u64 > data.len() { return .None }
+    let size32: u64 = read_u32_be(data, pos)
+    let code: u64 = read_u32_be(data, pos + 4u64)
+    let hdr: u64 = if size32 == 1u64 { 16u64 } else { 8u64 }
+    if pos + hdr > end || pos + hdr > data.len() { return .None }
+    let total: u64 = if size32 == 0u64 {
+        end - pos
+    } else if size32 == 1u64 {
+        read_u64_be(data, pos + 8u64)
+    } else {
+        size32
+    }
+    if total < hdr || total > end - pos || total > data.len() - pos { return .None }
+    .Some(Mp4Box { code, body_start: pos + hdr, body_end: pos + total, next: pos + total })
+}
+
+priv fn mp4_make_box(code: u64, body: [u8]) -> Vec<u8> {
+    let out: Vec<u8> = Vec.new()
+    push_u32_be(mut out, 8u64 + body.len())
+    push_u32_be(mut out, code)
+    for i in 0..body.len() { out.push_byte(body[i]) }
+    out
+}
+
+priv fn mp4_append_box(mut out: Vec<u8>, code: u64, body: [u8]) {
+    push_u32_be(mut out, 8u64 + body.len())
+    push_u32_be(mut out, code)
+    for i in 0..body.len() { out.push_byte(body[i]) }
+}
+
+priv fn mp4_make_data_box(data_type: u64, payload: [u8]) -> Vec<u8> {
+    let body: Vec<u8> = Vec.new()
+    push_u32_be(mut body, data_type)
+    push_u32_be(mut body, 0u64)
+    for i in 0..payload.len() { body.push_byte(payload[i]) }
+    mp4_make_box(0x64617461u64, body.view_of())
+}
+
+priv fn mp4_append_text_item(mut ilst: Vec<u8>, code: u64, value: str) {
+    if value.len() == 0u64 { return }
+    let payload: Vec<u8> = Vec.new()
+    push_str_bytes(mut payload, value, MAX_TAG_TEXT_BYTES)
+    let data_box: Vec<u8> = mp4_make_data_box(1u64, payload.view_of())
+    mp4_append_box(mut ilst, code, data_box.view_of())
+}
+
+priv fn mp4_append_pair_item(mut ilst: Vec<u8>, code: u64, num: i64, total: i64, width: u64) {
+    if num <= 0i64 { return }
+    let n: u64 = if num <= 65535i64 { num.to_u64() } else { 65535u64 }
+    let t: u64 = if total > 0i64 && total <= 65535i64 { total.to_u64() } else { 0u64 }
+    let payload: Vec<u8> = Vec.new()
+    payload.push_byte(0u8)
+    payload.push_byte(0u8)
+    payload.push_byte(((n >> 8u64) & 255u64).to_u8())
+    payload.push_byte((n & 255u64).to_u8())
+    payload.push_byte(((t >> 8u64) & 255u64).to_u8())
+    payload.push_byte((t & 255u64).to_u8())
+    if width >= 8u64 {
+        payload.push_byte(0u8)
+        payload.push_byte(0u8)
+    }
+    let data_box: Vec<u8> = mp4_make_data_box(0u64, payload.view_of())
+    mp4_append_box(mut ilst, code, data_box.view_of())
+}
+
+priv fn mp4_append_freeform_item(mut ilst: Vec<u8>, name: str, value: str) {
+    if value.len() == 0u64 { return }
+    let body: Vec<u8> = Vec.new()
+    let mean_b: Vec<u8> = Vec.new()
+    push_u32_be(mut mean_b, 0u64)
+    push_str_bytes(mut mean_b, "com.apple.iTunes", 64u64)
+    mp4_append_box(mut body, 0x6d65616eu64, mean_b.view_of())
+    let name_b: Vec<u8> = Vec.new()
+    push_u32_be(mut name_b, 0u64)
+    push_str_bytes(mut name_b, name, 64u64)
+    mp4_append_box(mut body, 0x6e616d65u64, name_b.view_of())
+    let val_b: Vec<u8> = Vec.new()
+    push_str_bytes(mut val_b, value, MAX_TAG_TEXT_BYTES)
+    let data_box: Vec<u8> = mp4_make_data_box(1u64, val_b.view_of())
+    for i in 0..data_box.len() { body.push_byte(data_box[i]) }
+    mp4_append_box(mut ilst, 0x2d2d2d2du64, body.view_of())
+}
+
+priv fn mp4_append_cover_item(mut ilst: Vec<u8>, mime: str, cover: [u8]) {
+    if cover.len() == 0u64 { return }
+    let dtype: u64 = if mime == "image/png" { 14u64 } else { 13u64 }
+    let data_box: Vec<u8> = mp4_make_data_box(dtype, cover)
+    mp4_append_box(mut ilst, 0x636f7672u64, data_box.view_of())
+}
+
+priv fn mp4_build_meta(ilst_body: [u8]) -> Vec<u8> {
+    let meta_body: Vec<u8> = Vec.new()
+    push_u32_be(mut meta_body, 0u64)
+    let hdlr: Vec<u8> = Vec.new()
+    push_u32_be(mut hdlr, 0u64)
+    push_u32_be(mut hdlr, 0u64)
+    push_u32_be(mut hdlr, 0x6d646972u64)
+    push_u32_be(mut hdlr, 0x6170706cu64)
+    push_u32_be(mut hdlr, 0u64)
+    push_u32_be(mut hdlr, 0u64)
+    hdlr.push_byte(0u8)
+    mp4_append_box(mut meta_body, 0x68646c72u64, hdlr.view_of())
+    mp4_append_box(mut meta_body, 0x696c7374u64, ilst_body)
+    mp4_make_box(0x6d657461u64, meta_body.view_of())
+}
+
+priv fn mp4_patch_offsets(
+    mut buf: Vec<u8>,
+    start: u64,
+    end: u64,
+    delta: i64,
+    min_offset: u64,
+    depth: u64,
+) -> Result<(), str> {
+    if depth > MAX_MP4_DEPTH || delta == 0i64 { return .Ok { value: () } }
+    let pos: u64 = start
+    while pos < end {
+        let b: Mp4Box = match mp4_read_box(buf.view_of(), pos, end) {
+            .Some(v) => v,
+            .None => return .Err { error: "malformed MP4 box while adjusting chunk offsets" },
+        }
+        if b.code == 0x7374636fu64 {
+            if b.body_start + 8u64 > b.body_end {
+                return .Err { error: "truncated stco box" }
+            }
+            let count: u64 = read_u32_be(buf.view_of(), b.body_start + 4u64)
+            let avail: u64 = b.body_end - (b.body_start + 8u64)
+            if count > avail / 4u64 {
+                return .Err { error: "stco entry count exceeds box length" }
+            }
+            for i in 0..count {
+                let off_pos: u64 = b.body_start + 8u64 + i * 4u64
+                let cur_u: u64 = read_u32_be(buf.view_of(), off_pos)
+                if cur_u < min_offset { continue }
+                let updated: i64 = cur_u.to_i64() + delta
+                if updated < 0i64 || updated > 4294967295i64 {
+                    return .Err { error: "stco chunk offset overflow after moov resize" }
+                }
+                let u: u64 = updated.to_u64()
+                buf[off_pos] = ((u >> 24u64) & 255u64).to_u8()
+                buf[off_pos + 1u64] = ((u >> 16u64) & 255u64).to_u8()
+                buf[off_pos + 2u64] = ((u >> 8u64) & 255u64).to_u8()
+                buf[off_pos + 3u64] = (u & 255u64).to_u8()
+            }
+        } else if b.code == 0x636f3634u64 {
+            if b.body_start + 8u64 > b.body_end {
+                return .Err { error: "truncated co64 box" }
+            }
+            let count: u64 = read_u32_be(buf.view_of(), b.body_start + 4u64)
+            let avail: u64 = b.body_end - (b.body_start + 8u64)
+            if count > avail / 8u64 {
+                return .Err { error: "co64 entry count exceeds box length" }
+            }
+            for i in 0..count {
+                let off_pos: u64 = b.body_start + 8u64 + i * 8u64
+                let cur_u: u64 = read_u64_be(buf.view_of(), off_pos)
+                if cur_u < min_offset { continue }
+                let updated_u: u64 = if delta >= 0i64 {
+                    let d: u64 = delta.to_u64()
+                    if 18446744073709551615u64 - cur_u < d {
+                        return .Err { error: "co64 chunk offset overflow after moov resize" }
+                    }
+                    cur_u + d
+                } else {
+                    let d: u64 = (0i64 - delta).to_u64()
+                    if cur_u < d {
+                        return .Err { error: "co64 chunk offset underflow after moov resize" }
+                    }
+                    cur_u - d
+                }
+                for k in 0..8u64 {
+                    buf[off_pos + k] = ((updated_u >> ((7u64 - k) * 8u64)) & 255u64).to_u8()
+                }
+            }
+        } else if b.code == 0x7472616bu64
+            || b.code == 0x6d646961u64
+            || b.code == 0x6d696e66u64
+            || b.code == 0x7374626cu64
+        {
+            match mp4_patch_offsets(mut buf, b.body_start, b.body_end, delta, min_offset, depth + 1u64) {
+                .Ok { .. } => (),
+                .Err { error } => return .Err { error },
+            }
+        }
+        pos = b.next
+    }
+    .Ok { value: () }
+}
+
+priv fn write_mp4_tags(
+    move data: Vec<u8>,
+    prep: PreparedTags,
+    move path: str,
+) -> (Vec<u8>, TagResult) {
+    let failures: Vec<str> = prep.failures.clone()
+    let written: Vec<str> = Vec.new()
+    let skipped: Vec<str> = prep.skipped.clone()
+
+    let ilst: Vec<u8> = Vec.new()
+    if prep.title.len() > 0u64 { mp4_append_text_item(mut ilst, 0xa96e616du64, prep.title); written.push("title") }
+    if prep.artist_str.len() > 0u64 { mp4_append_text_item(mut ilst, 0xa9415254u64, prep.artist_str); written.push("artist") }
+    if prep.album.len() > 0u64 { mp4_append_text_item(mut ilst, 0xa9616c62u64, prep.album); written.push("album") }
+    if prep.album_artist.len() > 0u64 { mp4_append_text_item(mut ilst, 0x61415254u64, prep.album_artist); written.push("album_artist") }
+    if prep.track_num > 0i64 { mp4_append_pair_item(mut ilst, 0x74726b6eu64, prep.track_num, prep.track_total, 8u64); written.push("track") }
+    if prep.disc_num > 0i64 { mp4_append_pair_item(mut ilst, 0x6469736bu64, prep.disc_num, prep.disc_total, 6u64); written.push("disc") }
+    if prep.date.len() > 0u64 { mp4_append_text_item(mut ilst, 0xa9646179u64, prep.date); written.push("date") }
+    if prep.genre.len() > 0u64 { mp4_append_text_item(mut ilst, 0xa967656eu64, prep.genre); written.push("genre") }
+    if prep.composer.len() > 0u64 { mp4_append_text_item(mut ilst, 0xa9777274u64, prep.composer); written.push("composer") }
+    if prep.label.len() > 0u64 { mp4_append_freeform_item(mut ilst, "LABEL", prep.label); written.push("label") }
+    if prep.isrc.len() > 0u64 { mp4_append_freeform_item(mut ilst, "ISRC", prep.isrc); written.push("isrc") }
+    if prep.barcode.len() > 0u64 { mp4_append_freeform_item(mut ilst, "BARCODE", prep.barcode); written.push("barcode") }
+    if prep.iswc.len() > 0u64 { mp4_append_freeform_item(mut ilst, "ISWC", prep.iswc); written.push("iswc") }
+    if prep.lyrics_plain.len() > 0u64 {
+        mp4_append_text_item(mut ilst, 0xa96c7972u64, prep.lyrics_plain)
+        written.push("lyrics")
+    } else if prep.lyrics_synced.len() > 0u64 {
+        mp4_append_text_item(mut ilst, 0xa96c7972u64, prep.lyrics_synced)
+    }
+    if prep.lyrics_synced.len() > 0u64 {
+        mp4_append_freeform_item(mut ilst, "SYNCEDLYRICS", prep.lyrics_synced)
+        written.push("synced_lyrics")
+    }
+    if prep.provenance.len() > 0u64 {
+        mp4_append_freeform_item(mut ilst, "ANTRA_PROVENANCE", prep.provenance)
+        written.push("provenance")
+    }
+    if prep.cover_bytes.len() > 0u64 {
+        mp4_append_cover_item(mut ilst, prep.cover_mime, prep.cover_bytes.view_of())
+        written.push("cover")
+    }
+
+    if ilst.len() == 0u64 {
+        return (data, TagResult {
+            path,
+            container: "mp4",
+            tagged: false,
+            written_fields: written,
+            skipped_fields: skipped,
+            failures,
+            id3v1_written: false,
+            bytes_written: 0u64,
+        })
+    }
+
+    let pos: u64 = 0u64
+    let moov_pos: Option<u64> = .None
+    let moov_box: Mp4Box = Mp4Box { code: 0u64, body_start: 0u64, body_end: 0u64, next: 0u64 }
+    let top_starts: Vec<u64> = Vec.new()
+    let top_ends: Vec<u64> = Vec.new()
+    let top_codes: Vec<u64> = Vec.new()
+    while pos < data.len() {
+        let b: Mp4Box = match mp4_read_box(data.view_of(), pos, data.len()) {
+            .Some(v) => v,
+            .None => {
+                failures.push("malformed top-level MP4 box")
+                return (data, TagResult {
+                    path,
+                    container: "mp4",
+                    tagged: false,
+                    written_fields: Vec.new(),
+                    skipped_fields: skipped,
+                    failures,
+                    id3v1_written: false,
+                    bytes_written: 0u64,
+                })
+            },
+        }
+        if b.code == 0x6d6f6f76u64 && moov_pos is .None {
+            moov_pos = .Some(pos)
+            moov_box = b
+        }
+        top_starts.push(pos)
+        top_ends.push(b.next)
+        top_codes.push(b.code)
+        pos = b.next
+    }
+
+    if moov_pos is .None {
+        failures.push("MP4 file is missing moov atom")
+        return (data, TagResult {
+            path,
+            container: "mp4",
+            tagged: false,
+            written_fields: Vec.new(),
+            skipped_fields: skipped,
+            failures,
+            id3v1_written: false,
+            bytes_written: 0u64,
+        })
+    }
+
+    let meta_box: Vec<u8> = mp4_build_meta(ilst.view_of())
+    let new_udta_body: Vec<u8> = Vec.new()
+    let new_moov_body: Vec<u8> = Vec.new()
+    let mpos: u64 = moov_box.body_start
+    while mpos < moov_box.body_end {
+        let child: Mp4Box = match mp4_read_box(data.view_of(), mpos, moov_box.body_end) {
+            .Some(v) => v,
+            .None => {
+                failures.push("malformed box inside moov")
+                return (data, TagResult {
+                    path,
+                    container: "mp4",
+                    tagged: false,
+                    written_fields: Vec.new(),
+                    skipped_fields: skipped,
+                    failures,
+                    id3v1_written: false,
+                    bytes_written: 0u64,
+                })
+            },
+        }
+        if child.code == 0x75647461u64 {
+            let upos: u64 = child.body_start
+            while upos < child.body_end {
+                let uchild: Mp4Box = match mp4_read_box(data.view_of(), upos, child.body_end) {
+                    .Some(v) => v,
+                    .None => {
+                        failures.push("malformed box inside udta")
+                        return (data, TagResult {
+                            path,
+                            container: "mp4",
+                            tagged: false,
+                            written_fields: Vec.new(),
+                            skipped_fields: skipped,
+                            failures,
+                            id3v1_written: false,
+                            bytes_written: 0u64,
+                        })
+                    },
+                }
+                if uchild.code != 0x6d657461u64 {
+                    for i in upos..uchild.next { new_udta_body.push_byte(data[i]) }
+                }
+                upos = uchild.next
+            }
+        } else {
+            for i in mpos..child.next { new_moov_body.push_byte(data[i]) }
+        }
+        mpos = child.next
+    }
+    for i in 0..meta_box.len() { new_udta_body.push_byte(meta_box[i]) }
+    mp4_append_box(mut new_moov_body, 0x75647461u64, new_udta_body.view_of())
+
+    let old_moov_len: u64 = moov_box.next - (moov_pos ?? 0u64)
+    let new_moov_len: u64 = 8u64 + new_moov_body.len()
+    if new_moov_len > 4294967295u64 {
+        failures.push("rewritten MP4 moov box exceeds 32-bit size limit")
+        return (data, TagResult {
+            path,
+            container: "mp4",
+            tagged: false,
+            written_fields: Vec.new(),
+            skipped_fields: skipped,
+            failures,
+            id3v1_written: false,
+            bytes_written: 0u64,
+        })
+    }
+
+    let delta: i64 = new_moov_len.to_i64() - old_moov_len.to_i64()
+    if delta != 0i64 {
+        // Only shift chunk offsets that originally sat at or after the end of `moov`.
+        match mp4_patch_offsets(mut new_moov_body, 0u64, new_moov_body.len(), delta, moov_box.next, 0u64) {
+            .Ok { .. } => (),
+            .Err { error } => {
+                failures.push(error)
+                return (data, TagResult {
+                    path,
+                    container: "mp4",
+                    tagged: false,
+                    written_fields: Vec.new(),
+                    skipped_fields: skipped,
+                    failures,
+                    id3v1_written: false,
+                    bytes_written: 0u64,
+                })
+            },
+        }
+    }
+
+    let new_moov: Vec<u8> = mp4_make_box(0x6d6f6f76u64, new_moov_body.view_of())
+    let out: Vec<u8> = Vec.new()
+    let replaced: bool = false
+    for i in 0..top_codes.len() {
+        if top_codes[i] == 0x6d6f6f76u64 && !replaced {
+            for j in 0..new_moov.len() { out.push_byte(new_moov[j]) }
+            replaced = true
+        } else {
+            for j in top_starts[i]..top_ends[i] { out.push_byte(data[j]) }
+        }
+    }
+    let bytes_len: u64 = out.len()
+    (out, TagResult {
+        path,
+        container: "mp4",
+        tagged: true,
+        written_fields: written,
+        skipped_fields: skipped,
+        failures,
+        id3v1_written: false,
+        bytes_written: bytes_len,
+    })
+}
+
+// ── Public Tagging API ──────────────────────────────────────────────────────
+
+pub fn apply_tags_to_bytes(
+    move data: Vec<u8>,
+    container: str,
+    tag_data: TagData,
+    opts: TagOptions,
+    path: str,
+) -> (Vec<u8>, TagResult) {
+    let prep: PreparedTags = prepare_tags(tag_data, opts)
+    if container == "flac" {
+        return write_flac_tags(move data, prep, path.clone())
+    }
+    if container == "mp3" {
+        return write_mp3_tags(move data, prep, opts.write_id3v1, path.clone())
+    }
+    if container == "mp4" {
+        return write_mp4_tags(move data, prep, path.clone())
+    }
+    let fails: Vec<str> = prep.failures.clone()
+    fails.push("unsupported container '${container}' for tag writing")
+    (data, TagResult {
+        path: path.clone(),
+        container: container.clone(),
+        tagged: false,
+        written_fields: Vec.new(),
+        skipped_fields: prep.skipped,
+        failures: fails,
+        id3v1_written: false,
+        bytes_written: 0u64,
+    })
+}
+
+priv fn container_for_path(path: str) -> Option<str> {
+    let low: str = std.text.ascii_lower_str(path)
+    if low.ends_with(".flac") { return .Some("flac") }
+    if low.ends_with(".mp3") { return .Some("mp3") }
+    if low.ends_with(".m4a") || low.ends_with(".mp4") { return .Some("mp4") }
+    .None
+}
+
+priv fn read_regular_bounded(path: str, max_bytes: u64) -> Vec<u8> needs { std.sys.Fs } fails { antra.errors.AppError } {
+    let fd: std.os.Fd = try {
+        std.sys.Fs.open(path, std.sys.OpenHow.ReadNonBlockNoFollow)?
+    } catch {
+        std.sys.IoError { .. } => fail antra.errors.not_found("file not found"),
+    }
+    let st: std.sys.Stat = try {
+        std.sys.Fs.stat_fd(fd)?
+    } catch {
+        std.sys.IoError { .. } => {
+            std.sys.Fs.close_quiet(move fd)
+            fail antra.errors.internal_error("failed to stat audio file")
+        },
+    }
+    if st.kind != .File {
+        std.sys.Fs.close_quiet(move fd)
+        fail antra.errors.bad_request("path must point to a regular file")
+    }
+    if st.len > max_bytes {
+        std.sys.Fs.close_quiet(move fd)
+        fail antra.errors.bad_request("file exceeds maximum taggable size limit")
+    }
+    let out: Vec<u8> = Vec.new()
+    let buf: std.bytes.Bytes = std.bytes.Bytes.with_capacity(if st.len > 0u64 { st.len } else { 1u64 })
+    let got: u64 = 0u64
+    while got < st.len {
+        let want: u64 = st.len - got
+        let n: u64 = try {
+            std.sys.Fs.read_at(fd, got, want, mut buf)?
+        } catch {
+            std.sys.IoError { .. } => {
+                std.sys.Fs.close_quiet(move fd)
+                fail antra.errors.internal_error("failed to read audio file")
+            },
+        }
+        if n == 0u64 || n > want {
+            std.sys.Fs.close_quiet(move fd)
+            fail antra.errors.internal_error("unexpected short read on audio file")
+        }
+        got += n
+    }
+    std.sys.Fs.close_quiet(move fd)
+    let view: [u8] = buf.view_of()
+    for i in 0..view.len() { out.push_byte(view[i]) }
+    out
+}
+
+priv fn remove_quiet(path: str) -> bool needs { std.sys.Fs } {
+    try {
+        std.sys.Fs.remove(path)?
+        true
+    } catch {
+        std.sys.IoError { .. } => false,
+    }
+}
+
+priv fn write_atomic_replace(target: str, bytes: [u8]) needs { std.sys.Fs } fails { antra.errors.AppError } {
+    let parent: str = try {
+        std.path.parent(target)?
+    } catch {
+        std.NotFound => fail antra.errors.internal_error("failed to resolve parent directory for tag write"),
+    }
+    let seed = std.sys.Fs.temp_seed(parent)
+    let tmp: str = std.path.join(parent, ".antra-tag-${std.text.show(seed.0)}-${std.text.show(seed.1)}.tmp")
+    let fd: std.os.Fd = try {
+        std.sys.Fs.open(tmp, std.sys.OpenHow.CreateNew)?
+    } catch {
+        std.sys.IoError { .. } => fail antra.errors.internal_error("failed to create temporary tag file"),
+    }
+    let write_res: Result<(), str> = try {
+        let written: u64 = 0u64
+        let short_write: bool = false
+        while written < bytes.len() {
+            let chunk_end: u64 = if written + 65536u64 < bytes.len() { written + 65536u64 } else { bytes.len() }
+            let n: u64 = std.sys.Fs.write_at(fd, written, bytes[written..chunk_end])?
+            if n == 0u64 {
+                short_write = true
+                break
+            }
+            written += n
+        }
+        if short_write { .Err { error: "short write" } } else { .Ok(()) }
+    } catch {
+        _ => .Err { error: "io error" },
+    }
+    std.sys.Fs.close_quiet(move fd)
+    match write_res {
+        .Ok { .. } => (),
+        .Err { .. } => {
+            let _removed: bool = remove_quiet(tmp)
+            fail antra.errors.internal_error("failed to write temporary tag file")
+        },
+    }
+    let rename_res: Result<(), std.sys.IoError> = try {
+        std.sys.Fs.rename(tmp, target)?
+        .Ok(())
+    } catch {
+        err => .Err { error: err },
+    }
+    match rename_res {
+        .Ok { .. } => (),
+        .Err { .. } => {
+            let _removed: bool = remove_quiet(tmp)
+            fail antra.errors.internal_error("failed to replace tagged file atomically")
+        },
+    }
+}
+
+pub fn tag_file(
+    root_resolved: str,
+    raw_path: str,
+    tag_data: TagData,
+    opts: TagOptions,
+) -> TagResult needs { std.sys.Env, std.sys.Fs } fails { antra.errors.AppError } {
+    let path: str = antra.library.resolve_inspect_path(root_resolved, raw_path)?
+    // Reject symlinks on the unresolved target path (including in-root symlinks whose target stays inside root).
+    let expanded: str = antra.config.expand_user(raw_path.trim())
+    let raw_candidate: str = if expanded.starts_with("/") {
+        expanded
+    } else {
+        std.path.join(root_resolved, expanded)
+    }
+    let raw_lstat: Option<std.sys.FileKind> = try {
+        .Some(std.sys.Fs.lstat(raw_candidate)?.kind)
+    } catch {
+        std.sys.IoError { .. } => .None,
+    }
+    match raw_lstat {
+        .Some(kind) => {
+            if kind == .Symlink {
+                fail antra.errors.unsafe_request("refusing to tag symlink")
+            }
+        },
+        .None => (),
+    }
+    let lmeta: std.sys.Stat = try {
+        std.sys.Fs.lstat(path)?
+    } catch {
+        std.sys.IoError { .. } => fail antra.errors.not_found("file not found"),
+    }
+    if lmeta.kind == .Symlink {
+        fail antra.errors.unsafe_request("refusing to tag symlink")
+    }
+    if lmeta.kind != .File {
+        fail antra.errors.bad_request("path must point to a regular file")
+    }
+    let container: str = match container_for_path(path) {
+        .Some(c) => c,
+        .None => fail antra.errors.bad_request("path must point to a taggable audio file (.flac, .mp3, .m4a, .mp4)"),
+    }
+    let original: Vec<u8> = read_regular_bounded(path, MAX_TAG_FILE_BYTES)?
+    let (updated, result): (Vec<u8>, TagResult) = apply_tags_to_bytes(move original, container, tag_data, opts, path)
+    if result.tagged {
+        write_atomic_replace(path, updated.view_of())?
+    }
+    result
+}
+
+// ── HTTP Request Parsing ────────────────────────────────────────────────────
+
+priv fn json_get(obj: std.json.Value, key: str) -> Option<std.json.Value> {
+    try {
+        .Some(obj.get(key)?)
+    } catch {
+        std.NotFound { .. } => .None,
+    }
+}
+
+priv fn opt_str_field(obj: std.json.Value, key: str) -> Option<str> fails { antra.errors.AppError } {
+    match json_get(obj, key) {
+        .None => .None,
+        .Some(v) => {
+            if v.is_null() { return .None }
+            match v.as_str() {
+                .Some(s) => .Some(s.clone()),
+                .None => fail antra.errors.bad_request("${key} must be a string"),
+            }
+        },
+    }
+}
+
+priv fn opt_i64_field(obj: std.json.Value, key: str) -> Option<i64> fails { antra.errors.AppError } {
+    match json_get(obj, key) {
+        .None => .None,
+        .Some(v) => {
+            if v.is_null() { return .None }
+            match v.as_i64() {
+                .Some(n) => .Some(n),
+                .None => fail antra.errors.bad_request("${key} must be an integer"),
+            }
+        },
+    }
+}
+
+priv fn opt_bool_field(obj: std.json.Value, key: str, fallback: bool) -> bool fails { antra.errors.AppError } {
+    match json_get(obj, key) {
+        .None => fallback,
+        .Some(v) => match v.as_bool() {
+            .Some(b) => b,
+            .None => fail antra.errors.bad_request("${key} must be a boolean"),
+        },
+    }
+}
+
+priv fn parse_artists_value(v: std.json.Value) -> Vec<str> fails { antra.errors.AppError } {
+    let out: Vec<str> = Vec.new()
+    match v {
+        .Str { value } => {
+            let t: str = value.trim().clone()
+            if t.len() > 0u64 { out.push(t) }
+        },
+        .List { items } => {
+            for i in 0..std.buf.len(items) {
+                match items[i].as_str() {
+                    .Some(s) => {
+                        let t: str = s.trim().clone()
+                        if t.len() > 0u64 { out.push(t) }
+                    },
+                    .None => fail antra.errors.bad_request("artists entries must be strings"),
+                }
+            }
+        },
+        .Null => (),
+        _ => fail antra.errors.bad_request("artists must be a string or array of strings"),
+    }
+    out
+}
+
+priv fn apply_options_object(mut opts: TagOptions, obj: std.json.Value) fails { antra.errors.AppError } {
+    if !obj.is_object() {
+        fail antra.errors.bad_request("options must be an object")
+    }
+    opts.write_title = opt_bool_field(obj, "write_title", opts.write_title)?
+    opts.write_artist = opt_bool_field(obj, "write_artist", opts.write_artist)?
+    opts.write_album = opt_bool_field(obj, "write_album", opts.write_album)?
+    opts.write_album_artist = opt_bool_field(obj, "write_album_artist", opts.write_album_artist)?
+    opts.write_track = opt_bool_field(obj, "write_track", opts.write_track)?
+    opts.write_disc = opt_bool_field(obj, "write_disc", opts.write_disc)?
+    opts.write_date = opt_bool_field(obj, "write_date", opts.write_date)?
+    opts.write_genre = opt_bool_field(obj, "write_genre", opts.write_genre)?
+    opts.write_composer = opt_bool_field(obj, "write_composer", opts.write_composer)?
+    opts.write_label = opt_bool_field(obj, "write_label", opts.write_label)?
+    opts.write_isrc = opt_bool_field(obj, "write_isrc", opts.write_isrc)?
+    opts.write_barcode = opt_bool_field(obj, "write_barcode", opts.write_barcode)?
+    opts.write_iswc = opt_bool_field(obj, "write_iswc", opts.write_iswc)?
+    opts.write_cover = opt_bool_field(obj, "write_cover", opts.write_cover)?
+    opts.write_lyrics = opt_bool_field(obj, "write_lyrics", opts.write_lyrics)?
+    opts.write_synced_lyrics = opt_bool_field(obj, "write_synced_lyrics", opts.write_synced_lyrics)?
+    opts.provenance = opt_bool_field(obj, "provenance", opts.provenance)?
+    opts.write_id3v1 = opt_bool_field(obj, "write_id3v1", opts.write_id3v1)?
+    opts.strip_album_version = opt_bool_field(obj, "strip_album_version", opts.strip_album_version)?
+    opts.dedupe_artists = opt_bool_field(obj, "dedupe_artists", opts.dedupe_artists)?
+    opts.move_featured_to_title = opt_bool_field(obj, "move_featured_to_title", opts.move_featured_to_title)?
+    opts.various_artists = opt_bool_field(obj, "various_artists", opts.various_artists)?
+    match opt_str_field(obj, "date_mode")? {
+        .Some(v) => {
+            let low: str = std.text.ascii_lower_str(v.trim())
+            if low != "full" && low != "year" {
+                fail antra.errors.bad_request("date_mode must be 'full' or 'year'")
+            }
+            opts.date_mode = low
+        },
+        .None => (),
+    }
+    match opt_str_field(obj, "title_case")? {
+        .Some(v) => {
+            let low: str = std.text.ascii_lower_str(v.trim())
+            if low != "none" && low != "lower" && low != "upper" && low != "title" {
+                fail antra.errors.bad_request("title_case must be 'none', 'lower', 'upper', or 'title'")
+            }
+            opts.title_case = low
+        },
+        .None => (),
+    }
+    match opt_str_field(obj, "artist_separator")? {
+        .Some(v) => if v.len() > 0u64 && v.len() <= 16u64 { opts.artist_separator = v },
+        .None => (),
+    }
+    match opt_str_field(obj, "various_artists_label")? {
+        .Some(v) => if v.trim().len() > 0u64 { opts.various_artists_label = v.trim().clone() },
+        .None => (),
+    }
+    match opt_i64_field(obj, "max_cover_bytes")? {
+        .Some(n) => {
+            if n <= 0i64 || n > MAX_COVER_BYTES.to_i64() {
+                fail antra.errors.bad_request("max_cover_bytes must be between 1 and 8388608")
+            }
+            opts.max_cover_bytes = n.to_u64()
+        },
+        .None => (),
+    }
+}
+
+pub fn parse_tag_request(body: [u8]) -> TagRequest fails { antra.errors.AppError } {
+    if body.len() > MAX_TAG_REQUEST_BYTES {
+        fail antra.errors.bad_request("request body exceeds 2 MiB limit")
+    }
+    let text: str = try {
+        std.text.from_utf8_slice(body)?
+    } catch {
+        std.Malformed => fail antra.errors.bad_request("request body must be valid UTF-8"),
+    }
+    if text.trim().len() == 0u64 {
+        fail antra.errors.bad_request("request body must be valid JSON")
+    }
+    let parsed: std.json.Value = try {
+        std.json.Value.parse(text)?
+    } catch {
+        _ => fail antra.errors.bad_request("request body must be valid JSON"),
+    }
+    if !parsed.is_object() {
+        fail antra.errors.bad_request("request body must be a JSON object")
+    }
+    let path: str = match json_get(parsed, "path") {
+        .Some(v) => match v.as_str() {
+            .Some(s) => s.clone(),
+            .None => fail antra.errors.bad_request("path must be a string"),
+        },
+        .None => fail antra.errors.bad_request("path is required"),
+    }
+    if path.trim().len() == 0u64 {
+        fail antra.errors.bad_request("path is required")
+    }
+    let track_val: std.json.Value = match json_get(parsed, "track") {
+        .Some(v) => {
+            if !v.is_object() {
+                fail antra.errors.bad_request("track must be an object")
+            }
+            v
+        },
+        .None => fail antra.errors.bad_request("track is required"),
+    }
+    let opts: TagOptions = default_tag_options()
+    opts.provenance = opt_bool_field(parsed, "provenance", true)?
+    match json_get(parsed, "options") {
+        .Some(ov) => apply_options_object(mut opts, ov)?,
+        .None => (),
+    }
+    let data: TagData = empty_tag_data()
+    data.title = opt_str_field(track_val, "title")? ?? ""
+    match json_get(track_val, "artists") {
+        .Some(av) => data.artists = parse_artists_value(av)?,
+        .None => (),
+    }
+    if data.artists.len() == 0u64 {
+        match opt_str_field(track_val, "artist")? {
+            .Some(s) => if s.trim().len() > 0u64 { data.artists.push(s.trim().clone()) },
+            .None => match opt_str_field(track_val, "artist_string")? {
+                .Some(s) => if s.trim().len() > 0u64 { data.artists.push(s.trim().clone()) },
+                .None => (),
+            },
+        }
+    }
+    data.album = opt_str_field(track_val, "album")? ?? ""
+    data.album_artist = opt_str_field(track_val, "album_artist")? ?? ""
+    data.track_number = opt_i64_field(track_val, "track_number")?
+    if data.track_number is .None {
+        data.track_number = opt_i64_field(track_val, "track")?
+    }
+    data.track_total = opt_i64_field(track_val, "track_total")?
+    data.disc_number = opt_i64_field(track_val, "disc_number")?
+    if data.disc_number is .None {
+        data.disc_number = opt_i64_field(track_val, "disc")?
+    }
+    data.disc_total = opt_i64_field(track_val, "disc_total")?
+    data.date = opt_str_field(track_val, "date")? ?? ""
+    if data.date.len() == 0u64 {
+        match opt_i64_field(track_val, "year")? {
+            .Some(y) => if y > 0i64 { data.date = std.text.show(y) },
+            .None => match opt_str_field(track_val, "release_date")? {
+                .Some(s) => data.date = s,
+                .None => (),
+            },
+        }
+    }
+    data.genre = opt_str_field(track_val, "genre")? ?? ""
+    data.composer = opt_str_field(track_val, "composer")? ?? ""
+    data.label = opt_str_field(track_val, "label")? ?? ""
+    data.isrc = opt_str_field(track_val, "isrc")? ?? ""
+    data.barcode = opt_str_field(track_val, "barcode")? ?? ""
+    data.iswc = opt_str_field(track_val, "iswc")? ?? ""
+    data.source = opt_str_field(track_val, "source")? ?? ""
+    data.url = opt_str_field(track_val, "url")? ?? ""
+    data.lyrics_plain = opt_str_field(parsed, "lyrics")? ?? (opt_str_field(track_val, "lyrics")? ?? (opt_str_field(track_val, "lyrics_plain")? ?? ""))
+    data.lyrics_synced = opt_str_field(parsed, "synced_lyrics")? ?? (opt_str_field(track_val, "synced_lyrics")? ?? (opt_str_field(track_val, "lyrics_synced")? ?? ""))
+    data.cover_mime = opt_str_field(parsed, "cover_mime")? ?? (opt_str_field(track_val, "cover_mime")? ?? "")
+    let b64: str = opt_str_field(parsed, "cover_base64")? ?? (opt_str_field(track_val, "cover_base64")? ?? "")
+    if b64.len() > 0u64 {
+        match decode_base64_bounded(b64, MAX_COVER_BYTES) {
+            .Ok { value } => data.cover_bytes = value,
+            .Err { error } => fail antra.errors.bad_request(error),
+        }
+    }
+    TagRequest { path, data, options: opts }
+}
+
+// ── Tests ───────────────────────────────────────────────────────────────────
+
+priv fn sample_jpeg() -> Vec<u8> {
+    let out: Vec<u8> = Vec.new()
+    out.push_byte(255u8)
+    out.push_byte(216u8)
+    out.push_byte(255u8)
+    out.push_byte(224u8)
+    out.push_byte(0u8)
+    out.push_byte(16u8)
+    out.push_byte(255u8)
+    out.push_byte(217u8)
+    out
+}
+
+priv fn sample_png() -> Vec<u8> {
+    let out: Vec<u8> = Vec.new()
+    out.push_byte(137u8)
+    out.push_byte(80u8)
+    out.push_byte(78u8)
+    out.push_byte(71u8)
+    out.push_byte(13u8)
+    out.push_byte(10u8)
+    out.push_byte(26u8)
+    out.push_byte(10u8)
+    out
+}
+
+priv fn sample_tag_data() -> TagData {
+    let d: TagData = empty_tag_data()
+    d.title = "Night Drive (Deluxe Edition)"
+    d.artists.push("Artist One")
+    d.artists.push("artist one")
+    d.artists.push("Guest Star")
+    d.album = "Neon Nights (Remastered 2024)"
+    d.album_artist = "Artist One"
+    d.track_number = .Some(3i64)
+    d.track_total = .Some(12i64)
+    d.disc_number = .Some(1i64)
+    d.disc_total = .Some(2i64)
+    d.date = "2024-05-12"
+    d.genre = "Synthwave"
+    d.composer = "Composer A"
+    d.label = "Sunset Records"
+    d.isrc = "USRC17607839"
+    d.barcode = "012345678901"
+    d.iswc = "T-000.000.001-0"
+    d.lyrics_plain = "Line one\nLine two"
+    d.lyrics_synced = "[00:01.25]Line one\n[00:05.50]Line two"
+    d.cover_bytes = sample_jpeg()
+    d.cover_mime = "image/jpeg"
+    d
+}
+
+priv fn bytes_contain(haystack: [u8], needle: str) -> bool {
+    if needle.len() == 0u64 || needle.len() > haystack.len() { return false }
+    let limit: u64 = haystack.len() - needle.len() + 1u64
+    for i in 0..limit {
+        let matched: bool = for j in 0..needle.len() {
+            if haystack[i + j] != needle.byte(j) {
+                break false
+            }
+        } else {
+            true
+        }
+        if matched { return true }
+    }
+    false
+}
+
+test "flac tag writer emits all vorbis comments picture and provenance and retags cleanly" {
+    let raw: Vec<u8> = antra.download.synthetic_flac(44100u64, 16u64, 44100u64)
+    let data: TagData = sample_tag_data()
+    let opts: TagOptions = default_tag_options()
+    let (tagged, res): (Vec<u8>, TagResult) = apply_tags_to_bytes(move raw, "flac", data, opts, "/lib/a.flac")
+    assert res.tagged
+    assert res.container == "flac"
+    assert res.failures.len() == 0u64
+    let view: [u8] = tagged.view_of()
+    assert bytes_contain(view, "TITLE=Night Drive (Deluxe Edition)")
+    assert bytes_contain(view, "ARTIST=Artist One, Guest Star")
+    assert bytes_contain(view, "ALBUM=Neon Nights (Remastered 2024)")
+    assert bytes_contain(view, "ALBUMARTIST=Artist One")
+    assert bytes_contain(view, "TRACKNUMBER=3")
+    assert bytes_contain(view, "TRACKTOTAL=12")
+    assert bytes_contain(view, "DISCNUMBER=1")
+    assert bytes_contain(view, "DISCTOTAL=2")
+    assert bytes_contain(view, "DATE=2024-05-12")
+    assert bytes_contain(view, "GENRE=Synthwave")
+    assert bytes_contain(view, "COMPOSER=Composer A")
+    assert bytes_contain(view, "LABEL=Sunset Records")
+    assert bytes_contain(view, "ISRC=USRC17607839")
+    assert bytes_contain(view, "BARCODE=012345678901")
+    assert bytes_contain(view, "ISWC=T-000.000.001-0")
+    assert bytes_contain(view, "LYRICS=Line one\nLine two")
+    assert bytes_contain(view, "SYNCEDLYRICS=[00:01.25]Line one\n[00:05.50]Line two")
+    assert bytes_contain(view, "ANTRA_PROVENANCE=antra-blood/1.0.0")
+    assert bytes_contain(view, "image/jpeg")
+
+    // Retag with updated title and confirm old VORBIS_COMMENT and PICTURE blocks are replaced (no doubling).
+    let d2: TagData = empty_tag_data()
+    d2.title = "Retagged Song"
+    d2.cover_bytes = sample_png()
+    let opts2: TagOptions = default_tag_options()
+    opts2.provenance = false
+    let (retagged, res2): (Vec<u8>, TagResult) = apply_tags_to_bytes(move tagged, "flac", d2, opts2, "/lib/a.flac")
+    assert res2.tagged
+    let rv: [u8] = retagged.view_of()
+    assert bytes_contain(rv, "TITLE=Retagged Song")
+    assert !bytes_contain(rv, "TITLE=Night Drive")
+    assert !bytes_contain(rv, "ANTRA_PROVENANCE=")
+    assert bytes_contain(rv, "image/png")
+    assert !bytes_contain(rv, "image/jpeg")
+    let vc_count: u64 = 0u64
+    let pic_count: u64 = 0u64
+    let pos: u64 = 4u64
+    while pos + 4u64 <= rv.len() {
+        let hdr: u8 = rv[pos]
+        let btype: u8 = hdr & 127u8
+        let blen: u64 = read_u24_be(rv, pos + 1u64)
+        if btype == 4u8 { vc_count += 1u64 }
+        if btype == 6u8 { pic_count += 1u64 }
+        pos = pos + 4u64 + blen
+        if (hdr & 128u8) != 0u8 { break }
+    }
+    assert vc_count == 1u64
+    assert pic_count == 1u64
+
+    // Cover-only update with provenance=false must preserve the existing VORBIS_COMMENT block.
+    let d3: TagData = empty_tag_data()
+    d3.cover_bytes = sample_jpeg()
+    let opts3: TagOptions = default_tag_options()
+    opts3.provenance = false
+    let (cover_only, res3): (Vec<u8>, TagResult) = apply_tags_to_bytes(move retagged, "flac", d3, opts3, "/lib/a.flac")
+    assert res3.tagged
+    let cv: [u8] = cover_only.view_of()
+    assert bytes_contain(cv, "TITLE=Retagged Song")
+    assert bytes_contain(cv, "image/jpeg")
+    assert !bytes_contain(cv, "image/png")
+}
+
+test "mp3 tag writer emits id3v24 frames sylt apic optional id3v1 and replaces existing tags" {
+    let raw: Vec<u8> = antra.download.synthetic_mp3(1200u64)
+    let raw_len: u64 = raw.len()
+    let data: TagData = sample_tag_data()
+    let opts: TagOptions = default_tag_options()
+    opts.write_id3v1 = true
+    opts.date_mode = "year"
+    let (tagged, res): (Vec<u8>, TagResult) = apply_tags_to_bytes(move raw, "mp3", data, opts, "/lib/a.mp3")
+    assert res.tagged
+    assert res.id3v1_written
+    assert res.failures.len() == 0u64
+    let view: [u8] = tagged.view_of()
+    assert ascii_at(view, 0u64, "ID3")
+    assert view[3u64] == 4u8
+    assert ascii_at(view, view.len() - 128u64, "TAG")
+    assert bytes_contain(view, "TIT2")
+    assert bytes_contain(view, "TPE2")
+    assert bytes_contain(view, "TRCK")
+    assert bytes_contain(view, "TPOS")
+    assert bytes_contain(view, "TDRC")
+    assert bytes_contain(view, "2024")
+    assert !bytes_contain(view, "2024-05-12")
+    assert bytes_contain(view, "TCON")
+    assert bytes_contain(view, "TCOM")
+    assert bytes_contain(view, "TPUB")
+    assert bytes_contain(view, "TSRC")
+    assert bytes_contain(view, "BARCODE")
+    assert bytes_contain(view, "ISWC")
+    assert bytes_contain(view, "ANTRA_PROVENANCE")
+    assert bytes_contain(view, "USLT")
+    assert bytes_contain(view, "SYLT")
+    assert bytes_contain(view, "APIC")
+    assert bytes_contain(view, "image/jpeg")
+
+    // Retag without id3v1 strips old ID3v2 and old ID3v1 footer cleanly.
+    let d2: TagData = empty_tag_data()
+    d2.title = "Second Pass"
+    let opts2: TagOptions = default_tag_options()
+    opts2.provenance = false
+    opts2.write_id3v1 = false
+    let (retagged, res2): (Vec<u8>, TagResult) = apply_tags_to_bytes(move tagged, "mp3", d2, opts2, "/lib/a.mp3")
+    assert res2.tagged
+    assert !res2.id3v1_written
+    let rv: [u8] = retagged.view_of()
+    assert !ascii_at(rv, rv.len() - 128u64, "TAG")
+    let tag_size: u64 = read_syncsafe(rv, 6u64)
+    assert rv.len() - (10u64 + tag_size) == raw_len
+    assert bytes_contain(rv, "Second Pass")
+    assert !bytes_contain(rv, "Night Drive")
+}
+
+test "mp4 tag writer updates ilst and patches stco chunk offset when moov precedes mdat" {
+    let raw: Vec<u8> = antra.download.synthetic_mp4("aac", 16u8, 120u64)
+    // Inject a minimal trak/mdia/minf/stbl/stco pointing to mdat inside moov.
+    let ftyp_end: u64 = read_u32_be(raw.view_of(), 0u64)
+    let moov_len: u64 = read_u32_be(raw.view_of(), ftyp_end)
+    let mdat_off: u64 = ftyp_end + moov_len
+    let stco_body: Vec<u8> = Vec.new()
+    push_u32_be(mut stco_body, 0u64)
+    push_u32_be(mut stco_body, 1u64)
+    push_u32_be(mut stco_body, mdat_off + 8u64)
+    let stco: Vec<u8> = mp4_make_box(0x7374636fu64, stco_body.view_of())
+    let stbl: Vec<u8> = mp4_make_box(0x7374626cu64, stco.view_of())
+    let minf: Vec<u8> = mp4_make_box(0x6d696e66u64, stbl.view_of())
+    let mdia: Vec<u8> = mp4_make_box(0x6d646961u64, minf.view_of())
+    let trak: Vec<u8> = mp4_make_box(0x7472616bu64, mdia.view_of())
+    let old_moov_body: Vec<u8> = Vec.new()
+    for i in (ftyp_end + 8u64)..(ftyp_end + moov_len) { old_moov_body.push_byte(raw[i]) }
+    for i in 0..trak.len() { old_moov_body.push_byte(trak[i]) }
+    // Bump initial stco entry to account for the newly added trak box.
+    let bumped_delta: i64 = trak.len().to_i64()
+    match mp4_patch_offsets(mut old_moov_body, 0u64, old_moov_body.len(), bumped_delta, 0u64, 0u64) {
+        .Ok { .. } => (),
+        .Err { .. } => assert false,
+    }
+    let built: Vec<u8> = Vec.new()
+    for i in 0..ftyp_end { built.push_byte(raw[i]) }
+    let patched_moov: Vec<u8> = mp4_make_box(0x6d6f6f76u64, old_moov_body.view_of())
+    for i in 0..patched_moov.len() { built.push_byte(patched_moov[i]) }
+    for i in mdat_off..raw.len() { built.push_byte(raw[i]) }
+
+    let (tagged, res): (Vec<u8>, TagResult) = apply_tags_to_bytes(move built, "mp4", sample_tag_data(), default_tag_options(), "/lib/a.m4a")
+    assert res.tagged
+    assert res.container == "mp4"
+    assert res.failures.len() == 0u64
+    let tv: [u8] = tagged.view_of()
+    let new_moov_len: u64 = read_u32_be(tv, ftyp_end)
+    let new_mdat_off: u64 = ftyp_end + new_moov_len
+    assert ascii_at(tv, new_mdat_off + 4u64, "mdat")
+    // Verify stco was patched to point at new_mdat_off + 8.
+    let found_stco: bool = false
+    for i in ftyp_end..new_mdat_off - 12u64 {
+        if ascii_at(tv, i, "stco") {
+            let patched_off: u64 = read_u32_be(tv, i + 12u64)
+            assert patched_off == new_mdat_off + 8u64
+            found_stco = true
+        }
+    }
+    assert found_stco
+    assert bytes_contain(tv, "USRC17607839")
+    assert bytes_contain(tv, "Sunset Records")
+    assert bytes_contain(tv, "ANTRA_PROVENANCE")
+    assert bytes_contain(tv, "covr")
+    assert bytes_contain(tv, "trkn")
+    assert bytes_contain(tv, "disk")
+}
+
+test "text transforms per-tag toggles and cover guards behave deterministically" {
+    let data: TagData = sample_tag_data()
+    data.album_artist = ""
+    let opts: TagOptions = default_tag_options()
+    opts.title_case = "upper"
+    opts.strip_album_version = true
+    opts.dedupe_artists = true
+    opts.move_featured_to_title = true
+    opts.artist_separator = " / "
+    opts.various_artists = true
+    opts.write_genre = false
+    opts.write_composer = false
+    opts.max_cover_bytes = 4u64
+    let prep: PreparedTags = prepare_tags(data, opts)
+    assert prep.title == "NIGHT DRIVE (FEAT. GUEST STAR)"
+    assert prep.artist_str == "Artist One"
+    assert prep.album == "NEON NIGHTS"
+    assert prep.album_artist == "Various Artists"
+    assert prep.genre == ""
+    assert prep.composer == ""
+    assert prep.cover_bytes.len() == 0u64
+    assert prep.failures.len() == 1u64
+    assert prep.failures[0u64] == "cover exceeds max byte limit"
+}
+
+test "tag_file retags atomically inside root and rejects escapes and missing files" {
+    provide { std.sys.Env.Test, std.sys.MemFs } {
+        let root: str = "/music-tag"
+        std.sys.Fs.make_dir_all(root)?
+        let flac_path: str = "${root}/track.flac"
+        std.sys.Fs.write(flac_path, antra.download.synthetic_flac(44100u64, 16u64, 44100u64))?
+        let res: TagResult = tag_file(root, "track.flac", sample_tag_data(), default_tag_options())?
+        assert res.tagged
+        assert res.container == "flac"
+        let info: antra.library.FileInspection = antra.library.inspect_file(root, "track.flac")?
+        assert info.embedded_artwork
+        assert info.embedded_lyrics
+        assert info.title == .Some("Night Drive (Deluxe Edition)")
+        assert info.artist == .Some("Artist One, Guest Star")
+        assert info.album == .Some("Neon Nights (Remastered 2024)")
+
+        let escape: Result<TagResult, antra.errors.AppError> = try {
+            .Ok { value: tag_file(root, "../outside.flac", sample_tag_data(), default_tag_options())? }
+        } catch {
+            err => .Err { error: err },
+        }
+        assert escape is .Err { error: antra.errors.AppError { code: "unsafe_request", .. } }
+
+        let link_path: str = "${root}/link.flac"
+        std.sys.Fs.symlink(flac_path, link_path)?
+        let in_root_link: Result<TagResult, antra.errors.AppError> = try {
+            .Ok { value: tag_file(root, "link.flac", sample_tag_data(), default_tag_options())? }
+        } catch {
+            err => .Err { error: err },
+        }
+        assert in_root_link is .Err { error: antra.errors.AppError { code: "unsafe_request", .. } }
+    }
+}

@@ -2407,7 +2407,7 @@ priv fn resolve_missing_inspect_path(
     ""
 }
 
-priv fn resolve_inspect_path(
+pub fn resolve_inspect_path(
     root_resolved: str,
     raw: str,
 ) -> str needs { std.sys.Env, std.sys.Fs } fails { antra.errors.AppError } {
