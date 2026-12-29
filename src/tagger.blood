@@ -4376,3 +4376,908 @@ test "p71 embedded and sidecar lyrics round-trip across FLAC MP3 MP4 and enforce
         assert out_failed
     }
 }
+
+// ── ReplayGain 2.0 Tag Read/Write (Preserves Existing Tags) ────────────────
+
+pub struct ReplayGainTags {
+    pub track_gain: str
+    pub track_peak: str
+    pub album_gain: str
+    pub album_peak: str
+    pub reference_loudness: str
+}
+
+pub fn empty_replaygain_tags() -> ReplayGainTags {
+    ReplayGainTags {
+        track_gain: "",
+        track_peak: "",
+        album_gain: "",
+        album_peak: "",
+        reference_loudness: "",
+    }
+}
+
+pub fn replaygain_has_any(rg: ReplayGainTags) -> bool {
+    rg.track_gain.trim().len() > 0u64
+        || rg.track_peak.trim().len() > 0u64
+        || rg.album_gain.trim().len() > 0u64
+        || rg.album_peak.trim().len() > 0u64
+        || rg.reference_loudness.trim().len() > 0u64
+}
+
+priv fn rg_read_u32_le(data: [u8], at: u64) -> u64 {
+    if at + 4u64 > data.len() { return 0u64 }
+    data[at].to_u64()
+        | (data[at + 1u64].to_u64() << 8u64)
+        | (data[at + 2u64].to_u64() << 16u64)
+        | (data[at + 3u64].to_u64() << 24u64)
+}
+
+priv fn is_replaygain_key(raw_key: str) -> bool {
+    let up: str = std.text.ascii_upper_str(raw_key.trim())
+    up == "REPLAYGAIN_TRACK_GAIN"
+        || up == "REPLAYGAIN_TRACK_PEAK"
+        || up == "REPLAYGAIN_ALBUM_GAIN"
+        || up == "REPLAYGAIN_ALBUM_PEAK"
+        || up == "REPLAYGAIN_REFERENCE_LOUDNESS"
+}
+
+priv fn set_rg_field(mut rg: ReplayGainTags, key_raw: str, val_raw: str) {
+    let up: str = std.text.ascii_upper_str(key_raw.trim())
+    let val: str = val_raw.trim().clone()
+    if up == "REPLAYGAIN_TRACK_GAIN" { rg.track_gain = val }
+    else if up == "REPLAYGAIN_TRACK_PEAK" { rg.track_peak = val }
+    else if up == "REPLAYGAIN_ALBUM_GAIN" { rg.album_gain = val }
+    else if up == "REPLAYGAIN_ALBUM_PEAK" { rg.album_peak = val }
+    else if up == "REPLAYGAIN_REFERENCE_LOUDNESS" { rg.reference_loudness = val }
+}
+
+priv fn rg_entries(rg: ReplayGainTags) -> Vec<(str, str)> {
+    let out: Vec<(str, str)> = Vec.new()
+    if rg.track_gain.trim().len() > 0u64 { out.push(("REPLAYGAIN_TRACK_GAIN", rg.track_gain.trim().clone())) }
+    if rg.track_peak.trim().len() > 0u64 { out.push(("REPLAYGAIN_TRACK_PEAK", rg.track_peak.trim().clone())) }
+    if rg.album_gain.trim().len() > 0u64 { out.push(("REPLAYGAIN_ALBUM_GAIN", rg.album_gain.trim().clone())) }
+    if rg.album_peak.trim().len() > 0u64 { out.push(("REPLAYGAIN_ALBUM_PEAK", rg.album_peak.trim().clone())) }
+    if rg.reference_loudness.trim().len() > 0u64 { out.push(("REPLAYGAIN_REFERENCE_LOUDNESS", rg.reference_loudness.trim().clone())) }
+    out
+}
+
+priv fn rg_slice_to_str_opt(data: [u8], start: u64, end: u64) -> Option<str> {
+    if start >= end || end > data.len() { return .None }
+    let v: Vec<u8> = Vec.with_capacity(end - start)
+    for i in start..end {
+        v.push_byte(data[i])
+    }
+    try {
+        .Some(std.text.from_utf8(v)?)
+    } catch {
+        std.Malformed => .None,
+    }
+}
+
+priv fn rg_slice_to_str(data: [u8], start: u64, end: u64) -> str {
+    match rg_slice_to_str_opt(data, start, end) {
+        .Some(s) => s,
+        .None => "",
+    }
+}
+
+priv fn rg_split_comment_key(entry: str) -> Option<(str, str)> {
+    let eq: Option<u64> = try {
+        .Some(entry.find("=")?)
+    } catch {
+        std.NotFound => .None,
+    }
+    match eq {
+        .Some(idx) => {
+            if idx == 0u64 { return .None }
+            let k: str = entry[0u64..idx].clone()
+            let v: str = if idx + 1u64 <= entry.len() { entry[idx + 1u64..].clone() } else { "" }
+            .Some((k, v))
+        },
+        .None => .None,
+    }
+}
+
+priv fn parse_flac_vorbis_block(data: [u8], start: u64, end: u64) -> (str, Vec<str>) {
+    let vendor: str = ""
+    let comments: Vec<str> = Vec.new()
+    if start + 8u64 > end || end > data.len() {
+        return (vendor, comments)
+    }
+    let vlen: u64 = rg_read_u32_le(data, start)
+    let pos: u64 = start + 4u64
+    if pos + vlen + 4u64 > end {
+        return (vendor, comments)
+    }
+    vendor = rg_slice_to_str(data, pos, pos + vlen)
+    pos += vlen
+    let count: u64 = rg_read_u32_le(data, pos)
+    pos += 4u64
+    let max_count: u64 = if count > 4096u64 { 4096u64 } else { count }
+    for _ in 0..max_count {
+        if pos + 4u64 > end { break }
+        let clen: u64 = rg_read_u32_le(data, pos)
+        pos += 4u64
+        if pos + clen > end { break }
+        let entry: str = rg_slice_to_str(data, pos, pos + clen)
+        if entry.len() > 0u64 {
+            comments.push(entry)
+        }
+        pos += clen
+    }
+    (vendor, comments)
+}
+
+priv fn apply_replaygain_flac(move data: Vec<u8>, rg: ReplayGainTags, move path: str) -> (Vec<u8>, TagResult) {
+    let failures: Vec<str> = Vec.new()
+    let written: Vec<str> = Vec.new()
+    let skipped: Vec<str> = Vec.new()
+    if data.len() < 42u64 || !ascii_at(data.view_of(), 0u64, "fLaC") {
+        failures.push("invalid FLAC container header")
+        return (data, TagResult { path, container: "flac", tagged: false, written_fields: written, skipped_fields: skipped, failures, id3v1_written: false, bytes_written: 0u64 })
+    }
+    let kept_types: Vec<u8> = Vec.new()
+    let kept_starts: Vec<u64> = Vec.new()
+    let kept_lens: Vec<u64> = Vec.new()
+    let vendor: str = ""
+    let comments: Vec<str> = Vec.new()
+    let pos: u64 = 4u64
+    let meta_end: u64 = 0u64
+    let saw_last: bool = false
+    let blocks: u64 = 0u64
+    while pos + 4u64 <= data.len() && blocks < MAX_FLAC_BLOCKS {
+        let hdr: u8 = data[pos]
+        let is_last: bool = (hdr & 128u8) != 0u8
+        let btype: u8 = hdr & 127u8
+        let blen: u64 = read_u24_be(data.view_of(), pos + 1u64)
+        let body_start: u64 = pos + 4u64
+        if body_start + blen > data.len() {
+            failures.push("truncated FLAC metadata block")
+            return (data, TagResult { path, container: "flac", tagged: false, written_fields: Vec.new(), skipped_fields: skipped, failures, id3v1_written: false, bytes_written: 0u64 })
+        }
+        if btype == 4u8 {
+            let (existing_vendor, existing_comments): (str, Vec<str>) = parse_flac_vorbis_block(data.view_of(), body_start, body_start + blen)
+            if vendor.len() == 0u64 { vendor = existing_vendor }
+            for entry in existing_comments {
+                match rg_split_comment_key(entry) {
+                    .Some((k, _)) => {
+                        if !is_replaygain_key(k) {
+                            comments.push(entry.clone())
+                        }
+                    },
+                    .None => comments.push(entry.clone()),
+                }
+            }
+        } else {
+            kept_types.push_byte(btype)
+            kept_starts.push(body_start)
+            kept_lens.push(blen)
+        }
+        meta_end = body_start + blen
+        pos = meta_end
+        blocks += 1u64
+        if is_last {
+            saw_last = true
+            break
+        }
+    }
+    if !saw_last || meta_end == 0u64 || meta_end > data.len() {
+        failures.push("FLAC metadata block list missing terminator")
+        return (data, TagResult { path, container: "flac", tagged: false, written_fields: Vec.new(), skipped_fields: skipped, failures, id3v1_written: false, bytes_written: 0u64 })
+    }
+    if vendor.len() == 0u64 {
+        vendor = PROVENANCE_VALUE
+    }
+    let entries: Vec<(str, str)> = rg_entries(rg)
+    for (k, v) in entries {
+        comments.push("${k}=${v}")
+        written.push(k.clone())
+    }
+    let vc_body: Vec<u8> = Vec.new()
+    push_u32_le(mut vc_body, vendor.len())
+    push_str_bytes(mut vc_body, vendor, 256u64)
+    push_u32_le(mut vc_body, comments.len())
+    for entry in comments {
+        let limit: u64 = utf8_safe_prefix_len(entry, MAX_TAG_TEXT_BYTES + 64u64)
+        push_u32_le(mut vc_body, limit)
+        for i in 0..limit {
+            vc_body.push_byte(entry.byte(i))
+        }
+    }
+    if vc_body.len() > MAX_FLAC_BLOCK_LEN {
+        failures.push("FLAC VORBIS_COMMENT block exceeds 24-bit metadata limit")
+        return (data, TagResult { path, container: "flac", tagged: false, written_fields: Vec.new(), skipped_fields: skipped, failures, id3v1_written: false, bytes_written: 0u64 })
+    }
+    let out: Vec<u8> = Vec.new()
+    out.push_byte(102u8)
+    out.push_byte(76u8)
+    out.push_byte(97u8)
+    out.push_byte(67u8)
+    for i in 0..kept_types.len() {
+        push_flac_block_hdr(mut out, false, kept_types[i], kept_lens[i])
+        let s: u64 = kept_starts[i]
+        let e: u64 = s + kept_lens[i]
+        for j in s..e { out.push_byte(data[j]) }
+    }
+    push_flac_block_hdr(mut out, true, 4u8, vc_body.len())
+    for i in 0..vc_body.len() { out.push_byte(vc_body[i]) }
+    for i in meta_end..data.len() { out.push_byte(data[i]) }
+    let bytes_len: u64 = out.len()
+    (out, TagResult { path, container: "flac", tagged: true, written_fields: written, skipped_fields: skipped, failures, id3v1_written: false, bytes_written: bytes_len })
+}
+
+priv fn decode_id3_txxx_pair(body: [u8]) -> Option<(str, str)> {
+    if body.len() < 2u64 { return .None }
+    let enc: u8 = body[0u64]
+    if enc == 0u8 || enc == 3u8 {
+        let nul: Option<u64> = .None
+        for i in 1u64..body.len() {
+            if body[i] == 0u8 {
+                nul = .Some(i)
+                break
+            }
+        }
+        match nul {
+            .Some(idx) => {
+                let desc: str = rg_slice_to_str(body, 1u64, idx)
+                let val_end: u64 = body.len()
+                while val_end > idx + 1u64 && body[val_end - 1u64] == 0u8 {
+                    val_end -= 1u64
+                }
+                let val: str = rg_slice_to_str(body, idx + 1u64, val_end)
+                .Some((desc, val))
+            },
+            .None => .None,
+        }
+    } else {
+        .None
+    }
+}
+
+priv fn id3v2_frame_size(data: [u8], at: u64, ver: u8) -> Option<u64> {
+    if at + 4u64 > data.len() { return .None }
+    if ver == 4u8 {
+        if !is_valid_syncsafe(data, at) { return .None }
+        .Some(read_syncsafe(data, at))
+    } else {
+        .Some(read_u32_be(data, at))
+    }
+}
+
+priv fn apply_replaygain_mp3(move data: Vec<u8>, rg: ReplayGainTags, move path: str) -> (Vec<u8>, TagResult) {
+    let failures: Vec<str> = Vec.new()
+    let written: Vec<str> = Vec.new()
+    let skipped: Vec<str> = Vec.new()
+    let audio_start: u64 = 0u64
+    let frames: Vec<u8> = Vec.new()
+
+    if data.len() >= 10u64 && ascii_at(data.view_of(), 0u64, "ID3") {
+        let ver: u8 = data[3u64]
+        let flags: u8 = data[5u64]
+        if ver != 3u8 && ver != 4u8 {
+            failures.push("unsupported existing ID3v2 version for ReplayGain update")
+            return (data, TagResult { path, container: "mp3", tagged: false, written_fields: written, skipped_fields: skipped, failures, id3v1_written: false, bytes_written: 0u64 })
+        }
+        if (flags & 128u8) != 0u8 {
+            failures.push("unsynchronized ID3v2 tag is not supported for ReplayGain update")
+            return (data, TagResult { path, container: "mp3", tagged: false, written_fields: written, skipped_fields: skipped, failures, id3v1_written: false, bytes_written: 0u64 })
+        }
+        if !is_valid_syncsafe(data.view_of(), 6u64) {
+            failures.push("invalid existing ID3v2 syncsafe size")
+            return (data, TagResult { path, container: "mp3", tagged: false, written_fields: written, skipped_fields: skipped, failures, id3v1_written: false, bytes_written: 0u64 })
+        }
+        let tag_size: u64 = read_syncsafe(data.view_of(), 6u64)
+        let footer: u64 = if ver == 4u8 && (flags & 16u8) != 0u8 { 10u64 } else { 0u64 }
+        let tag_end: u64 = 10u64 + tag_size
+        if tag_end + footer > data.len() {
+            failures.push("existing ID3v2 tag extends past end of file")
+            return (data, TagResult { path, container: "mp3", tagged: false, written_fields: written, skipped_fields: skipped, failures, id3v1_written: false, bytes_written: 0u64 })
+        }
+        let pos: u64 = 10u64
+        if (flags & 64u8) != 0u8 {
+            if ver == 4u8 {
+                if pos + 4u64 > tag_end || !is_valid_syncsafe(data.view_of(), pos) {
+                    failures.push("malformed ID3v2.4 extended header")
+                    return (data, TagResult { path, container: "mp3", tagged: false, written_fields: written, skipped_fields: skipped, failures, id3v1_written: false, bytes_written: 0u64 })
+                }
+                let ext_size: u64 = read_syncsafe(data.view_of(), pos)
+                if ext_size < 6u64 || pos + ext_size > tag_end {
+                    failures.push("malformed ID3v2.4 extended header size")
+                    return (data, TagResult { path, container: "mp3", tagged: false, written_fields: written, skipped_fields: skipped, failures, id3v1_written: false, bytes_written: 0u64 })
+                }
+                pos += ext_size
+            } else {
+                if pos + 4u64 > tag_end {
+                    failures.push("malformed ID3v2.3 extended header")
+                    return (data, TagResult { path, container: "mp3", tagged: false, written_fields: written, skipped_fields: skipped, failures, id3v1_written: false, bytes_written: 0u64 })
+                }
+                let ext_size: u64 = read_u32_be(data.view_of(), pos)
+                if pos + 4u64 + ext_size > tag_end {
+                    failures.push("malformed ID3v2.3 extended header size")
+                    return (data, TagResult { path, container: "mp3", tagged: false, written_fields: written, skipped_fields: skipped, failures, id3v1_written: false, bytes_written: 0u64 })
+                }
+                pos += 4u64 + ext_size
+            }
+        }
+        while pos + 10u64 <= tag_end {
+            if data[pos] == 0u8 { break }
+            let fsize_opt: Option<u64> = id3v2_frame_size(data.view_of(), pos + 4u64, ver)
+            let fsize: u64 = match fsize_opt {
+                .Some(v) => v,
+                .None => {
+                    failures.push("malformed ID3v2 frame size")
+                    return (data, TagResult { path, container: "mp3", tagged: false, written_fields: written, skipped_fields: skipped, failures, id3v1_written: false, bytes_written: 0u64 })
+                },
+            }
+            let body_start: u64 = pos + 10u64
+            if body_start + fsize > tag_end { break }
+            let fid: str = rg_slice_to_str(data.view_of(), pos, pos + 4u64)
+            let fbody: Vec<u8> = Vec.with_capacity(fsize)
+            for i in body_start..(body_start + fsize) {
+                fbody.push_byte(data[i])
+            }
+            let drop: bool = false
+            if fid == "TXXX" {
+                match decode_id3_txxx_pair(fbody.view_of()) {
+                    .Some((desc, _)) => {
+                        if is_replaygain_key(desc) {
+                            drop = true
+                        }
+                    },
+                    .None => (),
+                }
+            }
+            if !drop {
+                push_id3v24_frame_raw(mut frames, fid, fbody.view_of())
+            }
+            pos = body_start + fsize
+        }
+        audio_start = tag_end + footer
+    }
+
+    let entries: Vec<(str, str)> = rg_entries(rg)
+    for (k, v) in entries {
+        push_id3v24_txxx(mut frames, k, v)
+        written.push(k.clone())
+    }
+    if frames.len() > MAX_ID3_SYNCSAFE {
+        failures.push("ID3v2.4 tag payload exceeds syncsafe limit")
+        return (data, TagResult { path, container: "mp3", tagged: false, written_fields: Vec.new(), skipped_fields: skipped, failures, id3v1_written: false, bytes_written: 0u64 })
+    }
+    let out: Vec<u8> = Vec.new()
+    out.push_byte(73u8)
+    out.push_byte(68u8)
+    out.push_byte(51u8)
+    out.push_byte(4u8)
+    out.push_byte(0u8)
+    out.push_byte(0u8)
+    push_syncsafe(mut out, frames.len())
+    for i in 0..frames.len() { out.push_byte(frames[i]) }
+    for i in audio_start..data.len() { out.push_byte(data[i]) }
+    let bytes_len: u64 = out.len()
+    (out, TagResult { path, container: "mp3", tagged: true, written_fields: written, skipped_fields: skipped, failures, id3v1_written: false, bytes_written: bytes_len })
+}
+
+priv fn mp4_freeform_name_and_value(data: [u8], start: u64, end: u64) -> Option<(str, str, str)> {
+    let mean: str = ""
+    let name: str = ""
+    let val: str = ""
+    let pos: u64 = start
+    while pos < end {
+        let b: Mp4Box = match mp4_read_box(data, pos, end) {
+            .Some(v) => v,
+            .None => return .None,
+        }
+        if b.code == 0x6d65616eu64 && b.body_start + 4u64 <= b.body_end {
+            mean = rg_slice_to_str(data, b.body_start + 4u64, b.body_end)
+        } else if b.code == 0x6e616d65u64 && b.body_start + 4u64 <= b.body_end {
+            name = rg_slice_to_str(data, b.body_start + 4u64, b.body_end)
+        } else if b.code == 0x64617461u64 && b.body_start + 8u64 <= b.body_end {
+            val = rg_slice_to_str(data, b.body_start + 8u64, b.body_end)
+        }
+        pos = b.next
+    }
+    if name.len() == 0u64 { return .None }
+    .Some((mean, name, val))
+}
+
+priv fn apply_replaygain_mp4(move data: Vec<u8>, rg: ReplayGainTags, move path: str) -> (Vec<u8>, TagResult) {
+    let failures: Vec<str> = Vec.new()
+    let written: Vec<str> = Vec.new()
+    let skipped: Vec<str> = Vec.new()
+
+    let pos: u64 = 0u64
+    let moov_pos: Option<u64> = .None
+    let moov_box: Mp4Box = Mp4Box { code: 0u64, body_start: 0u64, body_end: 0u64, next: 0u64 }
+    let top_starts: Vec<u64> = Vec.new()
+    let top_ends: Vec<u64> = Vec.new()
+    let top_codes: Vec<u64> = Vec.new()
+    while pos < data.len() {
+        let b: Mp4Box = match mp4_read_box(data.view_of(), pos, data.len()) {
+            .Some(v) => v,
+            .None => {
+                failures.push("malformed top-level MP4 box")
+                return (data, TagResult { path, container: "mp4", tagged: false, written_fields: Vec.new(), skipped_fields: skipped, failures, id3v1_written: false, bytes_written: 0u64 })
+            },
+        }
+        if b.code == 0x6d6f6f76u64 && moov_pos is .None {
+            moov_pos = .Some(pos)
+            moov_box = b
+        }
+        top_starts.push(pos)
+        top_ends.push(b.next)
+        top_codes.push(b.code)
+        pos = b.next
+    }
+    if moov_pos is .None {
+        failures.push("MP4 file is missing moov atom")
+        return (data, TagResult { path, container: "mp4", tagged: false, written_fields: Vec.new(), skipped_fields: skipped, failures, id3v1_written: false, bytes_written: 0u64 })
+    }
+
+    let ilst_body: Vec<u8> = Vec.new()
+    let meta_non_ilst: Vec<u8> = Vec.new()
+    let new_udta_body: Vec<u8> = Vec.new()
+    let new_moov_body: Vec<u8> = Vec.new()
+    let mpos: u64 = moov_box.body_start
+    while mpos < moov_box.body_end {
+        let child: Mp4Box = match mp4_read_box(data.view_of(), mpos, moov_box.body_end) {
+            .Some(v) => v,
+            .None => {
+                failures.push("malformed box inside moov")
+                return (data, TagResult { path, container: "mp4", tagged: false, written_fields: Vec.new(), skipped_fields: skipped, failures, id3v1_written: false, bytes_written: 0u64 })
+            },
+        }
+        if child.code == 0x75647461u64 {
+            let upos: u64 = child.body_start
+            while upos < child.body_end {
+                let uchild: Mp4Box = match mp4_read_box(data.view_of(), upos, child.body_end) {
+                    .Some(v) => v,
+                    .None => {
+                        failures.push("malformed box inside udta")
+                        return (data, TagResult { path, container: "mp4", tagged: false, written_fields: Vec.new(), skipped_fields: skipped, failures, id3v1_written: false, bytes_written: 0u64 })
+                    },
+                }
+                if uchild.code == 0x6d657461u64 {
+                    let meta_pos: u64 = uchild.body_start + 4u64
+                    while meta_pos < uchild.body_end {
+                        let mchild: Mp4Box = match mp4_read_box(data.view_of(), meta_pos, uchild.body_end) {
+                            .Some(v) => v,
+                            .None => {
+                                failures.push("malformed box inside meta")
+                                return (data, TagResult { path, container: "mp4", tagged: false, written_fields: Vec.new(), skipped_fields: skipped, failures, id3v1_written: false, bytes_written: 0u64 })
+                            },
+                        }
+                        if mchild.code == 0x696c7374u64 {
+                            let ipos: u64 = mchild.body_start
+                            while ipos < mchild.body_end {
+                                let item: Mp4Box = match mp4_read_box(data.view_of(), ipos, mchild.body_end) {
+                                    .Some(v) => v,
+                                    .None => break,
+                                }
+                                let drop: bool = false
+                                if item.code == 0x2d2d2d2du64 {
+                                    match mp4_freeform_name_and_value(data.view_of(), item.body_start, item.body_end) {
+                                        .Some((mean, name, _)) => {
+                                            if std.text.ascii_lower_str(mean) == "com.apple.itunes" && is_replaygain_key(name) {
+                                                drop = true
+                                            }
+                                        },
+                                        .None => (),
+                                    }
+                                }
+                                if !drop {
+                                    for j in ipos..item.next { ilst_body.push_byte(data[j]) }
+                                }
+                                ipos = item.next
+                            }
+                        } else if mchild.code != 0x68646c72u64 {
+                            for j in meta_pos..mchild.next { meta_non_ilst.push_byte(data[j]) }
+                        }
+                        meta_pos = mchild.next
+                    }
+                } else {
+                    for j in upos..uchild.next { new_udta_body.push_byte(data[j]) }
+                }
+                upos = uchild.next
+            }
+        } else {
+            for j in mpos..child.next { new_moov_body.push_byte(data[j]) }
+        }
+        mpos = child.next
+    }
+
+    let entries: Vec<(str, str)> = rg_entries(rg)
+    for (k, v) in entries {
+        mp4_append_freeform_item(mut ilst_body, k, v)
+        written.push(k.clone())
+    }
+
+    let meta_body: Vec<u8> = Vec.new()
+    push_u32_be(mut meta_body, 0u64)
+    let hdlr: Vec<u8> = Vec.new()
+    push_u32_be(mut hdlr, 0u64)
+    push_u32_be(mut hdlr, 0u64)
+    push_u32_be(mut hdlr, 0x6d646972u64)
+    push_u32_be(mut hdlr, 0x6170706cu64)
+    push_u32_be(mut hdlr, 0u64)
+    push_u32_be(mut hdlr, 0u64)
+    hdlr.push_byte(0u8)
+    mp4_append_box(mut meta_body, 0x68646c72u64, hdlr.view_of())
+    for i in 0..meta_non_ilst.len() { meta_body.push_byte(meta_non_ilst[i]) }
+    mp4_append_box(mut meta_body, 0x696c7374u64, ilst_body.view_of())
+    mp4_append_box(mut new_udta_body, 0x6d657461u64, meta_body.view_of())
+    mp4_append_box(mut new_moov_body, 0x75647461u64, new_udta_body.view_of())
+
+    let old_moov_len: u64 = moov_box.next - (moov_pos ?? 0u64)
+    let new_moov_len: u64 = 8u64 + new_moov_body.len()
+    if new_moov_len > 4294967295u64 {
+        failures.push("rewritten MP4 moov box exceeds 32-bit size limit")
+        return (data, TagResult { path, container: "mp4", tagged: false, written_fields: Vec.new(), skipped_fields: skipped, failures, id3v1_written: false, bytes_written: 0u64 })
+    }
+    let delta: i64 = new_moov_len.to_i64() - old_moov_len.to_i64()
+    if delta != 0i64 {
+        match mp4_patch_offsets(mut new_moov_body, 0u64, new_moov_body.len(), delta, moov_box.next, 0u64) {
+            .Ok { .. } => (),
+            .Err { error } => {
+                failures.push(error)
+                return (data, TagResult { path, container: "mp4", tagged: false, written_fields: Vec.new(), skipped_fields: skipped, failures, id3v1_written: false, bytes_written: 0u64 })
+            },
+        }
+    }
+    let new_moov: Vec<u8> = mp4_make_box(0x6d6f6f76u64, new_moov_body.view_of())
+    let out: Vec<u8> = Vec.new()
+    let replaced: bool = false
+    for i in 0..top_codes.len() {
+        if top_codes[i] == 0x6d6f6f76u64 && !replaced {
+            for j in 0..new_moov.len() { out.push_byte(new_moov[j]) }
+            replaced = true
+        } else {
+            for j in top_starts[i]..top_ends[i] { out.push_byte(data[j]) }
+        }
+    }
+    let bytes_len: u64 = out.len()
+    (out, TagResult { path, container: "mp4", tagged: true, written_fields: written, skipped_fields: skipped, failures, id3v1_written: false, bytes_written: bytes_len })
+}
+
+pub fn apply_replaygain_to_bytes(
+    move data: Vec<u8>,
+    container: str,
+    rg: ReplayGainTags,
+    path: str,
+) -> (Vec<u8>, TagResult) {
+    if !replaygain_has_any(rg) {
+        let failures: Vec<str> = Vec.new()
+        failures.push("no ReplayGain values provided")
+        return (data, TagResult { path: path.clone(), container: container.clone(), tagged: false, written_fields: Vec.new(), skipped_fields: Vec.new(), failures, id3v1_written: false, bytes_written: 0u64 })
+    }
+    if container == "flac" {
+        return apply_replaygain_flac(move data, rg, path.clone())
+    }
+    if container == "mp3" {
+        return apply_replaygain_mp3(move data, rg, path.clone())
+    }
+    if container == "mp4" {
+        return apply_replaygain_mp4(move data, rg, path.clone())
+    }
+    let failures: Vec<str> = Vec.new()
+    failures.push("unsupported container '${container}' for ReplayGain tag writing")
+    (data, TagResult { path: path.clone(), container: container.clone(), tagged: false, written_fields: Vec.new(), skipped_fields: Vec.new(), failures, id3v1_written: false, bytes_written: 0u64 })
+}
+
+pub fn read_replaygain_from_bytes(data: [u8], container: str) -> ReplayGainTags {
+    let rg: ReplayGainTags = empty_replaygain_tags()
+    if container == "flac" {
+        if data.len() < 42u64 || !ascii_at(data, 0u64, "fLaC") { return rg }
+        let pos: u64 = 4u64
+        let blocks: u64 = 0u64
+        while pos + 4u64 <= data.len() && blocks < MAX_FLAC_BLOCKS {
+            let hdr: u8 = data[pos]
+            let is_last: bool = (hdr & 128u8) != 0u8
+            let btype: u8 = hdr & 127u8
+            let blen: u64 = read_u24_be(data, pos + 1u64)
+            let body_start: u64 = pos + 4u64
+            if body_start + blen > data.len() { break }
+            if btype == 4u8 {
+                let (_, comments): (str, Vec<str>) = parse_flac_vorbis_block(data, body_start, body_start + blen)
+                for entry in comments {
+                    match rg_split_comment_key(entry) {
+                        .Some((k, v)) => set_rg_field(mut rg, k, v),
+                        .None => (),
+                    }
+                }
+            }
+            pos = body_start + blen
+            blocks += 1u64
+            if is_last { break }
+        }
+        return rg
+    }
+    if container == "mp3" {
+        if data.len() < 10u64 || !ascii_at(data, 0u64, "ID3") { return rg }
+        let ver: u8 = data[3u64]
+        let flags: u8 = data[5u64]
+        if (ver != 3u8 && ver != 4u8) || (flags & 128u8) != 0u8 || !is_valid_syncsafe(data, 6u64) { return rg }
+        let tag_end: u64 = 10u64 + read_syncsafe(data, 6u64)
+        if tag_end > data.len() { return rg }
+        let pos: u64 = 10u64
+        if (flags & 64u8) != 0u8 {
+            if ver == 4u8 {
+                if pos + 4u64 > tag_end || !is_valid_syncsafe(data, pos) { return rg }
+                let ext: u64 = read_syncsafe(data, pos)
+                if ext < 6u64 || pos + ext > tag_end { return rg }
+                pos += ext
+            } else {
+                if pos + 4u64 > tag_end { return rg }
+                let ext: u64 = read_u32_be(data, pos)
+                if pos + 4u64 + ext > tag_end { return rg }
+                pos += 4u64 + ext
+            }
+        }
+        while pos + 10u64 <= tag_end {
+            if data[pos] == 0u8 { break }
+            let fsize: u64 = match id3v2_frame_size(data, pos + 4u64, ver) {
+                .Some(v) => v,
+                .None => break,
+            }
+            let body_start: u64 = pos + 10u64
+            if body_start + fsize > tag_end { break }
+            let fid: str = rg_slice_to_str(data, pos, pos + 4u64)
+            if fid == "TXXX" {
+                let body: Vec<u8> = Vec.with_capacity(fsize)
+                for i in body_start..(body_start + fsize) { body.push_byte(data[i]) }
+                match decode_id3_txxx_pair(body.view_of()) {
+                    .Some((desc, val)) => set_rg_field(mut rg, desc, val),
+                    .None => (),
+                }
+            }
+            pos = body_start + fsize
+        }
+        return rg
+    }
+    if container == "mp4" {
+        let pos: u64 = 0u64
+        while pos < data.len() {
+            let b: Mp4Box = match mp4_read_box(data, pos, data.len()) {
+                .Some(v) => v,
+                .None => break,
+            }
+            if b.code == 0x6d6f6f76u64 {
+                let mpos: u64 = b.body_start
+                while mpos < b.body_end {
+                    let mc: Mp4Box = match mp4_read_box(data, mpos, b.body_end) {
+                        .Some(v) => v,
+                        .None => break,
+                    }
+                    if mc.code == 0x75647461u64 {
+                        let upos: u64 = mc.body_start
+                        while upos < mc.body_end {
+                            let uc: Mp4Box = match mp4_read_box(data, upos, mc.body_end) {
+                                .Some(v) => v,
+                                .None => break,
+                            }
+                            if uc.code == 0x6d657461u64 && uc.body_start + 4u64 <= uc.body_end {
+                                let mp: u64 = uc.body_start + 4u64
+                                while mp < uc.body_end {
+                                    let mb: Mp4Box = match mp4_read_box(data, mp, uc.body_end) {
+                                        .Some(v) => v,
+                                        .None => break,
+                                    }
+                                    if mb.code == 0x696c7374u64 {
+                                        let ip: u64 = mb.body_start
+                                        while ip < mb.body_end {
+                                            let ib: Mp4Box = match mp4_read_box(data, ip, mb.body_end) {
+                                                .Some(v) => v,
+                                                .None => break,
+                                            }
+                                            if ib.code == 0x2d2d2d2du64 {
+                                                match mp4_freeform_name_and_value(data, ib.body_start, ib.body_end) {
+                                                    .Some((mean, name, val)) => {
+                                                        if std.text.ascii_lower_str(mean) == "com.apple.itunes" {
+                                                            set_rg_field(mut rg, name, val)
+                                                        }
+                                                    },
+                                                    .None => (),
+                                                }
+                                            }
+                                            ip = ib.next
+                                        }
+                                    }
+                                    mp = mb.next
+                                }
+                            }
+                            upos = uc.next
+                        }
+                    }
+                    mpos = mc.next
+                }
+            }
+            pos = b.next
+        }
+        return rg
+    }
+    rg
+}
+
+pub fn write_replaygain_file(
+    root_resolved: str,
+    raw_path: str,
+    rg: ReplayGainTags,
+    stash_policy: StashPolicy,
+    now_ns: u64,
+) -> TagResult needs { std.sys.Env, std.sys.Fs } fails { antra.errors.AppError } {
+    let path: str = antra.library.resolve_inspect_path(root_resolved, raw_path)?
+    let expanded: str = antra.config.expand_user(raw_path.trim())
+    let raw_candidate: str = if expanded.starts_with("/") { expanded } else { std.path.join(root_resolved, expanded) }
+    let raw_lstat: Option<std.sys.FileKind> = try {
+        .Some(std.sys.Fs.lstat(raw_candidate)?.kind)
+    } catch {
+        std.sys.IoError { .. } => .None,
+    }
+    match raw_lstat {
+        .Some(kind) => {
+            if kind == .Symlink {
+                fail antra.errors.unsafe_request("refusing to tag symlink")
+            }
+        },
+        .None => (),
+    }
+    let lmeta: std.sys.Stat = try {
+        std.sys.Fs.lstat(path)?
+    } catch {
+        std.sys.IoError { .. } => fail antra.errors.not_found("file not found"),
+    }
+    if lmeta.kind == .Symlink {
+        fail antra.errors.unsafe_request("refusing to tag symlink")
+    }
+    if lmeta.kind != .File {
+        fail antra.errors.bad_request("path must point to a regular file")
+    }
+    let container: str = match container_for_path(path) {
+        .Some(c) => c,
+        .None => fail antra.errors.bad_request("path must point to a taggable audio file (.flac, .mp3, .m4a, .mp4)"),
+    }
+    let orig_mode: u32 = (lmeta.mode.to_u32()) & 511u32
+    let original: Vec<u8> = read_regular_bounded(path, MAX_TAG_FILE_BYTES)?
+    let backup_opt: Option<StashBackup> = if stash_policy.enabled {
+        .Some(create_stash_backup(root_resolved, path, original.view_of(), orig_mode, now_ns, stash_policy)?)
+    } else {
+        .None
+    }
+    let (updated, result): (Vec<u8>, TagResult) = apply_replaygain_to_bytes(move original, container, rg, path)
+    if result.tagged {
+        let replace_res: Result<(), antra.errors.AppError> = try {
+            write_atomic_replace_confined(root_resolved, path, updated.view_of(), orig_mode)?
+            .Ok(())
+        } catch {
+            error => .Err { error },
+        }
+        match replace_res {
+            .Ok { .. } => {
+                match backup_opt {
+                    .Some(backup) => {
+                        let _removed: bool = remove_stash_backup(root_resolved, backup)
+                    },
+                    .None => (),
+                }
+            },
+            .Err { error } => {
+                match backup_opt {
+                    .Some(backup) => {
+                        let restored: bool = restore_stash_backup(root_resolved, backup)
+                        if restored {
+                            fail antra.errors.internal_error("failed to replace ReplayGain-tagged file; original restored from recovery stash")
+                        }
+                        fail antra.errors.internal_error("failed to replace ReplayGain-tagged file and restore from recovery stash failed")
+                    },
+                    .None => fail error,
+                }
+            },
+        }
+    } else {
+        match backup_opt {
+            .Some(backup) => {
+                let _removed: bool = remove_stash_backup(root_resolved, backup)
+            },
+            .None => (),
+        }
+    }
+    result
+}
+
+test "ReplayGain tag round-trips preserve existing FLAC, MP3, and MP4 tags" {
+    let rg: ReplayGainTags = ReplayGainTags {
+        track_gain: "-6.42 dB",
+        track_peak: "0.912345",
+        album_gain: "-5.10 dB",
+        album_peak: "0.987654",
+        reference_loudness: "-18.00 LUFS",
+    }
+    let rg2: ReplayGainTags = ReplayGainTags {
+        track_gain: "-3.15 dB",
+        track_peak: "0.750000",
+        album_gain: "",
+        album_peak: "",
+        reference_loudness: "-18.00 LUFS",
+    }
+    let meta: TagData = empty_tag_data()
+    meta.title = "Keep Title"
+    meta.artists.push("Keep Artist")
+    meta.album = "Keep Album"
+    let opts: TagOptions = default_tag_options()
+
+    // FLAC round-trip + overwrite without duplicating keys
+    let flac_raw: Vec<u8> = antra.download.synthetic_flac(44100u64, 16u64, 44100u64)
+    let (flac_tagged, _): (Vec<u8>, TagResult) = apply_tags_to_bytes(move flac_raw, "flac", meta, opts, "/m/a.flac")
+    let (flac_rg, r1): (Vec<u8>, TagResult) = apply_replaygain_to_bytes(move flac_tagged, "flac", rg, "/m/a.flac")
+    assert r1.tagged
+    let read_flac: ReplayGainTags = read_replaygain_from_bytes(flac_rg.view_of(), "flac")
+    assert read_flac.track_gain == "-6.42 dB"
+    assert read_flac.track_peak == "0.912345"
+    assert read_flac.album_gain == "-5.10 dB"
+    assert read_flac.album_peak == "0.987654"
+    assert read_flac.reference_loudness == "-18.00 LUFS"
+    let (flac_rg2, r1b): (Vec<u8>, TagResult) = apply_replaygain_to_bytes(move flac_rg, "flac", rg2, "/m/a.flac")
+    assert r1b.tagged
+    let read_flac2: ReplayGainTags = read_replaygain_from_bytes(flac_rg2.view_of(), "flac")
+    assert read_flac2.track_gain == "-3.15 dB"
+    assert read_flac2.album_gain == ""
+    let flac_inspect_ok: bool = provide { std.sys.Env.Test, std.sys.MemFs } {
+        std.sys.Fs.make_dir_all("/rg-check-flac")?
+        std.sys.Fs.write("/rg-check-flac/a.flac", flac_rg2)?
+        let info: antra.library.FileInspection = antra.library.inspect_file("/rg-check-flac", "a.flac")?
+        info.title == .Some("Keep Title") && info.artist == .Some("Keep Artist")
+    }
+    assert flac_inspect_ok
+
+    // MP3 round-trip + preserve TIT2/TPE1
+    let mp3_raw: Vec<u8> = antra.download.synthetic_mp3(1200u64)
+    let (mp3_tagged, _): (Vec<u8>, TagResult) = apply_tags_to_bytes(move mp3_raw, "mp3", meta, opts, "/m/a.mp3")
+    let (mp3_rg, r2): (Vec<u8>, TagResult) = apply_replaygain_to_bytes(move mp3_tagged, "mp3", rg, "/m/a.mp3")
+    assert r2.tagged
+    let read_mp3: ReplayGainTags = read_replaygain_from_bytes(mp3_rg.view_of(), "mp3")
+    assert read_mp3.track_gain == "-6.42 dB"
+    assert read_mp3.track_peak == "0.912345"
+    assert read_mp3.album_gain == "-5.10 dB"
+    assert read_mp3.reference_loudness == "-18.00 LUFS"
+    let (mp3_rg2, r2b): (Vec<u8>, TagResult) = apply_replaygain_to_bytes(move mp3_rg, "mp3", rg2, "/m/a.mp3")
+    assert r2b.tagged
+    let read_mp3_2: ReplayGainTags = read_replaygain_from_bytes(mp3_rg2.view_of(), "mp3")
+    assert read_mp3_2.track_gain == "-3.15 dB"
+    assert read_mp3_2.album_gain == ""
+    let mp3_inspect_ok: bool = provide { std.sys.Env.Test, std.sys.MemFs } {
+        std.sys.Fs.make_dir_all("/rg-check")?
+        std.sys.Fs.write("/rg-check/a.mp3", mp3_rg2)?
+        let info: antra.library.FileInspection = antra.library.inspect_file("/rg-check", "a.mp3")?
+        info.title == .Some("Keep Title") && info.artist == .Some("Keep Artist")
+    }
+    assert mp3_inspect_ok
+
+    // MP4 round-trip + preserve ©nam/©ART
+    let mp4_raw: Vec<u8> = antra.download.synthetic_mp4("aac", 16u8, 120u64)
+    let (mp4_tagged, _): (Vec<u8>, TagResult) = apply_tags_to_bytes(move mp4_raw, "mp4", meta, opts, "/m/a.m4a")
+    let (mp4_rg, r3): (Vec<u8>, TagResult) = apply_replaygain_to_bytes(move mp4_tagged, "mp4", rg, "/m/a.m4a")
+    assert r3.tagged
+    let read_mp4: ReplayGainTags = read_replaygain_from_bytes(mp4_rg.view_of(), "mp4")
+    assert read_mp4.track_gain == "-6.42 dB"
+    assert read_mp4.track_peak == "0.912345"
+    assert read_mp4.album_gain == "-5.10 dB"
+    assert read_mp4.reference_loudness == "-18.00 LUFS"
+    let (mp4_rg2, r3b): (Vec<u8>, TagResult) = apply_replaygain_to_bytes(move mp4_rg, "mp4", rg2, "/m/a.m4a")
+    assert r3b.tagged
+    let read_mp4_2: ReplayGainTags = read_replaygain_from_bytes(mp4_rg2.view_of(), "mp4")
+    assert read_mp4_2.track_gain == "-3.15 dB"
+    assert read_mp4_2.album_gain == ""
+    let mp4_inspect_ok: bool = provide { std.sys.Env.Test, std.sys.MemFs } {
+        std.sys.Fs.make_dir_all("/rg-check-m4a")?
+        std.sys.Fs.write("/rg-check-m4a/a.m4a", mp4_rg2)?
+        let info: antra.library.FileInspection = antra.library.inspect_file("/rg-check-m4a", "a.m4a")?
+        info.title == .Some("Keep Title") && info.artist == .Some("Keep Artist")
+    }
+    assert mp4_inspect_ok
+
+    // Unsupported container refused cleanly
+    let (_, bad): (Vec<u8>, TagResult) = apply_replaygain_to_bytes(Vec.new(), "wav", rg, "/m/a.wav")
+    assert !bad.tagged
+    assert bad.failures.len() > 0u64
+}

@@ -2224,6 +2224,9 @@ priv fn test_settings() -> antra.config.Settings {
         library_conflict_mode: "rename",
         library_dedup_mode: "smart",
         library_playlist_folder: "Playlists",
+        analyzer_spectrogram_width: 640i64,
+        analyzer_spectrogram_height: 240i64,
+        analyzer_max_file_bytes: 134217728i64,
     }
 }
 

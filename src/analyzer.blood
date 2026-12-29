@@ -1,0 +1,2712 @@
+namespace antra.analyzer
+
+pub const MAX_ANALYSIS_FILE_BYTES: u64 = 134_217_728u64
+pub const MAX_ANALYSIS_SAMPLES_PER_CH: u64 = 4_000_000u64
+pub const MAX_ANALYZE_REQUEST_BYTES: u64 = 65_536u64
+pub const MAX_CHANNELS: u64 = 8u64
+pub const DEFAULT_SPECTROGRAM_WIDTH: u64 = 640u64
+pub const DEFAULT_SPECTROGRAM_HEIGHT: u64 = 240u64
+pub const MIN_SPECTROGRAM_WIDTH: u64 = 64u64
+pub const MAX_SPECTROGRAM_WIDTH: u64 = 2048u64
+pub const MIN_SPECTROGRAM_HEIGHT: u64 = 64u64
+pub const MAX_SPECTROGRAM_HEIGHT: u64 = 1024u64
+pub const REPLAYGAIN_REFERENCE_LUFS: f64 = -18.0
+pub const SILENCE_DBFS: f64 = -120.0
+pub const DEFAULT_FFT_SIZE: u64 = 2048u64
+pub const FAKE_LOSSLESS_CUTOFF_HZ: f64 = 16500.0
+pub const LIKELY_TRANSCODE_CUTOFF_HZ: f64 = 19500.0
+pub const SUSPECT_QUALITY_CUTOFF_HZ: f64 = 20500.0
+pub const HIRES_SUSPECT_CUTOFF_HZ: f64 = 22050.0
+pub const FINGERPRINT_MATCH_THRESHOLD: f64 = 0.50
+
+// ── Public Data Types ───────────────────────────────────────────────────────
+
+pub struct PcmAudio {
+    pub container: str
+    pub sample_rate: u64
+    pub channels: u64
+    pub bit_depth: u64
+    pub frames: u64
+    pub total_frames: u64
+    pub duration_seconds: f64
+    pub bitrate_kbps: u64
+    pub is_lossless: bool
+    pub samples: Vec<f64>
+}
+
+pub struct ReplayGainMeasurement {
+    pub integrated_lufs: f64
+    pub loudness_range_lu: f64
+    pub track_gain_db: f64
+    pub track_peak: f64
+    pub true_peak_dbtp: f64
+    pub album_gain_db: Option<f64>
+    pub album_peak: Option<f64>
+    pub block_energies: Vec<f64>
+    pub written: bool
+}
+
+pub struct VerificationReport {
+    pub ok: bool
+    pub truncated: bool
+    pub decode_probe: str
+    pub decode_probe_detail: Option<str>
+    pub fingerprint_score: Option<f64>
+    pub issues: Vec<str>
+}
+
+pub struct SpectrogramOutput {
+    pub width: u64
+    pub height: u64
+    pub png_bytes: Vec<u8>
+}
+
+pub struct AnalysisResult {
+    pub path: str
+    pub container: str
+    pub sample_rate: u64
+    pub channels: u64
+    pub bit_depth: u64
+    pub duration_seconds: f64
+    pub size_bytes: u64
+    pub bitrate_kbps: u64
+    pub is_lossless: bool
+    pub dominant_freq_hz: f64
+    pub peak_dbfs: f64
+    pub rms_dbfs: f64
+    pub true_peak_dbtp: f64
+    pub integrated_lufs: f64
+    pub loudness_range_lu: f64
+    pub cutoff_hz: f64
+    pub nyquist_hz: f64
+    pub spectral_rolloff_hz: f64
+    pub is_fake_lossless: bool
+    pub quality_badge: str
+    pub replaygain: ReplayGainMeasurement
+    pub verification: VerificationReport
+    pub spectrogram: Option<SpectrogramOutput>
+}
+
+pub struct BatchAnalysisItem {
+    pub path: str
+    pub ok: bool
+    pub error: Option<str>
+    pub result: Option<AnalysisResult>
+}
+
+pub struct BatchAnalysisResult {
+    pub items: Vec<BatchAnalysisItem>
+    pub total: u64
+    pub analyzed: u64
+    pub failed: u64
+    pub fake_lossless_count: u64
+    pub likely_transcode_count: u64
+    pub suspect_quality_count: u64
+    pub album_gain_db: Option<f64>
+    pub album_peak: Option<f64>
+}
+
+@derive(Copy)
+pub struct AnalyzeOptions {
+    pub want_spectrogram: bool
+    pub spec_width: u64
+    pub spec_height: u64
+    pub want_verify: bool
+}
+
+@derive(Copy)
+pub struct BatchOptions {
+    pub want_spectrogram: bool
+    pub write_replaygain: bool
+}
+
+pub struct AnalyzeRequest {
+    pub path: str
+    pub spectrogram: bool
+    pub spectrogram_width: u64
+    pub spectrogram_height: u64
+    pub replaygain: bool
+    pub write_replaygain: bool
+    pub verify: bool
+    pub preview_fingerprint: str
+}
+
+// ── Binary & Formatting Helpers ─────────────────────────────────────────────
+
+priv fn read_u16_le(data: [u8], at: u64) -> u64 {
+    if at + 2u64 > data.len() { return 0u64 }
+    data[at].to_u64() | (data[at + 1u64].to_u64() << 8u64)
+}
+
+priv fn read_u32_le(data: [u8], at: u64) -> u64 {
+    if at + 4u64 > data.len() { return 0u64 }
+    data[at].to_u64()
+        | (data[at + 1u64].to_u64() << 8u64)
+        | (data[at + 2u64].to_u64() << 16u64)
+        | (data[at + 3u64].to_u64() << 24u64)
+}
+
+priv fn read_u24_be(data: [u8], at: u64) -> u64 {
+    if at + 3u64 > data.len() { return 0u64 }
+    (data[at].to_u64() << 16u64)
+        | (data[at + 1u64].to_u64() << 8u64)
+        | data[at + 2u64].to_u64()
+}
+
+priv fn read_u32_be(data: [u8], at: u64) -> u64 {
+    if at + 4u64 > data.len() { return 0u64 }
+    (data[at].to_u64() << 24u64)
+        | (data[at + 1u64].to_u64() << 16u64)
+        | (data[at + 2u64].to_u64() << 8u64)
+        | data[at + 3u64].to_u64()
+}
+
+priv fn push_u16_le(mut out: Vec<u8>, value: u64) {
+    out.push_byte((value & 255u64).to_u8())
+    out.push_byte(((value >> 8u64) & 255u64).to_u8())
+}
+
+priv fn push_u32_le(mut out: Vec<u8>, value: u64) {
+    out.push_byte((value & 255u64).to_u8())
+    out.push_byte(((value >> 8u64) & 255u64).to_u8())
+    out.push_byte(((value >> 16u64) & 255u64).to_u8())
+    out.push_byte(((value >> 24u64) & 255u64).to_u8())
+}
+
+priv fn push_u24_be(mut out: Vec<u8>, value: u64) {
+    out.push_byte(((value >> 16u64) & 255u64).to_u8())
+    out.push_byte(((value >> 8u64) & 255u64).to_u8())
+    out.push_byte((value & 255u64).to_u8())
+}
+
+priv fn push_u32_be(mut out: Vec<u8>, value: u64) {
+    out.push_byte(((value >> 24u64) & 255u64).to_u8())
+    out.push_byte(((value >> 16u64) & 255u64).to_u8())
+    out.push_byte(((value >> 8u64) & 255u64).to_u8())
+    out.push_byte((value & 255u64).to_u8())
+}
+
+priv fn ascii_at(data: [u8], at: u64, lit: str) -> bool {
+    if at + lit.len() > data.len() { return false }
+    for i in 0..lit.len() {
+        if data[at + i] != lit.byte(i) { return false }
+    }
+    true
+}
+
+priv fn decode_f32_le(data: [u8], at: u64) -> f64 {
+    let bits: u64 = read_u32_le(data, at)
+    let sign: f64 = if ((bits >> 31u64) & 1u64) != 0u64 { -1.0 } else { 1.0 }
+    let exp: u64 = (bits >> 23u64) & 255u64
+    let frac: u64 = bits & 8388607u64
+    if exp == 255u64 { return 0.0 }
+    if exp == 0u64 {
+        if frac == 0u64 { return 0.0 }
+        return sign * (frac.to_f64() / 8388608.0) * std.f64.pow(2.0, -126.0)
+    }
+    let e: i64 = exp.to_i64() - 127i64
+    sign * (1.0 + frac.to_f64() / 8388608.0) * std.f64.pow(2.0, e.to_f64())
+}
+
+priv fn decode_f64_le(data: [u8], at: u64) -> f64 {
+    let lo: u64 = read_u32_le(data, at)
+    let hi: u64 = read_u32_le(data, at + 4u64)
+    let sign: f64 = if ((hi >> 31u64) & 1u64) != 0u64 { -1.0 } else { 1.0 }
+    let exp: u64 = (hi >> 20u64) & 2047u64
+    let frac_hi: u64 = hi & 1048575u64
+    if exp == 2047u64 { return 0.0 }
+    let frac: f64 = (frac_hi.to_f64() * 4294967296.0 + lo.to_f64()) / 4503599627370496.0
+    if exp == 0u64 {
+        if frac_hi == 0u64 && lo == 0u64 { return 0.0 }
+        return sign * frac * std.f64.pow(2.0, -1022.0)
+    }
+    let e: i64 = exp.to_i64() - 1023i64
+    sign * (1.0 + frac) * std.f64.pow(2.0, e.to_f64())
+}
+
+priv fn round_decimals(value: f64, decimals: u64) -> f64 {
+    if !std.f64.is_finite(value) { return 0.0 }
+    let scale: f64 = std.f64.pow(10.0, decimals.to_f64())
+    std.f64.round(value * scale) / scale
+}
+
+priv fn pad_left_zero(value: u64, width: u64) -> str {
+    let s: str = std.text.show(value)
+    if s.len() >= width { return s }
+    let out: str = ""
+    for _ in 0..(width - s.len()) {
+        out.push("0")
+    }
+    out.push(s)
+    out
+}
+
+pub fn format_gain_db(gain_db: f64) -> str {
+    let safe: f64 = if std.f64.is_finite(gain_db) { gain_db } else { 0.0 }
+    let rounded: f64 = round_decimals(safe, 2u64)
+    let sign: str = if rounded >= 0.0 { "+" } else { "-" }
+    let abs_scaled: u64 = std.f64.round(std.f64.abs(rounded) * 100.0).to_u64()
+    let whole: u64 = abs_scaled / 100u64
+    let frac: u64 = abs_scaled % 100u64
+    "${sign}${std.text.show(whole)}.${pad_left_zero(frac, 2u64)} dB"
+}
+
+pub fn format_peak(peak: f64) -> str {
+    let safe: f64 = if std.f64.is_finite(peak) && peak > 0.0 { peak } else { 0.0 }
+    let scaled: u64 = std.f64.round(safe * 1000000.0).to_u64()
+    let whole: u64 = scaled / 1000000u64
+    let frac: u64 = scaled % 1000000u64
+    "${std.text.show(whole)}.${pad_left_zero(frac, 6u64)}"
+}
+
+pub fn format_reference_loudness() -> str {
+    "-18.00 LUFS"
+}
+
+pub fn replaygain_tags_from_measurement(m: ReplayGainMeasurement) -> antra.tagger.ReplayGainTags {
+    let album_gain: str = match m.album_gain_db {
+        .Some(v) => format_gain_db(v),
+        .None => "",
+    }
+    let album_peak: str = match m.album_peak {
+        .Some(v) => format_peak(v),
+        .None => "",
+    }
+    antra.tagger.ReplayGainTags {
+        track_gain: format_gain_db(m.track_gain_db),
+        track_peak: format_peak(m.track_peak),
+        album_gain,
+        album_peak,
+        reference_loudness: format_reference_loudness(),
+    }
+}
+
+priv fn base64_encode(data: [u8]) -> str {
+    let alphabet: str = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/"
+    let out: str = ""
+    let i: u64 = 0u64
+    while i < data.len() {
+        let b0: u64 = data[i].to_u64()
+        let has1: bool = i + 1u64 < data.len()
+        let has2: bool = i + 2u64 < data.len()
+        let b1: u64 = if has1 { data[i + 1u64].to_u64() } else { 0u64 }
+        let b2: u64 = if has2 { data[i + 2u64].to_u64() } else { 0u64 }
+        let triple: u64 = (b0 << 16u64) | (b1 << 8u64) | b2
+        let c0: u64 = (triple >> 18u64) & 63u64
+        let c1: u64 = (triple >> 12u64) & 63u64
+        let c2: u64 = (triple >> 6u64) & 63u64
+        let c3: u64 = triple & 63u64
+        out.push(alphabet[c0..(c0 + 1u64)].clone())
+        out.push(alphabet[c1..(c1 + 1u64)].clone())
+        if has1 {
+            out.push(alphabet[c2..(c2 + 1u64)].clone())
+        } else {
+            out.push("=")
+        }
+        if has2 {
+            out.push(alphabet[c3..(c3 + 1u64)].clone())
+        } else {
+            out.push("=")
+        }
+        i += 3u64
+    }
+    out
+}
+
+priv fn db_from_linear(value: f64) -> f64 {
+    if !std.f64.is_finite(value) || value <= 0.000001 {
+        return SILENCE_DBFS
+    }
+    let db: f64 = 20.0 * std.f64.log10(value)
+    if db < SILENCE_DBFS { SILENCE_DBFS } else { db }
+}
+
+priv fn clamp_f64(value: f64, lo: f64, hi: f64) -> f64 {
+    if value < lo { lo } else if value > hi { hi } else { value }
+}
+
+// ── WAV & Verbatim FLAC PCM Decoding ────────────────────────────────────────
+
+priv fn is_wav_extensible_pcm(fmt_data: [u8]) -> bool {
+    if fmt_data.len() < 40u64 { return false }
+    let sub: u64 = read_u16_le(fmt_data, 24u64)
+    sub == 1u64 && read_u16_le(fmt_data, 26u64) == 0u64
+}
+
+priv fn is_wav_extensible_float(fmt_data: [u8]) -> bool {
+    if fmt_data.len() < 40u64 { return false }
+    let sub: u64 = read_u16_le(fmt_data, 24u64)
+    sub == 3u64 && read_u16_le(fmt_data, 26u64) == 0u64
+}
+
+pub fn decode_wav_pcm(data: [u8]) -> Result<PcmAudio, str> {
+    if data.len() < 44u64 || !ascii_at(data, 0u64, "RIFF") || !ascii_at(data, 8u64, "WAVE") {
+        return .Err { error: "invalid WAV RIFF/WAVE header" }
+    }
+    let riff_size: u64 = read_u32_le(data, 4u64)
+    let end_limit: u64 = if riff_size > 0u64 && 8u64 + riff_size < data.len() { 8u64 + riff_size } else { data.len() }
+
+    let has_fmt: bool = false
+    let audio_format: u64 = 0u64
+    let is_float: bool = false
+    let channels: u64 = 0u64
+    let sample_rate: u64 = 0u64
+    let bit_depth: u64 = 0u64
+    let block_align: u64 = 0u64
+    let has_data: bool = false
+    let data_start: u64 = 0u64
+    let data_size: u64 = 0u64
+
+    let pos: u64 = 12u64
+    while pos + 8u64 <= end_limit {
+        let chunk_size: u64 = read_u32_le(data, pos + 4u64)
+        let body_start: u64 = pos + 8u64
+        if body_start + chunk_size > data.len() {
+            return .Err { error: "truncated WAV chunk" }
+        }
+        if ascii_at(data, pos, "fmt ") {
+            if chunk_size < 16u64 {
+                return .Err { error: "invalid WAV fmt chunk size" }
+            }
+            audio_format = read_u16_le(data, body_start)
+            channels = read_u16_le(data, body_start + 2u64)
+            sample_rate = read_u32_le(data, body_start + 4u64)
+            block_align = read_u16_le(data, body_start + 12u64)
+            bit_depth = read_u16_le(data, body_start + 14u64)
+            if audio_format == 1u64 {
+                is_float = false
+            } else if audio_format == 3u64 {
+                is_float = true
+            } else if audio_format == 65534u64 {
+                let fmt_slice: Vec<u8> = Vec.with_capacity(chunk_size)
+                for i in body_start..(body_start + chunk_size) { fmt_slice.push_byte(data[i]) }
+                if is_wav_extensible_pcm(fmt_slice.view_of()) {
+                    is_float = false
+                } else if is_wav_extensible_float(fmt_slice.view_of()) {
+                    is_float = true
+                } else {
+                    return .Err { error: "unsupported WAVE_FORMAT_EXTENSIBLE subformat" }
+                }
+            } else {
+                return .Err { error: "unsupported WAV audio format code ${std.text.show(audio_format)}" }
+            }
+            has_fmt = true
+        } else if ascii_at(data, pos, "data") {
+            data_start = body_start
+            data_size = chunk_size
+            has_data = true
+        }
+        let padded: u64 = chunk_size + (chunk_size & 1u64)
+        if body_start + padded > data.len() {
+            pos = body_start + chunk_size
+        } else {
+            pos = body_start + padded
+        }
+    }
+
+    if !has_fmt || !has_data {
+        return .Err { error: "WAV file is missing fmt or data chunk" }
+    }
+    if channels == 0u64 || channels > MAX_CHANNELS {
+        return .Err { error: "unsupported WAV channel count ${std.text.show(channels)}" }
+    }
+    if sample_rate < 8000u64 || sample_rate > 384000u64 {
+        return .Err { error: "unsupported WAV sample rate ${std.text.show(sample_rate)}" }
+    }
+    let bytes_per_sample: u64 = bit_depth / 8u64
+    if !is_float && (bit_depth != 8u64 && bit_depth != 16u64 && bit_depth != 24u64 && bit_depth != 32u64) {
+        return .Err { error: "unsupported WAV PCM bit depth ${std.text.show(bit_depth)}" }
+    }
+    if is_float && (bit_depth != 32u64 && bit_depth != 64u64) {
+        return .Err { error: "unsupported WAV float bit depth ${std.text.show(bit_depth)}" }
+    }
+    let frame_bytes: u64 = if block_align >= bytes_per_sample * channels {
+        block_align
+    } else {
+        bytes_per_sample * channels
+    }
+    if frame_bytes == 0u64 {
+        return .Err { error: "invalid WAV frame size" }
+    }
+    if data_start + data_size > data.len() {
+        return .Err { error: "WAV data chunk truncated" }
+    }
+    let total_frames: u64 = data_size / frame_bytes
+    if total_frames == 0u64 {
+        return .Err { error: "WAV file contains no audio frames" }
+    }
+    let frames: u64 = if total_frames > MAX_ANALYSIS_SAMPLES_PER_CH {
+        MAX_ANALYSIS_SAMPLES_PER_CH
+    } else {
+        total_frames
+    }
+    let samples: Vec<f64> = Vec.with_capacity(frames * channels)
+    for f in 0..frames {
+        let frame_off: u64 = data_start + f * frame_bytes
+        for ch in 0..channels {
+            let off: u64 = frame_off + ch * bytes_per_sample
+            let s: f64 = if is_float {
+                if bit_depth == 32u64 {
+                    decode_f32_le(data, off)
+                } else {
+                    decode_f64_le(data, off)
+                }
+            } else if bit_depth == 8u64 {
+                (data[off].to_f64() - 128.0) / 128.0
+            } else if bit_depth == 16u64 {
+                let raw: u64 = read_u16_le(data, off)
+                let signed: i64 = if raw >= 32768u64 { raw.to_i64() - 65536i64 } else { raw.to_i64() }
+                signed.to_f64() / 32768.0
+            } else if bit_depth == 24u64 {
+                let raw: u64 = data[off].to_u64()
+                    | (data[off + 1u64].to_u64() << 8u64)
+                    | (data[off + 2u64].to_u64() << 16u64)
+                let signed: i64 = if raw >= 8388608u64 { raw.to_i64() - 16777216i64 } else { raw.to_i64() }
+                signed.to_f64() / 8388608.0
+            } else {
+                let raw: u64 = read_u32_le(data, off)
+                let signed: i64 = if raw >= 2147483648u64 { raw.to_i64() - 4294967296i64 } else { raw.to_i64() }
+                signed.to_f64() / 2147483648.0
+            }
+            samples.push(clamp_f64(s, -1.0, 1.0))
+        }
+    }
+    let duration_seconds: f64 = total_frames.to_f64() / sample_rate.to_f64()
+    let bitrate_kbps: u64 = (sample_rate * channels * bit_depth) / 1000u64
+    .Ok { value: PcmAudio {
+        container: "wav",
+        sample_rate,
+        channels,
+        bit_depth,
+        frames,
+        total_frames,
+        duration_seconds,
+        bitrate_kbps,
+        is_lossless: true,
+        samples,
+    } }
+}
+
+@derive(Copy)
+priv struct FlacStreamInfo {
+    sample_rate: u64
+    channels: u64
+    bit_depth: u64
+    total_samples: u64
+    audio_offset: u64
+    truncated_meta: bool
+}
+
+priv fn parse_flac_streaminfo(data: [u8]) -> Option<FlacStreamInfo> {
+    if data.len() < 42u64 || !ascii_at(data, 0u64, "fLaC") { return .None }
+    let pos: u64 = 4u64
+    let blocks: u64 = 0u64
+    let sample_rate: u64 = 0u64
+    let channels: u64 = 0u64
+    let bit_depth: u64 = 0u64
+    let total_samples: u64 = 0u64
+    let saw_info: bool = false
+    let saw_last: bool = false
+    while pos + 4u64 <= data.len() && blocks < 1024u64 {
+        let hdr: u8 = data[pos]
+        let is_last: bool = (hdr & 128u8) != 0u8
+        let btype: u8 = hdr & 127u8
+        let blen: u64 = read_u24_be(data, pos + 1u64)
+        let body: u64 = pos + 4u64
+        if body + blen > data.len() {
+            return .Some(FlacStreamInfo {
+                sample_rate,
+                channels,
+                bit_depth,
+                total_samples,
+                audio_offset: data.len(),
+                truncated_meta: true,
+            })
+        }
+        if btype == 0u8 && blen >= 34u64 {
+            let b10: u64 = data[body + 10u64].to_u64()
+            let b11: u64 = data[body + 11u64].to_u64()
+            let b12: u64 = data[body + 12u64].to_u64()
+            let b13: u64 = data[body + 13u64].to_u64()
+            sample_rate = (b10 << 12u64) | (b11 << 4u64) | ((b12 >> 4u64) & 15u64)
+            channels = ((b12 >> 1u64) & 7u64) + 1u64
+            bit_depth = (((b12 & 1u64) << 4u64) | ((b13 >> 4u64) & 15u64)) + 1u64
+            let hi_ts: u64 = b13 & 15u64
+            let lo_ts: u64 = read_u32_be(data, body + 14u64)
+            total_samples = (hi_ts << 32u64) | lo_ts
+            saw_info = true
+        }
+        pos = body + blen
+        blocks += 1u64
+        if is_last {
+            saw_last = true
+            break
+        }
+    }
+    if !saw_info || sample_rate == 0u64 || channels == 0u64 || bit_depth == 0u64 {
+        return .None
+    }
+    .Some(FlacStreamInfo {
+        sample_rate,
+        channels,
+        bit_depth,
+        total_samples,
+        audio_offset: pos,
+        truncated_meta: !saw_last,
+    })
+}
+
+priv fn read_utf8_coded_u64(data: [u8], pos: u64) -> Option<(u64, u64)> {
+    if pos >= data.len() { return .None }
+    let first: u64 = data[pos].to_u64()
+    if (first & 128u64) == 0u64 { return .Some((first, 1u64)) }
+    let len: u64 = if (first & 224u64) == 192u64 { 2u64 }
+        else if (first & 240u64) == 224u64 { 3u64 }
+        else if (first & 248u64) == 240u64 { 4u64 }
+        else if (first & 252u64) == 248u64 { 5u64 }
+        else if (first & 254u64) == 252u64 { 6u64 }
+        else { return .None }
+    if pos + len > data.len() { return .None }
+    let val: u64 = first & ((1u64 << (7u64 - len)) - 1u64)
+    for i in 1..len {
+        let b: u64 = data[pos + i].to_u64()
+        if (b & 192u64) != 128u64 { return .None }
+        val = (val << 6u64) | (b & 63u64)
+    }
+    .Some((val, len))
+}
+
+priv fn decode_flac_signed_sample(data: [u8], pos: u64, bit_depth: u64) -> f64 {
+    if bit_depth == 8u64 {
+        let raw: u64 = data[pos].to_u64()
+        let signed: i64 = if raw >= 128u64 { raw.to_i64() - 256i64 } else { raw.to_i64() }
+        signed.to_f64() / 128.0
+    } else if bit_depth == 16u64 {
+        let raw: u64 = (data[pos].to_u64() << 8u64) | data[pos + 1u64].to_u64()
+        let signed: i64 = if raw >= 32768u64 { raw.to_i64() - 65536i64 } else { raw.to_i64() }
+        signed.to_f64() / 32768.0
+    } else if bit_depth == 24u64 {
+        let raw: u64 = read_u24_be(data, pos)
+        let signed: i64 = if raw >= 8388608u64 { raw.to_i64() - 16777216i64 } else { raw.to_i64() }
+        signed.to_f64() / 8388608.0
+    } else {
+        0.0
+    }
+}
+
+priv fn decode_flac_verbatim_pcm(data: [u8], info: FlacStreamInfo) -> Option<PcmAudio> {
+    if info.truncated_meta || (info.bit_depth != 8u64 && info.bit_depth != 16u64 && info.bit_depth != 24u64) {
+        return .None
+    }
+    let bytes_per_sample: u64 = info.bit_depth / 8u64
+    let samples: Vec<f64> = Vec.new()
+    let pos: u64 = info.audio_offset
+    let total_decoded: u64 = 0u64
+    let max_frames: u64 = MAX_ANALYSIS_SAMPLES_PER_CH
+    while pos + 6u64 <= data.len() && total_decoded < max_frames {
+        // FLAC frame sync: 14 bits of 1s (0xFFF8 or 0xFFF9)
+        if data[pos] != 255u8 || (data[pos + 1u64] & 254u8) != 248u8 {
+            return .None
+        }
+        let b2: u64 = data[pos + 2u64].to_u64()
+        let b3: u64 = data[pos + 3u64].to_u64()
+        let bs_code: u64 = (b2 >> 4u64) & 15u64
+        let ch_assign: u64 = (b3 >> 4u64) & 15u64
+        // Support independent channels only (0..7) for pure verbatim decode.
+        if ch_assign >= 8u64 { return .None }
+        let frame_ch: u64 = ch_assign + 1u64
+        if frame_ch != info.channels { return .None }
+        let hdr_pos: u64 = pos + 4u64
+        let (_, coded_len): (u64, u64) = match read_utf8_coded_u64(data, hdr_pos) {
+            .Some(v) => v,
+            .None => return .None,
+        }
+        hdr_pos += coded_len
+        let block_size: u64 = if bs_code == 1u64 { 192u64 }
+            else if bs_code >= 2u64 && bs_code <= 5u64 { 576u64 << (bs_code - 2u64) }
+            else if bs_code == 6u64 {
+                if hdr_pos >= data.len() { return .None }
+                let n: u64 = data[hdr_pos].to_u64() + 1u64
+                hdr_pos += 1u64
+                n
+            } else if bs_code == 7u64 {
+                if hdr_pos + 2u64 > data.len() { return .None }
+                let n: u64 = ((data[hdr_pos].to_u64() << 8u64) | data[hdr_pos + 1u64].to_u64()) + 1u64
+                hdr_pos += 2u64
+                n
+            } else if bs_code >= 8u64 {
+                256u64 << (bs_code - 8u64)
+            } else {
+                return .None
+            }
+        // Skip sample rate extra bytes if present.
+        let sr_code: u64 = b2 & 15u64
+        if sr_code == 12u64 { hdr_pos += 1u64 }
+        else if sr_code == 13u64 || sr_code == 14u64 { hdr_pos += 2u64 }
+        // Skip frame header CRC-8 byte.
+        if hdr_pos >= data.len() { return .None }
+        hdr_pos += 1u64
+
+        // Decode byte-aligned constant (0) or verbatim (1) subframes.
+        let ch_buffers: Vec<Vec<f64>> = Vec.with_capacity(frame_ch)
+        for _ in 0..frame_ch {
+            if hdr_pos >= data.len() { return .None }
+            let sub_hdr: u8 = data[hdr_pos]
+            hdr_pos += 1u64
+            // zero pad bit must be 0; wasted-bits flag (bit 0) must be 0
+            if (sub_hdr & 129u8) != 0u8 { return .None }
+            let sub_type: u64 = ((sub_hdr.to_u64()) >> 1u64) & 63u64
+            let ch_s: Vec<f64> = Vec.with_capacity(block_size)
+            if sub_type == 0u64 {
+                if hdr_pos + bytes_per_sample > data.len() { return .None }
+                let val: f64 = clamp_f64(decode_flac_signed_sample(data, hdr_pos, info.bit_depth), -1.0, 1.0)
+                hdr_pos += bytes_per_sample
+                for _ in 0..block_size { ch_s.push(val) }
+            } else if sub_type == 1u64 {
+                if hdr_pos + block_size * bytes_per_sample > data.len() { return .None }
+                for _ in 0..block_size {
+                    ch_s.push(clamp_f64(decode_flac_signed_sample(data, hdr_pos, info.bit_depth), -1.0, 1.0))
+                    hdr_pos += bytes_per_sample
+                }
+            } else {
+                return .None
+            }
+            ch_buffers.push(ch_s)
+        }
+        // Skip 2-byte CRC-16 footer.
+        if hdr_pos + 2u64 > data.len() { return .None }
+        pos = hdr_pos + 2u64
+        for f in 0..block_size {
+            if total_decoded >= max_frames { break }
+            for ch in 0..frame_ch {
+                samples.push(ch_buffers[ch][f])
+            }
+            total_decoded += 1u64
+        }
+    }
+    if total_decoded == 0u64 { return .None }
+    let effective_total: u64 = if info.total_samples > 0u64 { info.total_samples } else { total_decoded }
+    let duration_seconds: f64 = effective_total.to_f64() / info.sample_rate.to_f64()
+    let bitrate_kbps: u64 = if duration_seconds > 0.0 {
+        ((data.len().to_f64() * 8.0) / duration_seconds / 1000.0).to_u64()
+    } else {
+        0u64
+    }
+    .Some(PcmAudio {
+        container: "flac",
+        sample_rate: info.sample_rate,
+        channels: info.channels,
+        bit_depth: info.bit_depth,
+        frames: total_decoded,
+        total_frames: effective_total,
+        duration_seconds,
+        bitrate_kbps,
+        is_lossless: true,
+        samples,
+    })
+}
+
+priv fn temp_path_for(prefix: str, ext: str) -> str needs { std.sys.Env, std.sys.Fs } {
+    let base_dir: str = match std.sys.Env.var("TMPDIR") {
+        .Some(v) => {
+            let trimmed: str = v.trim()
+            if trimmed.len() > 0u64 { trimmed.clone() } else { "/tmp" }
+        },
+        .None => "/tmp",
+    }
+    let seed = std.sys.Fs.temp_seed(base_dir)
+    std.path.join(base_dir, "${prefix}-${std.text.show(seed.0)}-${std.text.show(seed.1)}${ext}")
+}
+
+priv fn remove_quiet(path: str) needs { std.sys.Fs } {
+    let _res: Result<(), std.sys.IoError> = try {
+        std.sys.Fs.remove(path)?
+        .Ok(())
+    } catch {
+        err => .Err { error: err },
+    }
+}
+
+priv fn write_temp_exclusive(path: str, data: [u8]) -> Result<(), std.sys.IoError> needs { std.sys.Fs } {
+    let fd: std.os.Fd = try {
+        std.sys.Fs.open(path, .CreateNew)?
+    } catch {
+        err => return .Err { error: err },
+    }
+    let res: Result<(), std.sys.IoError> = try {
+        std.sys.Fs.write_all(fd, data)?
+        .Ok(())
+    } catch {
+        err => .Err { error: err },
+    }
+    std.sys.Fs.close_quiet(move fd)
+    if res.is_err() {
+        remove_quiet(path)
+    }
+    res
+}
+
+priv fn make_tool_command(program: str, args: Vec<str>, timeout_seconds: i64) -> std.sys.Command {
+    let clamped: i64 = if timeout_seconds <= 0i64 {
+        60i64
+    } else if timeout_seconds > 300i64 {
+        300i64
+    } else {
+        timeout_seconds
+    }
+    std.sys.Command {
+        program: program.clone(),
+        args: args.clone(),
+        cwd: "",
+        env: .None,
+        stdout: .Capture,
+        stderr: .Capture,
+        timeout_ns: clamped.to_u64() * 1_000_000_000u64,
+    }
+}
+
+priv fn command_output(cmd: std.sys.Command) -> Result<std.sys.Output, std.sys.IoError> needs { std.sys.Process } {
+    try {
+        .Ok { value: std.sys.Process.run_status(cmd)? }
+    } catch {
+        err => .Err { error: err },
+    }
+}
+
+priv fn extension_for_container(container: str) -> str {
+    if container == "flac" { ".flac" }
+    else if container == "mp3" { ".mp3" }
+    else if container == "mp4" || container == "m4a" { ".m4a" }
+    else if container == "wav" { ".wav" }
+    else { ".audio" }
+}
+
+pub fn container_from_path_or_bytes(path: str, data: [u8]) -> str {
+    if data.len() >= 12u64 && ascii_at(data, 0u64, "RIFF") && ascii_at(data, 8u64, "WAVE") {
+        return "wav"
+    }
+    if data.len() >= 4u64 && ascii_at(data, 0u64, "fLaC") {
+        return "flac"
+    }
+    if data.len() >= 8u64 && ascii_at(data, 4u64, "ftyp") {
+        return "mp4"
+    }
+    if data.len() >= 3u64 && ascii_at(data, 0u64, "ID3") {
+        return "mp3"
+    }
+    let low: str = std.text.ascii_lower_str(path)
+    if low.ends_with(".wav") { return "wav" }
+    if low.ends_with(".flac") { return "flac" }
+    if low.ends_with(".m4a") || low.ends_with(".mp4") { return "mp4" }
+    if low.ends_with(".mp3") { return "mp3" }
+    "unknown"
+}
+
+priv fn decode_with_ffmpeg(
+    data: [u8],
+    container: str,
+    settings: antra.config.Settings,
+) -> Result<PcmAudio, antra.errors.AppError> needs { std.sys.Env, std.sys.Fs, std.sys.Process } {
+    let program: str = settings.download_ffmpeg_path.trim().clone()
+    if program.len() == 0u64 {
+        return .Err { error: antra.errors.feature_unavailable(
+            "audio decoding for '${container}' requires ffmpeg, which is not configured; set ANTRA_DOWNLOAD_FFMPEG"
+        ) }
+    }
+    let in_path: str = temp_path_for("antra-an-in", extension_for_container(container))
+    let out_path: str = temp_path_for("antra-an-out", ".wav")
+    match write_temp_exclusive(in_path, data) {
+        .Ok { .. } => (),
+        .Err { .. } => return .Err { error: antra.errors.internal_error("failed to stage temporary audio file for analysis") },
+    }
+    let args: Vec<str> = Vec.new()
+    args.push("-v")
+    args.push("error")
+    args.push("-y")
+    args.push("-i")
+    args.push(in_path.clone())
+    args.push("-f")
+    args.push("wav")
+    args.push("-acodec")
+    args.push("pcm_s16le")
+    args.push(out_path.clone())
+    let cmd: std.sys.Command = make_tool_command(program, args, settings.download_timeout_seconds)
+    let ran: Result<std.sys.Output, std.sys.IoError> = command_output(cmd)
+    remove_quiet(in_path)
+    match ran {
+        .Err { error } => {
+            remove_quiet(out_path)
+            if error.kind == .NotFound {
+                return .Err { error: antra.errors.feature_unavailable(
+                    "audio decoding for '${container}' requires ffmpeg ('${program}'), which is not installed; install ffmpeg or set ANTRA_DOWNLOAD_FFMPEG"
+                ) }
+            }
+            return .Err { error: antra.errors.upstream_error("failed to invoke ffmpeg for audio analysis") }
+        },
+        .Ok { value } => match value.status {
+            .Code { code } => {
+                if code != 0u8 {
+                    remove_quiet(out_path)
+                    return .Err { error: antra.errors.bad_request("audio decoding failed with exit code ${std.text.show(code)}") }
+                }
+            },
+            _ => {
+                remove_quiet(out_path)
+                return .Err { error: antra.errors.upstream_error("ffmpeg terminated abnormally during audio analysis") }
+            },
+        },
+    }
+    let wav_bytes: Vec<u8> = try {
+        std.sys.Fs.read(out_path)?
+    } catch {
+        std.sys.IoError { .. } => {
+            remove_quiet(out_path)
+            return .Err { error: antra.errors.upstream_error("ffmpeg did not produce decoded WAV output") }
+        },
+    }
+    remove_quiet(out_path)
+    match decode_wav_pcm(wav_bytes.view_of()) {
+        .Ok { value } => {
+            let decoded: PcmAudio = value
+            decoded.container = container.clone()
+            decoded.is_lossless = container == "flac" || container == "wav"
+            .Ok { value: decoded }
+        },
+        .Err { error } => .Err { error: antra.errors.bad_request(error) },
+    }
+}
+
+pub fn decode_audio_bytes(
+    data: [u8],
+    path: str,
+    settings: antra.config.Settings,
+) -> PcmAudio needs { std.sys.Env, std.sys.Fs, std.sys.Process } fails { antra.errors.AppError } {
+    let container: str = container_from_path_or_bytes(path, data)
+    if container == "wav" {
+        return match decode_wav_pcm(data) {
+            .Ok { value } => value,
+            .Err { error } => fail antra.errors.bad_request(error),
+        }
+    }
+    if container == "flac" {
+        match parse_flac_streaminfo(data) {
+            .Some(info) => {
+                if info.truncated_meta {
+                    fail antra.errors.bad_request("FLAC metadata block list is truncated")
+                }
+                match decode_flac_verbatim_pcm(data, info) {
+                    .Some(pcm) => return pcm,
+                    .None => (),
+                }
+            },
+            .None => fail antra.errors.bad_request("invalid or corrupt FLAC container header"),
+        }
+    }
+    if container == "unknown" {
+        fail antra.errors.bad_request("unsupported audio container for analysis (expected .wav, .flac, .mp3, .m4a, or .mp4)")
+    }
+    match decode_with_ffmpeg(data, container, settings) {
+        .Ok { value } => value,
+        .Err { error } => fail error,
+    }
+}
+
+// ── Audio Verification & Fingerprint Comparison ─────────────────────────────
+
+priv fn parse_fp_values(raw: str) -> Vec<str> {
+    let out: Vec<str> = Vec.new()
+    for part in raw.trim().split(",") {
+        let item: str = part.trim().clone()
+        if item.len() > 0u64 {
+            out.push(item)
+        }
+    }
+    out
+}
+
+priv fn extract_fp_line(stdout: str) -> str {
+    for line in stdout.split("\n") {
+        let trimmed: str = line.trim()
+        if trimmed.starts_with("FINGERPRINT=") {
+            return trimmed[12u64..].trim().clone()
+        }
+    }
+    ""
+}
+
+pub fn run_fpcalc_fingerprint(
+    data: [u8],
+    container: str,
+    settings: antra.config.Settings,
+) -> str needs { std.sys.Env, std.sys.Fs, std.sys.Process } fails { antra.errors.AppError } {
+    let program: str = settings.download_fpcalc_path.trim().clone()
+    if program.len() == 0u64 {
+        fail antra.errors.feature_unavailable(
+            "fingerprint verification requires fpcalc, which is not configured; install chromaprint/fpcalc or set ANTRA_DOWNLOAD_FPCALC"
+        )
+    }
+    let tmp_path: str = temp_path_for("antra-an-fp", extension_for_container(container))
+    match write_temp_exclusive(tmp_path, data) {
+        .Ok { .. } => (),
+        .Err { .. } => fail antra.errors.internal_error("failed to stage temporary file for fingerprint verification"),
+    }
+    let args: Vec<str> = Vec.new()
+    args.push("-raw")
+    args.push("-length")
+    args.push("30")
+    args.push(tmp_path.clone())
+    let cmd: std.sys.Command = make_tool_command(program, args, settings.download_timeout_seconds)
+    let ran: Result<std.sys.Output, std.sys.IoError> = command_output(cmd)
+    remove_quiet(tmp_path)
+    let out: std.sys.Output = match ran {
+        .Ok { value } => value,
+        .Err { error } => {
+            if error.kind == .NotFound {
+                fail antra.errors.feature_unavailable(
+                    "fingerprint verification requires fpcalc ('${program}'), which is not installed; install chromaprint/fpcalc or set ANTRA_DOWNLOAD_FPCALC"
+                )
+            }
+            fail antra.errors.upstream_error("failed to invoke fpcalc for fingerprint verification")
+        },
+    }
+    match out.status {
+        .Code { code } => {
+            if code != 0u8 {
+                fail antra.errors.upstream_error("fpcalc failed with exit code ${std.text.show(code)}")
+            }
+        },
+        _ => fail antra.errors.upstream_error("fpcalc terminated abnormally"),
+    }
+    let fp: str = extract_fp_line(out.stdout)
+    if fp.len() == 0u64 {
+        fail antra.errors.upstream_error("fpcalc returned no fingerprint data")
+    }
+    fp
+}
+
+pub fn compare_fingerprint_to_preview(
+    data: [u8],
+    container: str,
+    preview_fingerprint_csv: str,
+    settings: antra.config.Settings,
+) -> f64 needs { std.sys.Env, std.sys.Fs, std.sys.Process } fails { antra.errors.AppError } {
+    if parse_fp_values(preview_fingerprint_csv).len() == 0u64 {
+        fail antra.errors.bad_request("preview fingerprint CSV must be non-empty")
+    }
+    let actual: str = run_fpcalc_fingerprint(data, container, settings)?
+    let score: f64 = antra.download.fingerprint_overlap(preview_fingerprint_csv, actual)
+    round_decimals(score, 4u64)
+}
+
+pub fn verify_audio_bytes(
+    data: [u8],
+    path: str,
+    expected_duration_ms: Option<i64>,
+    preview_fingerprint_csv: str,
+    settings: antra.config.Settings,
+) -> VerificationReport needs { std.sys.Env, std.sys.Fs, std.sys.Process } fails { antra.errors.AppError } {
+    let issues: Vec<str> = Vec.new()
+    let truncated: bool = false
+    let decode_probe: str = "not_applicable"
+    let decode_probe_detail: Option<str> = .None
+    let fingerprint_score: Option<f64> = .None
+
+    if data.len() == 0u64 {
+        return VerificationReport {
+            ok: false,
+            truncated: true,
+            decode_probe: "failed",
+            decode_probe_detail: .Some("audio file is empty"),
+            fingerprint_score: .None,
+            issues: ["audio file is empty"],
+        }
+    }
+    let max_bytes: u64 = if settings.analyzer_max_file_bytes > 0i64 {
+        settings.analyzer_max_file_bytes.to_u64()
+    } else {
+        MAX_ANALYSIS_FILE_BYTES
+    }
+    if data.len() > max_bytes {
+        issues.push("audio file exceeds configured analyzer byte limit")
+    }
+
+    let container: str = container_from_path_or_bytes(path, data)
+    let actual_duration_ms: Option<i64> = .None
+
+    if container == "wav" {
+        if data.len() < 44u64 || !ascii_at(data, 0u64, "RIFF") || !ascii_at(data, 8u64, "WAVE") {
+            truncated = true
+            issues.push("invalid or truncated WAV header")
+        } else {
+            let declared_end: u64 = 8u64 + read_u32_le(data, 4u64)
+            if declared_end > data.len() {
+                truncated = true
+                issues.push("WAV RIFF size exceeds actual file length (truncated)")
+            }
+            match decode_wav_pcm(data) {
+                .Ok { value } => {
+                    actual_duration_ms = .Some((value.duration_seconds * 1000.0).to_i64())
+                },
+                .Err { error } => {
+                    if error.contains("truncated") { truncated = true }
+                    issues.push(error)
+                },
+            }
+        }
+    } else if container == "flac" {
+        match parse_flac_streaminfo(data) {
+            .Some(info) => {
+                if info.truncated_meta {
+                    truncated = true
+                    decode_probe = "failed"
+                    decode_probe_detail = .Some("FLAC metadata block list is truncated")
+                    issues.push("FLAC metadata block list is truncated")
+                } else {
+                    if info.audio_offset >= data.len() {
+                        truncated = true
+                        issues.push("FLAC file has no audio frame data")
+                    }
+                    if info.total_samples > 0u64 && info.sample_rate > 0u64 {
+                        actual_duration_ms = .Some(((info.total_samples.to_f64() * 1000.0) / info.sample_rate.to_f64()).to_i64())
+                    }
+                    let probe_res: Result<Option<bool>, antra.errors.AppError> = try {
+                        .Ok { value: antra.download.verify_flac_decode(data, settings)? }
+                    } catch {
+                        err => .Err { error: err },
+                    }
+                    match probe_res {
+                        .Ok { value } => match value {
+                            .Some(true) => {
+                                decode_probe = "passed"
+                            },
+                            .Some(false) => {
+                                decode_probe = "failed"
+                                decode_probe_detail = .Some("FLAC decode probe failed")
+                                issues.push("FLAC decode probe failed")
+                            },
+                            .None => {
+                                decode_probe = "skipped_tool_missing"
+                                decode_probe_detail = .Some("ffmpeg is not installed; install ffmpeg or set ANTRA_DOWNLOAD_FFMPEG for full FLAC decode verification")
+                            },
+                        },
+                        .Err { error } => {
+                            decode_probe = "failed"
+                            decode_probe_detail = .Some(error.message.clone())
+                            issues.push(error.message)
+                        },
+                    }
+                }
+            },
+            .None => {
+                truncated = true
+                decode_probe = "failed"
+                decode_probe_detail = .Some("invalid or corrupt FLAC header")
+                issues.push("invalid or corrupt FLAC header")
+            },
+        }
+    } else if container == "mp3" || container == "mp4" {
+        match antra.download.probe_audio(data) {
+            .Some(info) => {
+                match info.duration_ms {
+                    .Some(ms) => {
+                        if ms > 0i64 {
+                            actual_duration_ms = .Some(ms)
+                        }
+                    },
+                    .None => (),
+                }
+            },
+            .None => {
+                truncated = true
+                issues.push("corrupt or truncated ${container} container")
+            },
+        }
+    } else {
+        issues.push("unrecognized audio container")
+    }
+
+    match (expected_duration_ms, actual_duration_ms) {
+        (.Some(exp_ms), .Some(act_ms)) => {
+            if exp_ms > 0i64 {
+                let diff: i64 = if act_ms > exp_ms { act_ms - exp_ms } else { exp_ms - act_ms }
+                let tol: i64 = if exp_ms / 10i64 > 3000i64 { exp_ms / 10i64 } else { 3000i64 }
+                if diff > tol {
+                    issues.push("duration mismatch: expected ${std.text.show(exp_ms)} ms, got ${std.text.show(act_ms)} ms")
+                }
+            }
+        },
+        _ => (),
+    }
+
+    if preview_fingerprint_csv.trim().len() > 0u64 {
+        let score: f64 = compare_fingerprint_to_preview(data, container, preview_fingerprint_csv, settings)?
+        fingerprint_score = .Some(score)
+        if score < FINGERPRINT_MATCH_THRESHOLD {
+            issues.push("audio fingerprint score ${std.text.show(score)} below match threshold ${std.text.show(FINGERPRINT_MATCH_THRESHOLD)}")
+        }
+    }
+
+    let ok: bool = issues.len() == 0u64 && !truncated
+    VerificationReport {
+        ok,
+        truncated,
+        decode_probe,
+        decode_probe_detail,
+        fingerprint_score,
+        issues,
+    }
+}
+
+// ── DSP: Mono Mix, Radix-2 FFT, Spectrum, Cutoff, Quality Badges ────────────
+
+priv fn mix_to_mono(pcm: PcmAudio) -> Vec<f64> {
+    if pcm.channels == 1u64 {
+        return pcm.samples.clone()
+    }
+    let mono: Vec<f64> = Vec.with_capacity(pcm.frames)
+    let inv_ch: f64 = 1.0 / pcm.channels.to_f64()
+    for f in 0..pcm.frames {
+        let acc: f64 = 0.0
+        let base: u64 = f * pcm.channels
+        for ch in 0..pcm.channels {
+            acc += pcm.samples[base + ch]
+        }
+        mono.push(acc * inv_ch)
+    }
+    mono
+}
+
+priv fn prev_or_eq_pow2(n: u64) -> u64 {
+    let p: u64 = 64u64
+    while p * 2u64 <= n && p < 4096u64 {
+        p *= 2u64
+    }
+    p
+}
+
+priv fn choose_fft_size(num_samples: u64) -> u64 {
+    if num_samples >= DEFAULT_FFT_SIZE {
+        return DEFAULT_FFT_SIZE
+    }
+    if num_samples >= 1024u64 { return 1024u64 }
+    if num_samples >= 512u64 { return 512u64 }
+    if num_samples >= 256u64 { return 256u64 }
+    if num_samples >= 128u64 { return 128u64 }
+    64u64
+}
+
+pub fn fft_in_place(mut re: Vec<f64>, mut im: Vec<f64>) {
+    let n: u64 = re.len()
+    if n < 2u64 || im.len() != n { return }
+    // Bit-reversal permutation
+    let j: u64 = 0u64
+    for i in 1..n {
+        let bit: u64 = n >> 1u64
+        while (j & bit) != 0u64 {
+            j = j ^ bit
+            bit = bit >> 1u64
+        }
+        j = j ^ bit
+        if i < j {
+            let tr: f64 = re[i]
+            re[i] = re[j]
+            re[j] = tr
+            let ti: f64 = im[i]
+            im[i] = im[j]
+            im[j] = ti
+        }
+    }
+    // Iterative Cooley-Tukey butterflies
+    let len: u64 = 2u64
+    while len <= n {
+        let half: u64 = len >> 1u64
+        let ang: f64 = (-2.0 * std.f64.PI) / len.to_f64()
+        let wlen_re: f64 = std.f64.cos(ang)
+        let wlen_im: f64 = std.f64.sin(ang)
+        let i: u64 = 0u64
+        while i < n {
+            let w_re: f64 = 1.0
+            let w_im: f64 = 0.0
+            for k in 0..half {
+                let u_idx: u64 = i + k
+                let v_idx: u64 = u_idx + half
+                let ur: f64 = re[u_idx]
+                let ui: f64 = im[u_idx]
+                let vr: f64 = re[v_idx] * w_re - im[v_idx] * w_im
+                let vi: f64 = re[v_idx] * w_im + im[v_idx] * w_re
+                re[u_idx] = ur + vr
+                im[u_idx] = ui + vi
+                re[v_idx] = ur - vr
+                im[v_idx] = ui - vi
+                let next_wr: f64 = w_re * wlen_re - w_im * wlen_im
+                let next_wi: f64 = w_re * wlen_im + w_im * wlen_re
+                w_re = next_wr
+                w_im = next_wi
+            }
+            i += len
+        }
+        len = len << 1u64
+    }
+}
+
+priv fn make_hann_window(n: u64) -> Vec<f64> {
+    let w: Vec<f64> = Vec.with_capacity(n)
+    if n <= 1u64 {
+        if n == 1u64 { w.push(1.0) }
+        return w
+    }
+    let denom: f64 = (n - 1u64).to_f64()
+    for i in 0..n {
+        w.push(0.5 * (1.0 - std.f64.cos((2.0 * std.f64.PI * i.to_f64()) / denom)))
+    }
+    w
+}
+
+priv fn compute_fft_magnitudes(mono: [f64], start: u64, fft_size: u64, window: [f64]) -> Vec<f64> {
+    let re: Vec<f64> = Vec.with_capacity(fft_size)
+    let im: Vec<f64> = Vec.with_capacity(fft_size)
+    let sum_w: f64 = 0.0
+    for i in 0..fft_size {
+        let s: f64 = if start + i < mono.len() { mono[start + i] } else { 0.0 }
+        let w: f64 = if i < window.len() { window[i] } else { 1.0 }
+        re.push(s * w)
+        im.push(0.0)
+        sum_w += w
+    }
+    fft_in_place(mut re, mut im)
+    let bins: u64 = fft_size / 2u64
+    let mags: Vec<f64> = Vec.with_capacity(bins)
+    let scale: f64 = if sum_w > 0.0 { 2.0 / sum_w } else { 1.0 }
+    for k in 0..bins {
+        let m: f64 = std.f64.sqrt(re[k] * re[k] + im[k] * im[k]) * scale
+        mags.push(m)
+    }
+    mags
+}
+
+@derive(Copy)
+priv struct SpectralSummary {
+    dominant_freq_hz: f64
+    cutoff_hz: f64
+    nyquist_hz: f64
+    spectral_rolloff_hz: f64
+}
+
+priv fn analyze_spectrum(mono: [f64], sample_rate: u64) -> SpectralSummary {
+    let nyquist: f64 = sample_rate.to_f64() / 2.0
+    if mono.len() == 0u64 || sample_rate == 0u64 {
+        return SpectralSummary {
+            dominant_freq_hz: 0.0,
+            cutoff_hz: 0.0,
+            nyquist_hz: nyquist,
+            spectral_rolloff_hz: 0.0,
+        }
+    }
+    let fft_size: u64 = choose_fft_size(mono.len())
+    let bins: u64 = fft_size / 2u64
+    let window: Vec<f64> = make_hann_window(fft_size)
+    let avg_power: Vec<f64> = Vec.with_capacity(bins)
+    for _ in 0..bins { avg_power.push(0.0) }
+
+    let max_windows: u64 = 24u64
+    let span: u64 = if mono.len() > fft_size { mono.len() - fft_size } else { 0u64 }
+    let num_windows: u64 = if span == 0u64 {
+        1u64
+    } else {
+        let est: u64 = (span / (fft_size / 2u64)) + 1u64
+        if est > max_windows { max_windows } else { est }
+    }
+    for w_idx in 0..num_windows {
+        let start: u64 = if num_windows <= 1u64 {
+            0u64
+        } else {
+            (w_idx * span) / (num_windows - 1u64)
+        }
+        let mags: Vec<f64> = compute_fft_magnitudes(mono, start, fft_size, window.view_of())
+        for k in 0..bins {
+            avg_power[k] += mags[k] * mags[k]
+        }
+    }
+    let inv_w: f64 = 1.0 / num_windows.to_f64()
+    let peak_power: f64 = 0.0
+    let peak_bin: u64 = 0u64
+    let total_energy: f64 = 0.0
+    for k in 0..bins {
+        avg_power[k] = avg_power[k] * inv_w
+        if k >= 1u64 {
+            total_energy += avg_power[k]
+            if avg_power[k] > peak_power {
+                peak_power = avg_power[k]
+                peak_bin = k
+            }
+        }
+    }
+    if peak_power <= 1e-12 {
+        return SpectralSummary {
+            dominant_freq_hz: 0.0,
+            cutoff_hz: 0.0,
+            nyquist_hz: nyquist,
+            spectral_rolloff_hz: 0.0,
+        }
+    }
+    let bin_hz: f64 = sample_rate.to_f64() / fft_size.to_f64()
+    // Parabolic interpolation around peak bin for sub-bin frequency accuracy.
+    let refined_bin: f64 = peak_bin.to_f64()
+    if peak_bin >= 1u64 && peak_bin + 1u64 < bins {
+        let alpha: f64 = db_from_linear(std.f64.sqrt(avg_power[peak_bin - 1u64]))
+        let beta: f64 = db_from_linear(std.f64.sqrt(avg_power[peak_bin]))
+        let gamma: f64 = db_from_linear(std.f64.sqrt(avg_power[peak_bin + 1u64]))
+        let denom: f64 = alpha - 2.0 * beta + gamma
+        if std.f64.abs(denom) > 1e-9 {
+            let delta: f64 = clamp_f64(0.5 * (alpha - gamma) / denom, -0.5, 0.5)
+            refined_bin += delta
+        }
+    }
+    let dominant_freq_hz: f64 = refined_bin * bin_hz
+
+    // Cutoff detection: highest bin whose smoothed energy exceeds noise/drop floor.
+    let peak_db: f64 = db_from_linear(std.f64.sqrt(peak_power))
+    let floor_db: f64 = if peak_db - 45.0 > -85.0 { peak_db - 45.0 } else { -85.0 }
+    let cutoff_bin: u64 = peak_bin
+    for k in 1..bins {
+        let p: f64 = avg_power[k]
+        if k > 1u64 && k + 1u64 < bins {
+            p = (avg_power[k - 1u64] + avg_power[k] + avg_power[k + 1u64]) / 3.0
+        }
+        let db: f64 = db_from_linear(std.f64.sqrt(p))
+        if db >= floor_db {
+            cutoff_bin = k
+        }
+    }
+    let cutoff_hz: f64 = (cutoff_bin.to_f64()) * bin_hz
+    if cutoff_hz > nyquist { cutoff_hz = nyquist }
+
+    // Spectral rolloff (99% cumulative energy frequency).
+    let target_energy: f64 = total_energy * 0.99
+    let cum: f64 = 0.0
+    let rolloff_bin: u64 = peak_bin
+    for k in 1..bins {
+        cum += avg_power[k]
+        if cum >= target_energy {
+            rolloff_bin = k
+            break
+        }
+    }
+    let rolloff_hz: f64 = (rolloff_bin.to_f64()) * bin_hz
+
+    SpectralSummary {
+        dominant_freq_hz: round_decimals(dominant_freq_hz, 2u64),
+        cutoff_hz: round_decimals(cutoff_hz, 2u64),
+        nyquist_hz: round_decimals(nyquist, 2u64),
+        spectral_rolloff_hz: round_decimals(rolloff_hz, 2u64),
+    }
+}
+
+pub fn classify_quality_badge(
+    is_lossless: bool,
+    sample_rate: u64,
+    cutoff_hz: f64,
+    nyquist_hz: f64,
+    peak_dbfs: f64,
+) -> (str, bool) {
+    if !is_lossless {
+        return ("Lossy", false)
+    }
+    if peak_dbfs <= -90.0 || cutoff_hz <= 0.0 {
+        return ("Silence", false)
+    }
+    if sample_rate >= 44100u64 && nyquist_hz >= 22000.0 {
+        if cutoff_hz <= FAKE_LOSSLESS_CUTOFF_HZ {
+            return ("Fake Lossless", true)
+        }
+        if cutoff_hz <= LIKELY_TRANSCODE_CUTOFF_HZ {
+            return ("Likely Transcode", true)
+        }
+        if cutoff_hz <= SUSPECT_QUALITY_CUTOFF_HZ {
+            return ("Suspect Quality", false)
+        }
+    }
+    if sample_rate > 48000u64 && cutoff_hz <= HIRES_SUSPECT_CUTOFF_HZ {
+        return ("Suspect Quality", false)
+    }
+    ("Lossless", false)
+}
+
+// ── Spectrogram PNG Generator (Pure Blood RFC 2083 PNG + zlib + CRC-32) ─────
+
+pub fn parse_spectrogram_size(raw: str) -> Result<(u64, u64), str> {
+    let trimmed: str = std.text.ascii_lower_str(raw.trim())
+    if trimmed.len() == 0u64 {
+        return .Ok { value: (DEFAULT_SPECTROGRAM_WIDTH, DEFAULT_SPECTROGRAM_HEIGHT) }
+    }
+    let sep: u64 = try {
+        trimmed.find("x")?
+    } catch {
+        std.NotFound => return .Err { error: "spectrogram_size must use WxH format (e.g. 640x240)" },
+    }
+    let w_str: str = trimmed[0u64..sep].trim().clone()
+    let h_str: str = trimmed[(sep + 1u64)..].trim().clone()
+    let w: u64 = try {
+        std.num.parse_u64(w_str)?
+    } catch {
+        std.Malformed | std.Overflow => return .Err { error: "spectrogram_size width must be a positive integer" },
+    }
+    let h: u64 = try {
+        std.num.parse_u64(h_str)?
+    } catch {
+        std.Malformed | std.Overflow => return .Err { error: "spectrogram_size height must be a positive integer" },
+    }
+    if w < MIN_SPECTROGRAM_WIDTH || w > MAX_SPECTROGRAM_WIDTH {
+        return .Err { error: "spectrogram width must be between ${std.text.show(MIN_SPECTROGRAM_WIDTH)} and ${std.text.show(MAX_SPECTROGRAM_WIDTH)}" }
+    }
+    if h < MIN_SPECTROGRAM_HEIGHT || h > MAX_SPECTROGRAM_HEIGHT {
+        return .Err { error: "spectrogram height must be between ${std.text.show(MIN_SPECTROGRAM_HEIGHT)} and ${std.text.show(MAX_SPECTROGRAM_HEIGHT)}" }
+    }
+    .Ok { value: (w, h) }
+}
+
+priv fn inferno_colormap(t_raw: f64) -> (u8, u8, u8) {
+    let t: f64 = clamp_f64(t_raw, 0.0, 1.0)
+    // 5-stop perceptual gradient: black-indigo -> purple -> crimson-orange -> amber -> pale yellow
+    let r: f64 = 0.0
+    let g: f64 = 0.0
+    let b: f64 = 0.0
+    if t < 0.25 {
+        let u: f64 = t / 0.25
+        r = 60.0 * u
+        g = 12.0 * u
+        b = 16.0 + 92.0 * u
+    } else if t < 0.50 {
+        let u: f64 = (t - 0.25) / 0.25
+        r = 60.0 + 128.0 * u
+        g = 12.0 + 42.0 * u
+        b = 108.0 - 20.0 * u
+    } else if t < 0.75 {
+        let u: f64 = (t - 0.50) / 0.25
+        r = 188.0 + 58.0 * u
+        g = 54.0 + 92.0 * u
+        b = 88.0 - 72.0 * u
+    } else {
+        let u: f64 = (t - 0.75) / 0.25
+        r = 246.0 + 9.0 * u
+        g = 146.0 + 106.0 * u
+        b = 16.0 + 148.0 * u
+    }
+    (
+        clamp_f64(r, 0.0, 255.0).to_u8(),
+        clamp_f64(g, 0.0, 255.0).to_u8(),
+        clamp_f64(b, 0.0, 255.0).to_u8(),
+    )
+}
+
+priv fn push_png_chunk(mut out: Vec<u8>, chunk_type: str, body: [u8]) {
+    push_u32_be(mut out, body.len())
+    let crc_buf: Vec<u8> = Vec.with_capacity(4u64 + body.len())
+    for i in 0..4u64 {
+        let b: u8 = chunk_type.byte(i)
+        out.push_byte(b)
+        crc_buf.push_byte(b)
+    }
+    for i in 0..body.len() {
+        out.push_byte(body[i])
+        crc_buf.push_byte(body[i])
+    }
+    let crc: u32 = std.hash.crc32(crc_buf.view_of())
+    push_u32_be(mut out, crc.to_u64())
+}
+
+pub fn encode_rgb_png(width: u64, height: u64, rgb_pixels: [u8]) -> Vec<u8> {
+    let row_stride: u64 = width * 3u64
+    let raw: Vec<u8> = Vec.with_capacity(height * (row_stride + 1u64))
+    for y in 0..height {
+        // PNG filter type 0 (None)
+        raw.push_byte(0u8)
+        let row_off: u64 = y * row_stride
+        for x in 0..row_stride {
+            let idx: u64 = row_off + x
+            raw.push_byte(if idx < rgb_pixels.len() { rgb_pixels[idx] } else { 0u8 })
+        }
+    }
+    let compressed: Vec<u8> = std.compress.deflate.deflate_zlib(raw.view_of())
+
+    let out: Vec<u8> = Vec.new()
+    // RFC 2083 PNG signature
+    out.push_byte(137u8)
+    out.push_byte(80u8)
+    out.push_byte(78u8)
+    out.push_byte(71u8)
+    out.push_byte(13u8)
+    out.push_byte(10u8)
+    out.push_byte(26u8)
+    out.push_byte(10u8)
+
+    let ihdr: Vec<u8> = Vec.with_capacity(13u64)
+    push_u32_be(mut ihdr, width)
+    push_u32_be(mut ihdr, height)
+    ihdr.push_byte(8u8) // bit depth
+    ihdr.push_byte(2u8) // color type: RGB
+    ihdr.push_byte(0u8) // compression: deflate
+    ihdr.push_byte(0u8) // filter: adaptive
+    ihdr.push_byte(0u8) // interlace: none
+    push_png_chunk(mut out, "IHDR", ihdr.view_of())
+    push_png_chunk(mut out, "IDAT", compressed.view_of())
+    let empty_iend: Vec<u8> = Vec.new()
+    push_png_chunk(mut out, "IEND", empty_iend.view_of())
+    out
+}
+
+pub fn generate_spectrogram_png(pcm: PcmAudio, width: u64, height: u64) -> SpectrogramOutput {
+    let w: u64 = if width < MIN_SPECTROGRAM_WIDTH { MIN_SPECTROGRAM_WIDTH } else if width > MAX_SPECTROGRAM_WIDTH { MAX_SPECTROGRAM_WIDTH } else { width }
+    let h: u64 = if height < MIN_SPECTROGRAM_HEIGHT { MIN_SPECTROGRAM_HEIGHT } else if height > MAX_SPECTROGRAM_HEIGHT { MAX_SPECTROGRAM_HEIGHT } else { height }
+    let mono: Vec<f64> = mix_to_mono(pcm)
+    let fft_size: u64 = prev_or_eq_pow2(if mono.len() < 1024u64 { mono.len() } else { 1024u64 })
+    let bins: u64 = fft_size / 2u64
+    let window: Vec<f64> = make_hann_window(fft_size)
+    let pixels: Vec<u8> = Vec.with_capacity(w * h * 3u64)
+    for _ in 0..(w * h * 3u64) {
+        pixels.push_byte(0u8)
+    }
+
+    let span: u64 = if mono.len() > fft_size { mono.len() - fft_size } else { 0u64 }
+    for x in 0..w {
+        let start: u64 = if w <= 1u64 || span == 0u64 {
+            0u64
+        } else {
+            (x * span) / (w - 1u64)
+        }
+        let mags: Vec<f64> = compute_fft_magnitudes(mono.view_of(), start, fft_size, window.view_of())
+        for y in 0..h {
+            // y = 0 is top (Nyquist), y = h - 1 is bottom (0 Hz)
+            let inv_y: u64 = (h - 1u64) - y
+            let bin_idx: u64 = (inv_y * (bins - 1u64)) / (if h > 1u64 { h - 1u64 } else { 1u64 })
+            let db: f64 = db_from_linear(mags[bin_idx])
+            let norm: f64 = clamp_f64((db + 96.0) / 96.0, 0.0, 1.0)
+            let (r, g, b): (u8, u8, u8) = inferno_colormap(norm)
+            let off: u64 = (y * w + x) * 3u64
+            pixels[off] = r
+            pixels[off + 1u64] = g
+            pixels[off + 2u64] = b
+        }
+    }
+    let png_bytes: Vec<u8> = encode_rgb_png(w, h, pixels.view_of())
+    SpectrogramOutput { width: w, height: h, png_bytes }
+}
+
+// ── Loudness, True Peak & ReplayGain 2.0 (ITU-R BS.1770-4 / EBU R128) ──────
+
+@derive(Copy)
+priv struct Biquad {
+    b0: f64
+    b1: f64
+    b2: f64
+    a1: f64
+    a2: f64
+}
+
+priv fn biquad_filter(samples: [f64], coeff: Biquad) -> Vec<f64> {
+    let out: Vec<f64> = Vec.with_capacity(samples.len())
+    let x1: f64 = 0.0
+    let x2: f64 = 0.0
+    let y1: f64 = 0.0
+    let y2: f64 = 0.0
+    for i in 0..samples.len() {
+        let x0: f64 = samples[i]
+        let y0: f64 = coeff.b0 * x0 + coeff.b1 * x1 + coeff.b2 * x2 - coeff.a1 * y1 - coeff.a2 * y2
+        x2 = x1
+        x1 = x0
+        y2 = y1
+        y1 = y0
+        out.push(y0)
+    }
+    out
+}
+
+priv fn k_weight_stage1_shelf(sample_rate: f64) -> Biquad {
+    // ITU-R BS.1770-4 Stage 1 high-shelf pre-filter bilinear transform.
+    let f0: f64 = 1681.974450955533
+    let g_db: f64 = 3.999843853973347
+    let q: f64 = 0.7071752369554196
+    let k: f64 = std.f64.tan((std.f64.PI * f0) / sample_rate)
+    let vh: f64 = std.f64.pow(10.0, g_db / 20.0)
+    let vb: f64 = std.f64.pow(vh, 0.4996667741545416)
+    let k2: f64 = k * k
+    let a0: f64 = 1.0 + k / q + k2
+    Biquad {
+        b0: (vh + vb * k / q + k2) / a0,
+        b1: (2.0 * (k2 - vh)) / a0,
+        b2: (vh - vb * k / q + k2) / a0,
+        a1: (2.0 * (k2 - 1.0)) / a0,
+        a2: (1.0 - k / q + k2) / a0,
+    }
+}
+
+priv fn k_weight_stage2_highpass(sample_rate: f64) -> Biquad {
+    // ITU-R BS.1770-4 Stage 2 RLB high-pass filter bilinear transform.
+    let f0: f64 = 38.13547087602444
+    let q: f64 = 0.5003270373238773
+    let k: f64 = std.f64.tan((std.f64.PI * f0) / sample_rate)
+    let k2: f64 = k * k
+    let a0: f64 = 1.0 + k / q + k2
+    Biquad {
+        b0: 1.0 / a0,
+        b1: -2.0 / a0,
+        b2: 1.0 / a0,
+        a1: (2.0 * (k2 - 1.0)) / a0,
+        a2: (1.0 - k / q + k2) / a0,
+    }
+}
+
+priv fn channel_weight(ch: u64, total_channels: u64) -> f64 {
+    if total_channels >= 5u64 && (ch == 3u64 || ch == 4u64) {
+        return 1.41
+    }
+    1.0
+}
+
+priv fn sinc(x: f64) -> f64 {
+    if std.f64.abs(x) < 1e-9 { return 1.0 }
+    let px: f64 = std.f64.PI * x
+    std.f64.sin(px) / px
+}
+
+priv fn compute_true_peak_linear(pcm: PcmAudio) -> f64 {
+    // 4x polyphase windowed-sinc FIR interpolator (4 phases x 12 taps).
+    let max_abs: f64 = 0.0
+    for i in 0..pcm.samples.len() {
+        let a: f64 = std.f64.abs(pcm.samples[i])
+        if a > max_abs { max_abs = a }
+    }
+    if pcm.frames < 12u64 {
+        return max_abs
+    }
+    let half_taps: i64 = 6i64
+    let taps: u64 = 12u64
+    let phases: Vec<Vec<f64>> = Vec.with_capacity(3u64)
+    for p in 1u64..4u64 {
+        let frac: f64 = p.to_f64() / 4.0
+        let coeffs: Vec<f64> = Vec.with_capacity(taps)
+        let sum: f64 = 0.0
+        for t in 0..taps {
+            let k: f64 = (t.to_i64() - half_taps + 1i64).to_f64()
+            let dist: f64 = k - frac
+            let win: f64 = 0.54 + 0.46 * std.f64.cos((std.f64.PI * dist) / half_taps.to_f64())
+            let c: f64 = sinc(dist) * win
+            coeffs.push(c)
+            sum += c
+        }
+        if std.f64.abs(sum) > 1e-9 {
+            for t in 0..taps {
+                coeffs[t] = coeffs[t] / sum
+            }
+        }
+        phases.push(coeffs)
+    }
+
+    for ch in 0..pcm.channels {
+        let f: u64 = 5u64
+        while f + 6u64 < pcm.frames {
+            for p_idx in 0..3u64 {
+                let acc: f64 = 0.0
+                for t in 0..taps {
+                    let s_frame: u64 = f + t - 5u64
+                    acc += pcm.samples[s_frame * pcm.channels + ch] * phases[p_idx][t]
+                }
+                let a: f64 = std.f64.abs(acc)
+                if a > max_abs { max_abs = a }
+            }
+            f += 1u64
+        }
+    }
+    max_abs
+}
+
+priv fn gated_mean_lufs(block_energies: [f64]) -> (f64, Vec<f64>) {
+    let abs_thresh: f64 = std.f64.pow(10.0, (-70.0 + 0.691) / 10.0)
+    let abs_kept: Vec<f64> = Vec.new()
+    let abs_sum: f64 = 0.0
+    for i in 0..block_energies.len() {
+        let e: f64 = block_energies[i]
+        if e > abs_thresh {
+            abs_kept.push(e)
+            abs_sum += e
+        }
+    }
+    if abs_kept.len() == 0u64 {
+        return (-70.0, abs_kept)
+    }
+    let abs_mean: f64 = abs_sum / abs_kept.len().to_f64()
+    let rel_thresh_lufs: f64 = -0.691 + 10.0 * std.f64.log10(abs_mean) - 10.0
+    let rel_thresh: f64 = std.f64.pow(10.0, (rel_thresh_lufs + 0.691) / 10.0)
+    let final_kept: Vec<f64> = Vec.new()
+    let final_sum: f64 = 0.0
+    for i in 0..abs_kept.len() {
+        if abs_kept[i] > rel_thresh {
+            final_kept.push(abs_kept[i])
+            final_sum += abs_kept[i]
+        }
+    }
+    if final_kept.len() == 0u64 {
+        return (-0.691 + 10.0 * std.f64.log10(abs_mean), abs_kept)
+    }
+    let final_mean: f64 = final_sum / final_kept.len().to_f64()
+    (-0.691 + 10.0 * std.f64.log10(final_mean), final_kept)
+}
+
+priv fn sort_f64(mut values: Vec<f64>) {
+    // Insertion/shell sort is deterministic and fast for bounded loudness blocks.
+    let n: u64 = values.len()
+    let gap: u64 = n / 2u64
+    while gap > 0u64 {
+        for i in gap..n {
+            let temp: f64 = values[i]
+            let j: u64 = i
+            while j >= gap && values[j - gap] > temp {
+                values[j] = values[j - gap]
+                j -= gap
+            }
+            values[j] = temp
+        }
+        gap /= 2u64
+    }
+}
+
+priv fn compute_lra(energies_3s: [f64]) -> f64 {
+    let abs_thresh: f64 = std.f64.pow(10.0, (-70.0 + 0.691) / 10.0)
+    let kept: Vec<f64> = Vec.new()
+    let sum: f64 = 0.0
+    for i in 0..energies_3s.len() {
+        if energies_3s[i] > abs_thresh {
+            kept.push(energies_3s[i])
+            sum += energies_3s[i]
+        }
+    }
+    if kept.len() < 2u64 { return 0.0 }
+    let mean_lufs: f64 = -0.691 + 10.0 * std.f64.log10(sum / kept.len().to_f64())
+    let rel_thresh: f64 = std.f64.pow(10.0, (mean_lufs - 20.0 + 0.691) / 10.0)
+    let lufs_vals: Vec<f64> = Vec.new()
+    for i in 0..kept.len() {
+        if kept[i] > rel_thresh {
+            lufs_vals.push(-0.691 + 10.0 * std.f64.log10(kept[i]))
+        }
+    }
+    if lufs_vals.len() < 2u64 { return 0.0 }
+    sort_f64(mut lufs_vals)
+    let p10_idx: u64 = ((lufs_vals.len() - 1u64).to_f64() * 0.10).to_u64()
+    let p95_idx: u64 = ((lufs_vals.len() - 1u64).to_f64() * 0.95).to_u64()
+    let lra: f64 = lufs_vals[p95_idx] - lufs_vals[p10_idx]
+    if lra > 0.0 { round_decimals(lra, 2u64) } else { 0.0 }
+}
+
+priv fn compute_block_energies(weighted_sq: [f64], block_len: u64, step: u64) -> Vec<f64> {
+    let blocks: Vec<f64> = Vec.new()
+    if weighted_sq.len() == 0u64 { return blocks }
+    if weighted_sq.len() < block_len {
+        let sum: f64 = 0.0
+        for i in 0..weighted_sq.len() { sum += weighted_sq[i] }
+        blocks.push(sum / weighted_sq.len().to_f64())
+        return blocks
+    }
+    // Prefix sums for O(N) block energy calculation.
+    let prefix: Vec<f64> = Vec.with_capacity(weighted_sq.len() + 1u64)
+    prefix.push(0.0)
+    let acc: f64 = 0.0
+    for i in 0..weighted_sq.len() {
+        acc += weighted_sq[i]
+        prefix.push(acc)
+    }
+    let pos: u64 = 0u64
+    let safe_step: u64 = if step > 0u64 { step } else { block_len }
+    while pos + block_len <= weighted_sq.len() {
+        let energy: f64 = (prefix[pos + block_len] - prefix[pos]) / block_len.to_f64()
+        blocks.push(energy)
+        pos += safe_step
+    }
+    blocks
+}
+
+pub fn measure_loudness(pcm: PcmAudio) -> (f64, f64, ReplayGainMeasurement) {
+    let peak_lin: f64 = 0.0
+    let sum_sq: f64 = 0.0
+    for i in 0..pcm.samples.len() {
+        let s: f64 = pcm.samples[i]
+        let a: f64 = std.f64.abs(s)
+        if a > peak_lin { peak_lin = a }
+        sum_sq += s * s
+    }
+    let peak_dbfs: f64 = round_decimals(db_from_linear(peak_lin), 2u64)
+    let rms_lin: f64 = if pcm.samples.len() > 0u64 {
+        std.f64.sqrt(sum_sq / pcm.samples.len().to_f64())
+    } else {
+        0.0
+    }
+    let rms_dbfs: f64 = round_decimals(db_from_linear(rms_lin), 2u64)
+
+    let true_peak_lin: f64 = compute_true_peak_linear(pcm)
+    let true_peak_dbtp: f64 = round_decimals(db_from_linear(true_peak_lin), 2u64)
+
+    let sr_f: f64 = if pcm.sample_rate > 0u64 { pcm.sample_rate.to_f64() } else { 44100.0 }
+    let shelf: Biquad = k_weight_stage1_shelf(sr_f)
+    let hp: Biquad = k_weight_stage2_highpass(sr_f)
+
+    let weighted_sq: Vec<f64> = Vec.with_capacity(pcm.frames)
+    for _ in 0..pcm.frames { weighted_sq.push(0.0) }
+
+    for ch in 0..pcm.channels {
+        let ch_data: Vec<f64> = Vec.with_capacity(pcm.frames)
+        for f in 0..pcm.frames {
+            ch_data.push(pcm.samples[f * pcm.channels + ch])
+        }
+        let s1: Vec<f64> = biquad_filter(ch_data.view_of(), shelf)
+        let s2: Vec<f64> = biquad_filter(s1.view_of(), hp)
+        let w: f64 = channel_weight(ch, pcm.channels)
+        for f in 0..pcm.frames {
+            weighted_sq[f] += w * s2[f] * s2[f]
+        }
+    }
+
+    let step_100ms: u64 = (pcm.sample_rate * 100u64) / 1000u64
+    let block_400ms: u64 = (pcm.sample_rate * 400u64) / 1000u64
+    let block_3s: u64 = pcm.sample_rate * 3u64
+    let blocks_400: Vec<f64> = compute_block_energies(weighted_sq.view_of(), block_400ms, step_100ms)
+    let (lufs_raw, _): (f64, Vec<f64>) = gated_mean_lufs(blocks_400.view_of())
+    let lufs: f64 = round_decimals(clamp_f64(lufs_raw, -70.0, 20.0), 2u64)
+
+    let lra_block_len: u64 = if pcm.frames >= block_3s { block_3s } else { block_400ms }
+    let blocks_lra: Vec<f64> = compute_block_energies(weighted_sq.view_of(), lra_block_len, step_100ms)
+    let lra: f64 = compute_lra(blocks_lra.view_of())
+
+    let track_gain_db: f64 = round_decimals(REPLAYGAIN_REFERENCE_LUFS - lufs, 2u64)
+    let track_peak: f64 = round_decimals(true_peak_lin, 6u64)
+    (peak_dbfs, rms_dbfs, ReplayGainMeasurement {
+        integrated_lufs: lufs,
+        loudness_range_lu: lra,
+        track_gain_db,
+        track_peak,
+        true_peak_dbtp,
+        album_gain_db: .None,
+        album_peak: .None,
+        block_energies: blocks_400,
+        written: false,
+    })
+}
+
+pub fn compute_album_replaygain(measurements: [ReplayGainMeasurement]) -> Option<(f64, f64)> {
+    let pooled: Vec<f64> = Vec.new()
+    let max_peak: f64 = 0.0
+    for i in 0..measurements.len() {
+        let m: ReplayGainMeasurement = measurements[i]
+        if m.track_peak > max_peak { max_peak = m.track_peak }
+        for e in m.block_energies {
+            pooled.push(e)
+        }
+    }
+    if pooled.len() == 0u64 { return .None }
+    let (album_lufs, _): (f64, Vec<f64>) = gated_mean_lufs(pooled.view_of())
+    let gain: f64 = round_decimals(REPLAYGAIN_REFERENCE_LUFS - clamp_f64(album_lufs, -70.0, 20.0), 2u64)
+    .Some((gain, round_decimals(max_peak, 6u64)))
+}
+
+// ── End-to-End Analysis & Batch Analysis ────────────────────────────────────
+
+pub fn analyze_bytes(
+    data: [u8],
+    path: str,
+    opts: AnalyzeOptions,
+    preview_fingerprint_csv: str,
+    settings: antra.config.Settings,
+) -> AnalysisResult needs { std.sys.Env, std.sys.Fs, std.sys.Process } fails { antra.errors.AppError } {
+    let pcm: PcmAudio = decode_audio_bytes(data, path, settings)?
+    let mono: Vec<f64> = mix_to_mono(pcm)
+    let spec: SpectralSummary = analyze_spectrum(mono.view_of(), pcm.sample_rate)
+    let (peak_dbfs, rms_dbfs, rg): (f64, f64, ReplayGainMeasurement) = measure_loudness(pcm)
+    let (badge, is_fake): (str, bool) = classify_quality_badge(
+        pcm.is_lossless,
+        pcm.sample_rate,
+        spec.cutoff_hz,
+        spec.nyquist_hz,
+        peak_dbfs,
+    )
+    let verification: VerificationReport = if opts.want_verify {
+        verify_audio_bytes(data, path, .None, preview_fingerprint_csv, settings)?
+    } else if preview_fingerprint_csv.trim().len() > 0u64 {
+        let score: f64 = compare_fingerprint_to_preview(data, pcm.container, preview_fingerprint_csv, settings)?
+        VerificationReport {
+            ok: score >= FINGERPRINT_MATCH_THRESHOLD,
+            truncated: false,
+            decode_probe: "skipped",
+            decode_probe_detail: .None,
+            fingerprint_score: .Some(score),
+            issues: if score >= FINGERPRINT_MATCH_THRESHOLD { Vec.new() } else { ["audio fingerprint mismatch"] },
+        }
+    } else {
+        VerificationReport {
+            ok: true,
+            truncated: false,
+            decode_probe: "skipped",
+            decode_probe_detail: .None,
+            fingerprint_score: .None,
+            issues: Vec.new(),
+        }
+    }
+    let spectrogram: Option<SpectrogramOutput> = if opts.want_spectrogram {
+        .Some(generate_spectrogram_png(pcm, opts.spec_width, opts.spec_height))
+    } else {
+        .None
+    }
+    AnalysisResult {
+        path: path.clone(),
+        container: pcm.container,
+        sample_rate: pcm.sample_rate,
+        channels: pcm.channels,
+        bit_depth: pcm.bit_depth,
+        duration_seconds: round_decimals(pcm.duration_seconds, 3u64),
+        size_bytes: data.len(),
+        bitrate_kbps: pcm.bitrate_kbps,
+        is_lossless: pcm.is_lossless,
+        dominant_freq_hz: spec.dominant_freq_hz,
+        peak_dbfs,
+        rms_dbfs,
+        true_peak_dbtp: rg.true_peak_dbtp,
+        integrated_lufs: rg.integrated_lufs,
+        loudness_range_lu: rg.loudness_range_lu,
+        cutoff_hz: spec.cutoff_hz,
+        nyquist_hz: spec.nyquist_hz,
+        spectral_rolloff_hz: spec.spectral_rolloff_hz,
+        is_fake_lossless: is_fake,
+        quality_badge: badge,
+        replaygain: rg,
+        verification,
+        spectrogram,
+    }
+}
+
+priv fn read_regular_confined_bounded(
+    root_resolved: str,
+    raw_path: str,
+    max_bytes: u64,
+) -> (str, Vec<u8>) needs { std.sys.Env, std.sys.Fs } fails { antra.errors.AppError } {
+    let path: str = antra.library.resolve_inspect_path(root_resolved, raw_path)?
+    let expanded: str = antra.config.expand_user(raw_path.trim())
+    let raw_candidate: str = if expanded.starts_with("/") { expanded } else { std.path.join(root_resolved, expanded) }
+    let raw_lstat: Option<std.sys.FileKind> = try {
+        .Some(std.sys.Fs.lstat(raw_candidate)?.kind)
+    } catch {
+        std.sys.IoError { .. } => .None,
+    }
+    match raw_lstat {
+        .Some(kind) => {
+            if kind == .Symlink {
+                fail antra.errors.unsafe_request("refusing to analyze symlink")
+            }
+        },
+        .None => (),
+    }
+    let st: std.sys.Stat = try {
+        std.sys.Fs.lstat(path)?
+    } catch {
+        std.sys.IoError { .. } => fail antra.errors.not_found("file not found"),
+    }
+    if st.kind == .Symlink {
+        fail antra.errors.unsafe_request("refusing to analyze symlink")
+    }
+    if st.kind != .File {
+        fail antra.errors.bad_request("path must point to a regular file")
+    }
+    if st.len > max_bytes {
+        fail antra.errors.bad_request("audio file exceeds configured analyzer byte limit")
+    }
+    let fd: std.os.Fd = try {
+        std.sys.Fs.open(path, std.sys.OpenHow.ReadNonBlockNoFollow)?
+    } catch {
+        std.sys.IoError { .. } => fail antra.errors.not_found("file not found"),
+    }
+    let read_res: Result<Vec<u8>, antra.errors.AppError> = try {
+        let fmeta: std.sys.Stat = std.sys.Fs.stat_fd(fd)?
+        if fmeta.kind != .File {
+            fail antra.errors.bad_request("path must point to a regular file")
+        }
+        if fmeta.len > max_bytes {
+            fail antra.errors.bad_request("audio file exceeds configured analyzer byte limit")
+        }
+        let out: Vec<u8> = Vec.with_capacity(fmeta.len)
+        let chunk: std.bytes.Bytes = std.bytes.Bytes.with_capacity(65536u64)
+        let got: u64 = 0u64
+        while got < fmeta.len {
+            let remaining: u64 = fmeta.len - got
+            let want: u64 = if remaining > 65536u64 { 65536u64 } else { remaining }
+            chunk.clear()
+            let n: u64 = std.sys.Fs.read_at(fd, got, want, mut chunk)?
+            let view: [u8] = chunk.view_of()
+            if n == 0u64 || n > want || view.len() < n {
+                fail antra.errors.internal_error("unexpected short read on audio file")
+            }
+            if out.len() + n > max_bytes {
+                fail antra.errors.bad_request("audio file exceeds configured analyzer byte limit")
+            }
+            for i in 0..n { out.push_byte(view[i]) }
+            got += n
+        }
+        .Ok { value: out }
+    } catch {
+        std.sys.IoError { .. } => .Err { error: antra.errors.internal_error("failed to read audio file for analysis") },
+        err => .Err { error: err },
+    }
+    std.sys.Fs.close_quiet(move fd)
+    match read_res {
+        .Ok { value } => (path, value),
+        .Err { error } => fail error,
+    }
+}
+
+pub fn analyze_file(
+    root_resolved: str,
+    req: AnalyzeRequest,
+    settings: antra.config.Settings,
+    now_ns: u64,
+) -> AnalysisResult needs { std.sys.Env, std.sys.Fs, std.sys.Process } fails { antra.errors.AppError } {
+    if req.write_replaygain && !settings.allow_writes {
+        fail antra.errors.forbidden("write operations are disabled; set ANTRA_ALLOW_WRITES=1 to enable")
+    }
+    let max_bytes: u64 = if settings.analyzer_max_file_bytes > 0i64 {
+        settings.analyzer_max_file_bytes.to_u64()
+    } else {
+        MAX_ANALYSIS_FILE_BYTES
+    }
+    let (resolved_path, bytes): (str, Vec<u8>) = read_regular_confined_bounded(root_resolved, req.path, max_bytes)?
+    let opts: AnalyzeOptions = AnalyzeOptions {
+        want_spectrogram: req.spectrogram,
+        spec_width: req.spectrogram_width,
+        spec_height: req.spectrogram_height,
+        want_verify: req.verify,
+    }
+    let result: AnalysisResult = analyze_bytes(
+        bytes.view_of(),
+        resolved_path,
+        opts,
+        req.preview_fingerprint,
+        settings,
+    )?
+    if req.write_replaygain {
+        let rg_tags: antra.tagger.ReplayGainTags = replaygain_tags_from_measurement(result.replaygain)
+        let stash_policy: antra.tagger.StashPolicy = antra.tagger.stash_policy_from_settings(settings)
+        let tag_res: antra.tagger.TagResult = antra.tagger.write_replaygain_file(
+            root_resolved,
+            resolved_path,
+            rg_tags,
+            stash_policy,
+            now_ns,
+        )?
+        if tag_res.tagged {
+            result.replaygain.written = true
+        }
+    }
+    result
+}
+
+pub fn analyze_batch(
+    root_resolved: str,
+    paths: [str],
+    batch_opts: BatchOptions,
+    settings: antra.config.Settings,
+    now_ns: u64,
+) -> BatchAnalysisResult needs { std.sys.Env, std.sys.Fs, std.sys.Process } fails { antra.errors.AppError } {
+    if batch_opts.write_replaygain && !settings.allow_writes {
+        fail antra.errors.forbidden("write operations are disabled; set ANTRA_ALLOW_WRITES=1 to enable")
+    }
+    let items: Vec<BatchAnalysisItem> = Vec.new()
+    let measurements: Vec<ReplayGainMeasurement> = Vec.new()
+    let analyzed: u64 = 0u64
+    let failed: u64 = 0u64
+    let fake_count: u64 = 0u64
+    let transcode_count: u64 = 0u64
+    let suspect_count: u64 = 0u64
+    let default_w: u64 = if settings.analyzer_spectrogram_width > 0i64 { settings.analyzer_spectrogram_width.to_u64() } else { DEFAULT_SPECTROGRAM_WIDTH }
+    let default_h: u64 = if settings.analyzer_spectrogram_height > 0i64 { settings.analyzer_spectrogram_height.to_u64() } else { DEFAULT_SPECTROGRAM_HEIGHT }
+
+    for i in 0..paths.len() {
+        let p: str = paths[i].clone()
+        let req: AnalyzeRequest = AnalyzeRequest {
+            path: p.clone(),
+            spectrogram: batch_opts.want_spectrogram,
+            spectrogram_width: default_w,
+            spectrogram_height: default_h,
+            replaygain: true,
+            write_replaygain: false,
+            verify: true,
+            preview_fingerprint: "",
+        }
+        let outcome: Result<AnalysisResult, antra.errors.AppError> = try {
+            .Ok { value: analyze_file(root_resolved, req, settings, now_ns)? }
+        } catch {
+            error => .Err { error },
+        }
+        match outcome {
+            .Ok { value } => {
+                analyzed += 1u64
+                if value.quality_badge == "Fake Lossless" { fake_count += 1u64 }
+                else if value.quality_badge == "Likely Transcode" { transcode_count += 1u64 }
+                else if value.quality_badge == "Suspect Quality" { suspect_count += 1u64 }
+                measurements.push(value.replaygain.clone())
+                items.push(BatchAnalysisItem { path: value.path.clone(), ok: true, error: .None, result: .Some(value) })
+            },
+            .Err { error } => {
+                failed += 1u64
+                items.push(BatchAnalysisItem { path: p, ok: false, error: .Some(error.message), result: .None })
+            },
+        }
+    }
+
+    let album_pair: Option<(f64, f64)> = compute_album_replaygain(measurements.view_of())
+    let album_gain_db: Option<f64> = .None
+    let album_peak: Option<f64> = .None
+    match album_pair {
+        .Some((ag, ap)) => {
+            album_gain_db = .Some(ag)
+            album_peak = .Some(ap)
+            for i in 0..items.len() {
+                match items[i].result {
+                    .Some(r_ro) => {
+                        let r: AnalysisResult = r_ro.clone()
+                        r.replaygain.album_gain_db = .Some(ag)
+                        r.replaygain.album_peak = .Some(ap)
+                        if batch_opts.write_replaygain {
+                            let rg_tags: antra.tagger.ReplayGainTags = replaygain_tags_from_measurement(r.replaygain)
+                            let stash_policy: antra.tagger.StashPolicy = antra.tagger.stash_policy_from_settings(settings)
+                            let tr: Result<antra.tagger.TagResult, antra.errors.AppError> = try {
+                                .Ok { value: antra.tagger.write_replaygain_file(root_resolved, r.path, rg_tags, stash_policy, now_ns)? }
+                            } catch {
+                                err => .Err { error: err },
+                            }
+                            match tr {
+                                .Ok { value } => {
+                                    if value.tagged { r.replaygain.written = true }
+                                },
+                                .Err { .. } => (),
+                            }
+                        }
+                        items[i].result = .Some(r)
+                    },
+                    .None => (),
+                }
+            }
+        },
+        .None => (),
+    }
+
+    BatchAnalysisResult {
+        items,
+        total: paths.len(),
+        analyzed,
+        failed,
+        fake_lossless_count: fake_count,
+        likely_transcode_count: transcode_count,
+        suspect_quality_count: suspect_count,
+        album_gain_db,
+        album_peak,
+    }
+}
+
+// ── HTTP Request Parsing & JSON Serialization ───────────────────────────────
+
+pub fn parse_analyze_request(body: [u8], settings: antra.config.Settings) -> AnalyzeRequest fails { antra.errors.AppError } {
+    if body.len() > MAX_ANALYZE_REQUEST_BYTES {
+        fail antra.errors.bad_request("request body exceeds 64 KiB limit")
+    }
+    let text: str = try {
+        std.text.from_utf8_slice(body)?
+    } catch {
+        std.Malformed => fail antra.errors.bad_request("request body must be valid UTF-8"),
+    }
+    if text.trim().len() == 0u64 {
+        fail antra.errors.bad_request("request body must be valid JSON")
+    }
+    let parsed: std.json.Value = try {
+        std.json.Value.parse(text)?
+    } catch {
+        _ => fail antra.errors.bad_request("request body must be valid JSON"),
+    }
+    let default_w: u64 = if settings.analyzer_spectrogram_width > 0i64 { settings.analyzer_spectrogram_width.to_u64() } else { DEFAULT_SPECTROGRAM_WIDTH }
+    let default_h: u64 = if settings.analyzer_spectrogram_height > 0i64 { settings.analyzer_spectrogram_height.to_u64() } else { DEFAULT_SPECTROGRAM_HEIGHT }
+    let path_opt: Option<str> = .None
+    let spectrogram: bool = true
+    let spec_w: u64 = default_w
+    let spec_h: u64 = default_h
+    let replaygain: bool = false
+    let write_replaygain: bool = false
+    let verify: bool = true
+    let preview_fp: str = ""
+    match parsed {
+        .Object { keys, values } => {
+            for i in 0..std.buf.len(keys) {
+                let key: str = keys[i].clone()
+                if key == "path" {
+                    match values[i].as_str() {
+                        .Some(value) => path_opt = .Some(value.clone()),
+                        .None => fail antra.errors.bad_request("path must be a string"),
+                    }
+                } else if key == "spectrogram" {
+                    match values[i].as_bool() {
+                        .Some(value) => spectrogram = value,
+                        .None => fail antra.errors.bad_request("spectrogram must be a boolean"),
+                    }
+                } else if key == "spectrogram_size" {
+                    match values[i].as_str() {
+                        .Some(value) => {
+                            match parse_spectrogram_size(value) {
+                                .Ok { value: (w, h) } => {
+                                    spec_w = w
+                                    spec_h = h
+                                },
+                                .Err { error } => fail antra.errors.bad_request(error),
+                            }
+                        },
+                        .None => fail antra.errors.bad_request("spectrogram_size must be a string"),
+                    }
+                } else if key == "replaygain" {
+                    match values[i].as_bool() {
+                        .Some(value) => replaygain = value,
+                        .None => fail antra.errors.bad_request("replaygain must be a boolean"),
+                    }
+                } else if key == "write_replaygain" {
+                    match values[i].as_bool() {
+                        .Some(value) => write_replaygain = value,
+                        .None => fail antra.errors.bad_request("write_replaygain must be a boolean"),
+                    }
+                } else if key == "verify" {
+                    match values[i].as_bool() {
+                        .Some(value) => verify = value,
+                        .None => fail antra.errors.bad_request("verify must be a boolean"),
+                    }
+                } else if key == "fingerprint" {
+                    match values[i].as_str() {
+                        .Some(value) => preview_fp = value.trim().clone(),
+                        .None => fail antra.errors.bad_request("fingerprint must be a string"),
+                    }
+                }
+            }
+        },
+        _ => fail antra.errors.bad_request("request body must be a JSON object"),
+    }
+    let path: str = match path_opt {
+        .Some(value) => {
+            if value.trim().len() == 0u64 {
+                fail antra.errors.bad_request("path is required")
+            }
+            value
+        },
+        .None => fail antra.errors.bad_request("path is required"),
+    }
+    AnalyzeRequest {
+        path,
+        spectrogram,
+        spectrogram_width: spec_w,
+        spectrogram_height: spec_h,
+        replaygain,
+        write_replaygain,
+        verify,
+        preview_fingerprint: preview_fp,
+    }
+}
+
+pub fn analysis_result_value(res: AnalysisResult) -> std.json.Value {
+    let o: std.json.ObjectBuilder = antra.jsonutil.obj()
+    antra.jsonutil.put_str(mut o, "path", res.path)
+    antra.jsonutil.put_str(mut o, "container", res.container)
+    antra.jsonutil.put_i64(mut o, "sample_rate", res.sample_rate.to_i64())
+    antra.jsonutil.put_i64(mut o, "channels", res.channels.to_i64())
+    antra.jsonutil.put_i64(mut o, "bit_depth", res.bit_depth.to_i64())
+    antra.jsonutil.put_value(mut o, "duration_seconds", std.json.Value.from_f64(res.duration_seconds))
+    antra.jsonutil.put_i64(mut o, "size_bytes", res.size_bytes.to_i64())
+    antra.jsonutil.put_i64(mut o, "bitrate_kbps", res.bitrate_kbps.to_i64())
+    antra.jsonutil.put_bool(mut o, "is_lossless", res.is_lossless)
+    antra.jsonutil.put_value(mut o, "dominant_freq_hz", std.json.Value.from_f64(res.dominant_freq_hz))
+    antra.jsonutil.put_value(mut o, "peak_dbfs", std.json.Value.from_f64(res.peak_dbfs))
+    antra.jsonutil.put_value(mut o, "rms_dbfs", std.json.Value.from_f64(res.rms_dbfs))
+    antra.jsonutil.put_value(mut o, "true_peak_dbtp", std.json.Value.from_f64(res.true_peak_dbtp))
+    antra.jsonutil.put_value(mut o, "integrated_lufs", std.json.Value.from_f64(res.integrated_lufs))
+    antra.jsonutil.put_value(mut o, "loudness_range_lu", std.json.Value.from_f64(res.loudness_range_lu))
+    antra.jsonutil.put_value(mut o, "cutoff_hz", std.json.Value.from_f64(res.cutoff_hz))
+    antra.jsonutil.put_value(mut o, "nyquist_hz", std.json.Value.from_f64(res.nyquist_hz))
+    antra.jsonutil.put_value(mut o, "spectral_rolloff_hz", std.json.Value.from_f64(res.spectral_rolloff_hz))
+    antra.jsonutil.put_bool(mut o, "is_fake_lossless", res.is_fake_lossless)
+    antra.jsonutil.put_str(mut o, "quality_badge", res.quality_badge)
+
+    let rg: std.json.ObjectBuilder = antra.jsonutil.obj()
+    antra.jsonutil.put_str(mut rg, "track_gain", format_gain_db(res.replaygain.track_gain_db))
+    antra.jsonutil.put_str(mut rg, "track_peak", format_peak(res.replaygain.track_peak))
+    match res.replaygain.album_gain_db {
+        .Some(v) => antra.jsonutil.put_str(mut rg, "album_gain", format_gain_db(v)),
+        .None => antra.jsonutil.put_null(mut rg, "album_gain"),
+    }
+    match res.replaygain.album_peak {
+        .Some(v) => antra.jsonutil.put_str(mut rg, "album_peak", format_peak(v)),
+        .None => antra.jsonutil.put_null(mut rg, "album_peak"),
+    }
+    antra.jsonutil.put_str(mut rg, "reference_loudness", format_reference_loudness())
+    antra.jsonutil.put_bool(mut rg, "written", res.replaygain.written)
+    antra.jsonutil.put_value(mut o, "replaygain", antra.jsonutil.finish(move rg))
+
+    let vr: std.json.ObjectBuilder = antra.jsonutil.obj()
+    antra.jsonutil.put_bool(mut vr, "ok", res.verification.ok)
+    antra.jsonutil.put_bool(mut vr, "truncated", res.verification.truncated)
+    antra.jsonutil.put_str(mut vr, "decode_probe", res.verification.decode_probe)
+    match res.verification.decode_probe_detail {
+        .Some(d) => antra.jsonutil.put_str(mut vr, "decode_probe_detail", d),
+        .None => antra.jsonutil.put_null(mut vr, "decode_probe_detail"),
+    }
+    match res.verification.fingerprint_score {
+        .Some(s) => antra.jsonutil.put_value(mut vr, "fingerprint_score", std.json.Value.from_f64(s)),
+        .None => antra.jsonutil.put_null(mut vr, "fingerprint_score"),
+    }
+    let issues_arr: buf<std.json.Value> = antra.jsonutil.arr()
+    for iss in res.verification.issues {
+        antra.jsonutil.push_str(mut issues_arr, iss)
+    }
+    antra.jsonutil.put_value(mut vr, "issues", antra.jsonutil.list(move issues_arr))
+    antra.jsonutil.put_value(mut o, "verification", antra.jsonutil.finish(move vr))
+
+    match res.spectrogram {
+        .Some(sp) => {
+            let s: std.json.ObjectBuilder = antra.jsonutil.obj()
+            antra.jsonutil.put_i64(mut s, "width", sp.width.to_i64())
+            antra.jsonutil.put_i64(mut s, "height", sp.height.to_i64())
+            antra.jsonutil.put_str(mut s, "format", "png")
+            antra.jsonutil.put_i64(mut s, "bytes", sp.png_bytes.len().to_i64())
+            antra.jsonutil.put_str(mut s, "base64", base64_encode(sp.png_bytes.view_of()))
+            antra.jsonutil.put_value(mut o, "spectrogram", antra.jsonutil.finish(move s))
+        },
+        .None => antra.jsonutil.put_null(mut o, "spectrogram"),
+    }
+    antra.jsonutil.finish(move o)
+}
+
+// ── Synthetic Audio Fixtures (for deterministic tests) ──────────────────────
+
+priv fn encode_wav_i16_mono(sample_rate: u64, samples: [f64]) -> Vec<u8> {
+    let data_bytes: u64 = samples.len() * 2u64
+    let out: Vec<u8> = Vec.with_capacity(44u64 + data_bytes)
+    out.push_byte(82u8)
+    out.push_byte(73u8)
+    out.push_byte(70u8)
+    out.push_byte(70u8)
+    push_u32_le(mut out, 36u64 + data_bytes)
+    out.push_byte(87u8)
+    out.push_byte(65u8)
+    out.push_byte(86u8)
+    out.push_byte(69u8)
+    out.push_byte(102u8)
+    out.push_byte(109u8)
+    out.push_byte(116u8)
+    out.push_byte(32u8)
+    push_u32_le(mut out, 16u64)
+    push_u16_le(mut out, 1u64)
+    push_u16_le(mut out, 1u64)
+    push_u32_le(mut out, sample_rate)
+    push_u32_le(mut out, sample_rate * 2u64)
+    push_u16_le(mut out, 2u64)
+    push_u16_le(mut out, 16u64)
+    out.push_byte(100u8)
+    out.push_byte(97u8)
+    out.push_byte(116u8)
+    out.push_byte(97u8)
+    push_u32_le(mut out, data_bytes)
+    for i in 0..samples.len() {
+        let clamped: f64 = clamp_f64(samples[i], -1.0, 1.0)
+        let scaled: i64 = std.f64.round(clamped * 32767.0).to_i64()
+        let raw: u64 = if scaled < 0i64 { (scaled + 65536i64).to_u64() } else { scaled.to_u64() }
+        push_u16_le(mut out, raw)
+    }
+    out
+}
+
+pub fn synthetic_wav_sine(sample_rate: u64, freq_hz: f64, amplitude: f64, duration_ms: u64) -> Vec<u8> {
+    let frames: u64 = (sample_rate * duration_ms) / 1000u64
+    let samples: Vec<f64> = Vec.with_capacity(frames)
+    let sr_f: f64 = sample_rate.to_f64()
+    for i in 0..frames {
+        samples.push(amplitude * std.f64.sin((2.0 * std.f64.PI * freq_hz * i.to_f64()) / sr_f))
+    }
+    encode_wav_i16_mono(sample_rate, samples.view_of())
+}
+
+pub fn synthetic_wav_sweep(sample_rate: u64, f_start: f64, f_end: f64, amplitude: f64, duration_ms: u64) -> Vec<u8> {
+    let frames: u64 = (sample_rate * duration_ms) / 1000u64
+    let samples: Vec<f64> = Vec.with_capacity(frames)
+    let sr_f: f64 = sample_rate.to_f64()
+    let dur_s: f64 = frames.to_f64() / sr_f
+    for i in 0..frames {
+        let t: f64 = i.to_f64() / sr_f
+        let phase: f64 = 2.0 * std.f64.PI * (f_start * t + 0.5 * ((f_end - f_start) / dur_s) * t * t)
+        samples.push(amplitude * std.f64.sin(phase))
+    }
+    encode_wav_i16_mono(sample_rate, samples.view_of())
+}
+
+@overflow(wrap)
+pub fn synthetic_wav_noise(sample_rate: u64, amplitude: f64, duration_ms: u64, seed: u64) -> Vec<u8> {
+    let frames: u64 = (sample_rate * duration_ms) / 1000u64
+    let samples: Vec<f64> = Vec.with_capacity(frames)
+    let state: u64 = if seed == 0u64 { 123456789u64 } else { seed }
+    for _ in 0..frames {
+        state = state * 6364136223846793005u64 + 1442695040888963407u64
+        let unit: f64 = ((state >> 40u64).to_f64() / 16777216.0) * 2.0 - 1.0
+        samples.push(amplitude * unit)
+    }
+    encode_wav_i16_mono(sample_rate, samples.view_of())
+}
+
+pub fn synthetic_wav_silence(sample_rate: u64, duration_ms: u64) -> Vec<u8> {
+    let frames: u64 = (sample_rate * duration_ms) / 1000u64
+    let samples: Vec<f64> = Vec.with_capacity(frames)
+    for _ in 0..frames { samples.push(0.0) }
+    encode_wav_i16_mono(sample_rate, samples.view_of())
+}
+
+pub fn synthetic_flac_verbatim_sine(sample_rate: u64, freq_hz: f64, amplitude: f64, duration_ms: u64) -> Vec<u8> {
+    let total_frames: u64 = (sample_rate * duration_ms) / 1000u64
+    let block_size: u64 = 1024u64
+    let out: Vec<u8> = Vec.new()
+    out.push_byte(102u8)
+    out.push_byte(76u8)
+    out.push_byte(97u8)
+    out.push_byte(67u8)
+    // STREAMINFO (last block = true, type = 0, len = 34)
+    out.push_byte(128u8)
+    push_u24_be(mut out, 34u64)
+    out.push_byte(((block_size >> 8u64) & 255u64).to_u8())
+    out.push_byte((block_size & 255u64).to_u8())
+    out.push_byte(((block_size >> 8u64) & 255u64).to_u8())
+    out.push_byte((block_size & 255u64).to_u8())
+    for _ in 0..6u64 { out.push_byte(0u8) } // min/max frame size unknown
+    out.push_byte(((sample_rate >> 12u64) & 255u64).to_u8())
+    out.push_byte(((sample_rate >> 4u64) & 255u64).to_u8())
+    // channels=1 (000), bps=16 (01111)
+    out.push_byte((((sample_rate & 15u64) << 4u64) | 0u64).to_u8())
+    out.push_byte(((15u64 << 4u64) | ((total_frames >> 32u64) & 15u64)).to_u8())
+    push_u32_be(mut out, total_frames & 4294967295u64)
+    for _ in 0..16u64 { out.push_byte(0u8) } // MD5
+
+    let frame_idx: u64 = 0u64
+    let pos: u64 = 0u64
+    let sr_f: f64 = sample_rate.to_f64()
+    while pos < total_frames {
+        let count: u64 = if total_frames - pos >= block_size { block_size } else { total_frames - pos }
+        // Frame header: sync 0xFFF8, block_size code 6 (8-bit size-1), sample_rate 0 (from STREAMINFO)
+        out.push_byte(255u8)
+        out.push_byte(248u8)
+        let bs_code: u64 = if count == 1024u64 { 10u64 } else { 7u64 }
+        out.push_byte((bs_code << 4u64).to_u8())
+        out.push_byte(0u8) // 1 channel, sample size from STREAMINFO
+        // UTF-8 coded frame index (< 128)
+        out.push_byte((frame_idx & 127u64).to_u8())
+        if bs_code == 7u64 {
+            let n1: u64 = count - 1u64
+            out.push_byte(((n1 >> 8u64) & 255u64).to_u8())
+            out.push_byte((n1 & 255u64).to_u8())
+        }
+        out.push_byte(0u8) // CRC-8 placeholder
+        // Subframe header: verbatim (type 1 << 1 = 2)
+        out.push_byte(2u8)
+        for i in 0..count {
+            let s: f64 = clamp_f64(amplitude * std.f64.sin((2.0 * std.f64.PI * freq_hz * (pos + i).to_f64()) / sr_f), -1.0, 1.0)
+            let scaled: i64 = std.f64.round(s * 32767.0).to_i64()
+            let raw: u64 = if scaled < 0i64 { (scaled + 65536i64).to_u64() } else { scaled.to_u64() }
+            out.push_byte(((raw >> 8u64) & 255u64).to_u8())
+            out.push_byte((raw & 255u64).to_u8())
+        }
+        out.push_byte(0u8)
+        out.push_byte(0u8)
+        pos += count
+        frame_idx += 1u64
+    }
+    out
+}
+
+// ── Unit Tests ──────────────────────────────────────────────────────────────
+
+test "analyzer measures deterministic sine frequency, RMS, peak, true peak, LUFS, and LRA" {
+    provide { std.sys.Env.Test, std.sys.MemFs, std.sys.Process.Test } {
+        let s: antra.config.Settings = antra.config.load()
+        // 1 kHz sine at amplitude 0.5 (-6.02 dBFS peak, -9.03 dBFS RMS)
+        let wav: Vec<u8> = synthetic_wav_sine(44100u64, 1000.0, 0.5, 1000u64)
+        let res: AnalysisResult = analyze_bytes(wav.view_of(), "/lib/sine.wav", AnalyzeOptions { want_spectrogram: true, spec_width: 128u64, spec_height: 64u64, want_verify: true }, "", s)?
+        assert res.container == "wav"
+        assert res.sample_rate == 44100u64
+        assert res.channels == 1u64
+        assert res.bit_depth == 16u64
+        assert res.dominant_freq_hz >= 990.0 && res.dominant_freq_hz <= 1010.0
+        assert res.peak_dbfs >= -6.2 && res.peak_dbfs <= -5.8
+        assert res.rms_dbfs >= -9.2 && res.rms_dbfs <= -8.8
+        assert res.true_peak_dbtp >= -6.3 && res.true_peak_dbtp <= -5.7
+        assert res.integrated_lufs >= -11.0 && res.integrated_lufs <= -7.0
+        assert res.loudness_range_lu >= 0.0
+        assert res.verification.ok
+        assert !res.verification.truncated
+
+        // Real PNG header and dimensions
+        match res.spectrogram {
+            .Some(sp) => {
+                assert sp.width == 128u64
+                assert sp.height == 64u64
+                assert sp.png_bytes.len() > 64u64
+                assert sp.png_bytes[0u64] == 137u8
+                assert sp.png_bytes[1u64] == 80u8
+                assert sp.png_bytes[2u64] == 78u8
+                assert sp.png_bytes[3u64] == 71u8
+                assert read_u32_be(sp.png_bytes.view_of(), 16u64) == 128u64
+                assert read_u32_be(sp.png_bytes.view_of(), 20u64) == 64u64
+            },
+            .None => assert false,
+        }
+
+        // Silence fixture yields floor dBFS and Silence badge
+        let sil: Vec<u8> = synthetic_wav_silence(44100u64, 500u64)
+        let sil_res: AnalysisResult = analyze_bytes(sil.view_of(), "/lib/sil.wav", AnalyzeOptions { want_spectrogram: false, spec_width: 64u64, spec_height: 64u64, want_verify: true }, "", s)?
+        assert sil_res.peak_dbfs <= -110.0
+        assert sil_res.rms_dbfs <= -110.0
+        assert sil_res.quality_badge == "Silence"
+        assert sil_res.spectrogram is .None
+    }
+}
+
+test "analyzer detects frequency cutoffs, quality badges, and sweep/noise spectra" {
+    provide { std.sys.Env.Test, std.sys.MemFs, std.sys.Process.Test } {
+        let s: antra.config.Settings = antra.config.load()
+        // Broadband white noise extends near Nyquist (22050 Hz) -> Lossless
+        let noise: Vec<u8> = synthetic_wav_noise(44100u64, 0.3, 600u64, 42u64)
+        let nr: AnalysisResult = analyze_bytes(noise.view_of(), "/lib/noise.wav", AnalyzeOptions { want_spectrogram: false, spec_width: 64u64, spec_height: 64u64, want_verify: false }, "", s)?
+        assert nr.cutoff_hz >= 20600.0
+        assert nr.quality_badge == "Lossless"
+        assert !nr.is_fake_lossless
+
+        // Sweep capped at 15 kHz -> Fake Lossless
+        let sw15: Vec<u8> = synthetic_wav_sweep(44100u64, 100.0, 15000.0, 0.4, 800u64)
+        let sr15: AnalysisResult = analyze_bytes(sw15.view_of(), "/lib/sw15.wav", AnalyzeOptions { want_spectrogram: false, spec_width: 64u64, spec_height: 64u64, want_verify: false }, "", s)?
+        assert sr15.cutoff_hz <= 16500.0
+        assert sr15.quality_badge == "Fake Lossless"
+        assert sr15.is_fake_lossless
+
+        // Quality badge thresholds
+        assert classify_quality_badge(true, 44100u64, 15800.0, 22050.0, -3.0) == ("Fake Lossless", true)
+        assert classify_quality_badge(true, 44100u64, 18500.0, 22050.0, -3.0) == ("Likely Transcode", true)
+        assert classify_quality_badge(true, 44100u64, 20000.0, 22050.0, -3.0) == ("Suspect Quality", false)
+        assert classify_quality_badge(true, 96000u64, 21000.0, 48000.0, -3.0) == ("Suspect Quality", false)
+        assert classify_quality_badge(true, 44100u64, 21800.0, 22050.0, -3.0) == ("Lossless", false)
+        assert classify_quality_badge(false, 44100u64, 16000.0, 22050.0, -3.0) == ("Lossy", false)
+    }
+}
+
+priv layer MissingToolsProcess: std.sys.Process {
+    fn run_status(cmd: std.sys.Command) -> std.sys.Output fails { std.sys.IoError } {
+        fail std.sys.io(std.sys.IoKind.NotFound, "tool not found: ${cmd.program}")
+    }
+    fn self_path() -> str fails { std.sys.IoError } { fail std.sys.io(std.sys.IoKind.NotFound, "") }
+    fn pid() -> u32 { 1u32 }
+    fn kill(pid: u64, sig: i32) fails { std.os.Errno } {
+        let _ = pid
+        let _ = sig
+        fail std.os.Errno { code: std.os.ESRCH }
+    }
+    fn ignore_sigpipe() { () }
+    fn exit(code: u8) { let _ = code }
+}
+
+priv layer MockFpcalcMatchProcess: std.sys.Process {
+    fn run_status(cmd: std.sys.Command) -> std.sys.Output fails { std.sys.IoError } {
+        if cmd.program.contains("fpcalc") {
+            return std.sys.Output {
+                status: std.sys.Exit.Code { code: 0u8 },
+                stdout: "DURATION=30\nFINGERPRINT=11,22,33,44\n",
+                stderr: "",
+            }
+        }
+        fail std.sys.io(std.sys.IoKind.NotFound, "tool not found: ${cmd.program}")
+    }
+    fn self_path() -> str fails { std.sys.IoError } { fail std.sys.io(std.sys.IoKind.NotFound, "") }
+    fn pid() -> u32 { 1u32 }
+    fn kill(pid: u64, sig: i32) fails { std.os.Errno } {
+        let _ = pid
+        let _ = sig
+        fail std.os.Errno { code: std.os.ESRCH }
+    }
+    fn ignore_sigpipe() { () }
+    fn exit(code: u8) { let _ = code }
+}
+
+test "analyzer supports verbatim FLAC, ReplayGain round-trip, batch album gain, and verification failures" {
+    provide { std.sys.Env.Test, std.sys.Clock.Fixed, std.sys.MemFs, MissingToolsProcess } {
+        std.sys.Env.Test.set("ANTRA_LIBRARY_ROOT", "/lib")
+        std.sys.Env.Test.set("TMPDIR", "/tmp")
+        std.sys.Env.Test.set("ANTRA_ALLOW_WRITES", "1")
+        std.sys.Env.Test.set("ANTRA_DOWNLOAD_FPCALC", "definitely-missing-fpcalc-bin")
+        std.sys.Env.Test.set("ANTRA_DOWNLOAD_FFMPEG", "definitely-missing-ffmpeg-bin")
+        std.sys.Fs.make_dir_all("/lib")?
+        std.sys.Fs.make_dir_all("/tmp")?
+        let s: antra.config.Settings = antra.config.load()
+
+        let flac1: Vec<u8> = synthetic_flac_verbatim_sine(44100u64, 440.0, 0.5, 500u64)
+        let flac2: Vec<u8> = synthetic_flac_verbatim_sine(44100u64, 880.0, 0.25, 500u64)
+        std.sys.Fs.write("/lib/t1.flac", flac1)?
+        std.sys.Fs.write("/lib/t2.flac", flac2)?
+        std.sys.Fs.write("/lib/corrupt.flac", b"fLaCnotvalid")?
+
+        let batch: BatchAnalysisResult = analyze_batch("/lib", ["/lib/t1.flac", "/lib/t2.flac", "/lib/corrupt.flac"], BatchOptions { want_spectrogram: false, write_replaygain: true }, s, 100u64)?
+        assert batch.total == 3u64
+        assert batch.analyzed == 2u64
+        assert batch.failed == 1u64
+        assert batch.album_gain_db.is_some()
+        assert batch.album_peak.is_some()
+
+        // Verify REPLAYGAIN_* tags written to disk and readable back
+        let tagged_bytes: Vec<u8> = std.sys.Fs.read("/lib/t1.flac")?
+        let rg_read: antra.tagger.ReplayGainTags = antra.tagger.read_replaygain_from_bytes(tagged_bytes.view_of(), "flac")
+        assert rg_read.track_gain.ends_with(" dB")
+        assert rg_read.album_gain.ends_with(" dB")
+        assert rg_read.reference_loudness == "-18.00 LUFS"
+
+        // Truncated WAV fails verification
+        let trunc: Vec<u8> = synthetic_wav_sine(44100u64, 440.0, 0.5, 200u64)
+        let short: Vec<u8> = trunc.slice(0u64, 120u64)
+        let v_bad: VerificationReport = verify_audio_bytes(short.view_of(), "/lib/bad.wav", .None, "", s)?
+        assert !v_bad.ok
+        assert v_bad.truncated
+
+        // Multi-chunk read (> 128 KiB across 64 KiB chunks) preserves exact byte length
+        let big_wav: Vec<u8> = synthetic_wav_sine(44100u64, 440.0, 0.5, 1600u64)
+        let big_len: u64 = big_wav.len()
+        assert big_len > 131072u64
+        std.sys.Fs.write("/lib/big.wav", big_wav)?
+        let (_, read_back): (str, Vec<u8>) = read_regular_confined_bounded("/lib", "/lib/big.wav", MAX_ANALYSIS_FILE_BYTES)?
+        assert read_back.len() == big_len
+
+        // Missing fpcalc returns explicit actionable error
+        let fp_probe: Vec<u8> = synthetic_flac_verbatim_sine(44100u64, 440.0, 0.5, 500u64)
+        let fp_err: str = try {
+            let _: f64 = compare_fingerprint_to_preview(fp_probe.view_of(), "flac", "12345,67890", s)?
+            ""
+        } catch {
+            err => err.message,
+        }
+        assert fp_err.contains("fpcalc")
+        assert fp_err.contains("ANTRA_DOWNLOAD_FPCALC")
+
+        // Missing ffmpeg on compressed FLAC returns explicit actionable error
+        let compressed_flac: Vec<u8> = antra.download.synthetic_flac(44100u64, 16u64, 44100u64)
+        let dec_err: str = try {
+            let _: PcmAudio = decode_audio_bytes(compressed_flac.view_of(), "/lib/comp.flac", s)?
+            ""
+        } catch {
+            err => err.message,
+        }
+        assert dec_err.contains("ffmpeg")
+        assert dec_err.contains("ANTRA_DOWNLOAD_FFMPEG")
+
+        // When fpcalc is available, matching and mismatching fingerprints are scored honestly
+        let fp_match_ok: bool = provide { MockFpcalcMatchProcess } {
+            let score: f64 = compare_fingerprint_to_preview(fp_probe.view_of(), "flac", "11,22,33,44", s)?
+            let bad_report: VerificationReport = verify_audio_bytes(fp_probe.view_of(), "/lib/t1.flac", .None, "4294967295,4294967295,4294967295,4294967295", s)?
+            score == 1.0 && !bad_report.ok && bad_report.fingerprint_score.is_some()
+        }
+        assert fp_match_ok
+    }
+}
