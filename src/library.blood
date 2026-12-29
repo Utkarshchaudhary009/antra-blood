@@ -1306,6 +1306,7 @@ priv fn collect_track_entries(root_resolved: str, mut out: Vec<TrackEntry>) need
         for child in list_dir_sorted(dir) {
             let child_path: str = std.path.join(dir, child.name)
             if child.kind == .Dir {
+                if child.name == ".antra-stash" { continue }
                 stack.push(child_path)
             } else if child.kind == .File && is_supported_audio(child.name) {
                 out.push(read_track_entry(child_path))
@@ -1658,7 +1659,12 @@ priv fn is_safe_temp_suffix(name: str) -> bool {
 }
 
 priv fn is_skip_dir(name: str) -> bool {
-    name == ".git" || name == "Music" || name == "Albums" || name == "Playlists" || name == "venv"
+    name == ".git"
+        || name == ".antra-stash"
+        || name == "Music"
+        || name == "Albums"
+        || name == "Playlists"
+        || name == "venv"
 }
 
 priv fn measure_file_bytes(path: str) -> u64 needs { std.sys.Fs } {
@@ -1831,6 +1837,7 @@ test "find cleanup candidates filters safely sums dir bytes sorts deterministica
 pub struct LibraryWriteRequest {
     pub root: Option<str>
     pub dry_run: bool
+    pub mode: Option<str>
 }
 
 pub fn parse_write_request(body: [u8]) -> LibraryWriteRequest fails { antra.errors.AppError } {
@@ -1843,7 +1850,7 @@ pub fn parse_write_request(body: [u8]) -> LibraryWriteRequest fails { antra.erro
         std.Malformed => fail antra.errors.bad_request("request body must be valid UTF-8"),
     }
     if text.trim().len() == 0u64 {
-        return LibraryWriteRequest { root: .None, dry_run: true }
+        return LibraryWriteRequest { root: .None, dry_run: true, mode: .None }
     }
     let parsed: std.json.Value = try {
         std.json.Value.parse(text)?
@@ -1852,6 +1859,7 @@ pub fn parse_write_request(body: [u8]) -> LibraryWriteRequest fails { antra.erro
     }
     let root: Option<str> = .None
     let dry_run: bool = true
+    let mode: Option<str> = .None
     match parsed {
         .Object { keys, values } => {
             for i in 0..std.buf.len(keys) {
@@ -1870,12 +1878,27 @@ pub fn parse_write_request(body: [u8]) -> LibraryWriteRequest fails { antra.erro
                         .Some(b) => dry_run = b,
                         .None => fail antra.errors.bad_request("dry_run must be a boolean"),
                     }
+                } else if k == "mode" {
+                    if values[i].is_null() {
+                        mode = .None
+                    } else {
+                        match values[i].as_str() {
+                            .Some(s) => {
+                                let low: str = std.text.ascii_lower_str(s.trim())
+                                if low != "smart" && low != "full_albums" && low != "full-albums" {
+                                    fail antra.errors.bad_request("mode must be smart or full_albums")
+                                }
+                                mode = .Some(low)
+                            },
+                            .None => fail antra.errors.bad_request("mode must be a string or null"),
+                        }
+                    }
                 }
             }
         },
         _ => fail antra.errors.bad_request("request body must be a JSON object"),
     }
-    LibraryWriteRequest { root: root, dry_run: dry_run }
+    LibraryWriteRequest { root: root, dry_run: dry_run, mode: mode }
 }
 
 priv fn groups_value_from_albums(groups: Vec<DuplicateAlbumGroup>) -> std.json.Value {
@@ -2040,23 +2063,39 @@ priv fn remove_empty_parents(start_dir: str, root_resolved: str) needs { std.sys
     }
 }
 
-priv fn remove_sidecars(audio_path: str, root_resolved: str) needs { std.sys.Fs } {
-    let dir: str = try { std.path.parent(audio_path)? } catch { std.NotFound => return }
+priv const TRACK_SIDECAR_EXTS: [str; 10] = [
+    ".lrc", ".txt", ".cue", ".nfo", ".json", ".m3u", ".jpg", ".jpeg", ".png", ".webp",
+]
+
+priv fn remove_sidecars_counted(audio_path: str, root_resolved: str) -> u64 needs { std.sys.Fs } {
+    let dir: str = try { std.path.parent(audio_path)? } catch { std.NotFound => return 0u64 }
     let stem: str = path_stem(path_base(audio_path))
-    for ext in [".lrc", ".txt"] {
+    let removed: u64 = 0u64
+    for ext in TRACK_SIDECAR_EXTS {
         let sidecar: str = std.path.join(dir, "${stem}${ext}")
-        let _ = remove_file_if_real(sidecar, root_resolved)
+        if remove_file_if_real(sidecar, root_resolved) {
+            removed = removed + 1u64
+        }
     }
+    removed
+}
+
+priv fn remove_sidecars(audio_path: str, root_resolved: str) needs { std.sys.Fs } {
+    let _ = remove_sidecars_counted(audio_path, root_resolved)
+}
+
+priv fn delete_track_bundle_counted(audio_path: str, root_resolved: str) -> (bool, u64) needs { std.sys.Fs } {
+    if !remove_file_if_real(audio_path, root_resolved) {
+        return (false, 0u64)
+    }
+    let sc_removed: u64 = remove_sidecars_counted(audio_path, root_resolved)
+    let parent: str = try { std.path.parent(audio_path)? } catch { std.NotFound => return (true, sc_removed) }
+    remove_empty_parents(parent, root_resolved)
+    (true, sc_removed)
 }
 
 priv fn delete_track_bundle(audio_path: str, root_resolved: str) -> bool needs { std.sys.Fs } {
-    if !remove_file_if_real(audio_path, root_resolved) {
-        return false
-    }
-    remove_sidecars(audio_path, root_resolved)
-    let parent: str = try { std.path.parent(audio_path)? } catch { std.NotFound => return true }
-    remove_empty_parents(parent, root_resolved)
-    true
+    delete_track_bundle_counted(audio_path, root_resolved).0
 }
 
 pub fn cleanup_project_junk(root_resolved: str, dry_run: bool) -> std.json.Value needs { std.sys.Fs } {
@@ -2092,8 +2131,53 @@ pub fn cleanup_project_junk(root_resolved: str, dry_run: bool) -> std.json.Value
     antra.jsonutil.finish(move o)
 }
 
-pub fn dedupe_duplicate_songs(root_resolved: str, dry_run: bool) -> std.json.Value needs { std.sys.Fs } {
-    let groups: Vec<DuplicateSongGroup> = find_duplicate_songs(root_resolved)
+priv fn parent_opt(path: str) -> Option<str> {
+    try { .Some(std.path.parent(path)?) } catch { std.NotFound => .None }
+}
+
+priv fn filter_groups_for_mode(groups: Vec<DuplicateSongGroup>, mode: DedupMode) -> Vec<DuplicateSongGroup> {
+    if mode == .Smart {
+        return groups.clone()
+    }
+    let out: Vec<DuplicateSongGroup> = Vec.new<DuplicateSongGroup>()
+    for g in groups {
+        let canon_under_albums: bool = path_has_segment(g.canonical, "Albums")
+        let canon_dir: Option<str> = parent_opt(g.canonical)
+        let kept_dups: Vec<str> = Vec.new<str>()
+        for dup in g.duplicates {
+            let dup_under_albums: bool = path_has_segment(dup, "Albums")
+            let dup_dir: Option<str> = parent_opt(dup)
+            let diff_album_dir: bool = match canon_dir {
+                .Some(c) => match dup_dir {
+                    .Some(d) => c != d,
+                    .None => false,
+                },
+                .None => false,
+            }
+            if !(canon_under_albums && dup_under_albums && diff_album_dir) {
+                kept_dups.push(dup.clone())
+            }
+        }
+        if kept_dups.len() > 0u64 {
+            out.push(DuplicateSongGroup {
+                identity: g.identity.clone(),
+                title: g.title.clone(),
+                artist: g.artist.clone(),
+                canonical: g.canonical.clone(),
+                duplicates: kept_dups,
+            })
+        }
+    }
+    out
+}
+
+pub fn dedupe_duplicate_songs_with_mode(
+    root_resolved: str,
+    dry_run: bool,
+    mode: DedupMode,
+) -> std.json.Value needs { std.sys.Fs } {
+    let raw_groups: Vec<DuplicateSongGroup> = find_duplicate_songs(root_resolved)
+    let groups: Vec<DuplicateSongGroup> = filter_groups_for_mode(raw_groups, mode)
     if dry_run {
         let count: u64 = 0u64
         for g in groups.clone() { count = count + g.duplicates.len() }
@@ -2104,19 +2188,43 @@ pub fn dedupe_duplicate_songs(root_resolved: str, dry_run: bool) -> std.json.Val
         return antra.jsonutil.finish(move o)
     }
     let deleted: u64 = 0u64
+    let sidecars_deleted: u64 = 0u64
+    let replacements: Vec<PathReplacement> = Vec.new<PathReplacement>()
+    let idx: IdentityIndex = load_identity_index(root_resolved)
+    let idx_dirty: bool = false
     for g in groups.clone() {
         for dup in g.duplicates {
-            if delete_track_bundle(dup, root_resolved) {
+            let (ok, sc_del): (bool, u64) = delete_track_bundle_counted(dup, root_resolved)
+            if ok {
                 deleted = deleted + 1u64
+                sidecars_deleted = sidecars_deleted + sc_del
+                replacements.push(PathReplacement { old_path: dup.clone(), new_path: g.canonical.clone() })
+                if index_remove_path(mut idx, relative_to_root(dup, root_resolved)) {
+                    idx_dirty = true
+                }
             }
         }
     }
+    let rewrite: RewriteSummary = rewrite_m3u_manifests(root_resolved, replacements, false)
+    if idx_dirty {
+        let _ = save_identity_index(root_resolved, idx)
+    }
+    let st: LibraryState = load_library_state(root_resolved)
+    st.total_deduped = st.total_deduped + deleted
+    st.total_rewritten_entries = st.total_rewritten_entries + rewrite.entries_rewritten
+    let _ = save_library_state(root_resolved, st)
     let o: std.json.ObjectBuilder = antra.jsonutil.obj()
     antra.jsonutil.put_bool(mut o, "dry_run", false)
     antra.jsonutil.put_u64(mut o, "groups_found", groups.len())
     antra.jsonutil.put_u64(mut o, "duplicate_tracks_deleted", deleted)
-    antra.jsonutil.put_u64(mut o, "playlist_entries_rewritten", 0u64)
+    antra.jsonutil.put_u64(mut o, "playlist_entries_rewritten", rewrite.entries_rewritten)
+    antra.jsonutil.put_u64(mut o, "sidecars_deleted", sidecars_deleted)
+    antra.jsonutil.put_str(mut o, "mode", dedup_mode_name(mode))
     antra.jsonutil.finish(move o)
+}
+
+pub fn dedupe_duplicate_songs(root_resolved: str, dry_run: bool) -> std.json.Value needs { std.sys.Fs } {
+    dedupe_duplicate_songs_with_mode(root_resolved, dry_run, .Smart)
 }
 
 priv fn list_album_tracks(dir: str) -> Vec<TrackEntry> needs { std.sys.Fs } {
@@ -2155,12 +2263,13 @@ priv fn resolve_move_target(canonical_dir: str, filename: str) -> str needs { st
     candidate
 }
 
-priv fn move_sidecars(src_audio: str, dst_audio: str, root_resolved: str) needs { std.sys.Fs } {
-    let src_dir: str = try { std.path.parent(src_audio)? } catch { std.NotFound => return }
-    let dst_dir: str = try { std.path.parent(dst_audio)? } catch { std.NotFound => return }
+priv fn move_sidecars_counted(src_audio: str, dst_audio: str, root_resolved: str) -> u64 needs { std.sys.Fs } {
+    let src_dir: str = try { std.path.parent(src_audio)? } catch { std.NotFound => return 0u64 }
+    let dst_dir: str = try { std.path.parent(dst_audio)? } catch { std.NotFound => return 0u64 }
     let src_stem: str = path_stem(path_base(src_audio))
     let dst_stem: str = path_stem(path_base(dst_audio))
-    for ext in [".lrc", ".txt"] {
+    let moved: u64 = 0u64
+    for ext in TRACK_SIDECAR_EXTS {
         let src: str = match confined_target_path(std.path.join(src_dir, "${src_stem}${ext}"), root_resolved) {
             .Some(p) => p,
             .None => continue,
@@ -2188,12 +2297,23 @@ priv fn move_sidecars(src_audio: str, dst_audio: str, root_resolved: str) needs 
             } catch {
                 std.sys.IoError { .. } => false,
             }
-            if !renamed { continue }
+            if renamed {
+                moved = moved + 1u64
+            }
         }
     }
+    moved
 }
 
-pub fn dedupe_duplicate_albums(root_resolved: str, dry_run: bool) -> std.json.Value needs { std.sys.Fs } {
+priv fn move_sidecars(src_audio: str, dst_audio: str, root_resolved: str) needs { std.sys.Fs } {
+    let _ = move_sidecars_counted(src_audio, dst_audio, root_resolved)
+}
+
+pub fn dedupe_duplicate_albums_with_mode(
+    root_resolved: str,
+    dry_run: bool,
+    mode: DedupMode,
+) -> std.json.Value needs { std.sys.Fs } {
     let groups: Vec<DuplicateAlbumGroup> = find_duplicate_albums(root_resolved)
     if dry_run {
         let count: u64 = 0u64
@@ -2208,6 +2328,11 @@ pub fn dedupe_duplicate_albums(root_resolved: str, dry_run: bool) -> std.json.Va
     let tracks_moved: u64 = 0u64
     let tracks_deleted: u64 = 0u64
     let kept_for_quality: u64 = 0u64
+    let sidecars_moved: u64 = 0u64
+    let sidecars_deleted: u64 = 0u64
+    let replacements: Vec<PathReplacement> = Vec.new<PathReplacement>()
+    let idx: IdentityIndex = load_identity_index(root_resolved)
+    let idx_dirty: bool = false
     for g in groups.clone() {
         let canonical_tracks: Vec<TrackEntry> = list_album_tracks(g.canonical)
         for dup_dir in g.duplicates {
@@ -2218,11 +2343,22 @@ pub fn dedupe_duplicate_albums(root_resolved: str, dry_run: bool) -> std.json.Va
                     .None
                 }
                 match match_idx {
-                    .Some(idx) => {
-                        if track.quality_rank > canonical_tracks[idx].quality_rank {
+                    .Some(idx_pos) => {
+                        if track.quality_rank > canonical_tracks[idx_pos].quality_rank || mode == .FullAlbums {
                             kept_for_quality = kept_for_quality + 1u64
-                        } else if delete_track_bundle(track.path, root_resolved) {
-                            tracks_deleted = tracks_deleted + 1u64
+                        } else {
+                            let (ok, sc_del): (bool, u64) = delete_track_bundle_counted(track.path, root_resolved)
+                            if ok {
+                                tracks_deleted = tracks_deleted + 1u64
+                                sidecars_deleted = sidecars_deleted + sc_del
+                                replacements.push(PathReplacement {
+                                    old_path: track.path.clone(),
+                                    new_path: canonical_tracks[idx_pos].path.clone(),
+                                })
+                                if index_remove_path(mut idx, relative_to_root(track.path, root_resolved)) {
+                                    idx_dirty = true
+                                }
+                            }
                         }
                     },
                     .None => {
@@ -2238,7 +2374,11 @@ pub fn dedupe_duplicate_albums(root_resolved: str, dry_run: bool) -> std.json.Va
                                     std.sys.IoError { .. } => false,
                                 }
                                 if moved {
-                                    move_sidecars(src, dst, root_resolved)
+                                    sidecars_moved = sidecars_moved + move_sidecars_counted(src, dst, root_resolved)
+                                    replacements.push(PathReplacement { old_path: src.clone(), new_path: dst.clone() })
+                                    let _ = index_remove_path(mut idx, relative_to_root(src, root_resolved))
+                                    index_upsert(mut idx, record_from_track_entry(track, dst, root_resolved))
+                                    idx_dirty = true
                                     let copied: TrackEntry = track.clone()
                                     copied.path = dst
                                     canonical_tracks.push(copied)
@@ -2256,6 +2396,14 @@ pub fn dedupe_duplicate_albums(root_resolved: str, dry_run: bool) -> std.json.Va
             }
         }
     }
+    let rewrite: RewriteSummary = rewrite_m3u_manifests(root_resolved, replacements, false)
+    if idx_dirty {
+        let _ = save_identity_index(root_resolved, idx)
+    }
+    let st: LibraryState = load_library_state(root_resolved)
+    st.total_deduped = st.total_deduped + tracks_deleted
+    st.total_rewritten_entries = st.total_rewritten_entries + rewrite.entries_rewritten
+    let _ = save_library_state(root_resolved, st)
     let o: std.json.ObjectBuilder = antra.jsonutil.obj()
     antra.jsonutil.put_bool(mut o, "dry_run", false)
     antra.jsonutil.put_u64(mut o, "groups_found", groups.len())
@@ -2263,7 +2411,15 @@ pub fn dedupe_duplicate_albums(root_resolved: str, dry_run: bool) -> std.json.Va
     antra.jsonutil.put_u64(mut o, "tracks_moved", tracks_moved)
     antra.jsonutil.put_u64(mut o, "duplicate_tracks_deleted", tracks_deleted)
     antra.jsonutil.put_u64(mut o, "tracks_kept_for_quality", kept_for_quality)
+    antra.jsonutil.put_u64(mut o, "sidecars_moved", sidecars_moved)
+    antra.jsonutil.put_u64(mut o, "sidecars_deleted", sidecars_deleted)
+    antra.jsonutil.put_u64(mut o, "playlist_entries_rewritten", rewrite.entries_rewritten)
+    antra.jsonutil.put_str(mut o, "mode", dedup_mode_name(mode))
     antra.jsonutil.finish(move o)
+}
+
+pub fn dedupe_duplicate_albums(root_resolved: str, dry_run: bool) -> std.json.Value needs { std.sys.Fs } {
+    dedupe_duplicate_albums_with_mode(root_resolved, dry_run, .Smart)
 }
 
 test "delete track bundle keeps sidecars when audio missing and refuses symlinked parent escape" {
@@ -2868,5 +3024,2226 @@ test "inspect file tolerates tag read failure" {
         assert unreadable.album is .None
         assert !unreadable.embedded_artwork
         assert !unreadable.embedded_lyrics
+    }
+}
+
+
+// ── P69: Library organizer, templates, identity index, state & manifests ────
+
+pub const INDEX_FILENAME: str = ".antra_index.json"
+pub const STATE_FILENAME: str = ".antra_state.json"
+priv const MAX_INDEX_BYTES: u64 = 16777216u64
+priv const MAX_STATE_BYTES: u64 = 8388608u64
+priv const MAX_M3U_BYTES: u64 = 4194304u64
+priv const MAX_SEGMENT_BYTES: u64 = 200u64
+
+@derive(Copy, Eq)
+pub enum DiscMode {
+    Prefix,
+    Offset,
+    TrackOnly,
+    Folder,
+}
+
+@derive(Copy, Eq)
+pub enum IllegalCharPolicy {
+    Replace,
+    Strip,
+    Ascii,
+}
+
+@derive(Copy, Eq)
+pub enum WhitespacePolicy {
+    Collapse,
+    Underscore,
+    Preserve,
+}
+
+@derive(Copy, Eq)
+pub enum ConflictMode {
+    Skip,
+    Overwrite,
+    TagOnly,
+    Rename,
+}
+
+@derive(Copy, Eq)
+pub enum DedupMode {
+    Smart,
+    FullAlbums,
+}
+
+pub fn parse_disc_mode(raw: str) -> DiscMode {
+    let low: str = std.text.ascii_lower_str(raw.trim())
+    if low == "offset" || low == "101" { .Offset }
+    else if low == "track_only" || low == "track-only" || low == "track" { .TrackOnly }
+    else if low == "folder" || low == "folders" || low == "disc_folder" { .Folder }
+    else { .Prefix }
+}
+
+pub fn disc_mode_name(mode: DiscMode) -> str {
+    match mode {
+        .Prefix => "prefix",
+        .Offset => "offset",
+        .TrackOnly => "track_only",
+        .Folder => "folder",
+    }
+}
+
+pub fn parse_illegal_char_policy(raw: str) -> IllegalCharPolicy {
+    let low: str = std.text.ascii_lower_str(raw.trim())
+    if low == "strip" || low == "remove" { .Strip }
+    else if low == "ascii" { .Ascii }
+    else { .Replace }
+}
+
+pub fn illegal_char_policy_name(policy: IllegalCharPolicy) -> str {
+    match policy {
+        .Replace => "replace",
+        .Strip => "strip",
+        .Ascii => "ascii",
+    }
+}
+
+pub fn parse_whitespace_policy(raw: str) -> WhitespacePolicy {
+    let low: str = std.text.ascii_lower_str(raw.trim())
+    if low == "underscore" || low == "underscores" { .Underscore }
+    else if low == "preserve" || low == "keep" { .Preserve }
+    else { .Collapse }
+}
+
+pub fn whitespace_policy_name(policy: WhitespacePolicy) -> str {
+    match policy {
+        .Collapse => "collapse",
+        .Underscore => "underscore",
+        .Preserve => "preserve",
+    }
+}
+
+pub fn parse_conflict_mode(raw: str) -> ConflictMode {
+    let low: str = std.text.ascii_lower_str(raw.trim())
+    if low == "skip" { .Skip }
+    else if low == "overwrite" || low == "replace" { .Overwrite }
+    else if low == "tag_only" || low == "tag-only" { .TagOnly }
+    else { .Rename }
+}
+
+pub fn conflict_mode_name(mode: ConflictMode) -> str {
+    match mode {
+        .Skip => "skip",
+        .Overwrite => "overwrite",
+        .TagOnly => "tag_only",
+        .Rename => "rename",
+    }
+}
+
+pub fn parse_dedup_mode(raw: str) -> DedupMode {
+    let low: str = std.text.ascii_lower_str(raw.trim())
+    if low == "full_albums" || low == "full-albums" || low == "full" { .FullAlbums }
+    else { .Smart }
+}
+
+pub fn dedup_mode_name(mode: DedupMode) -> str {
+    match mode {
+        .Smart => "smart",
+        .FullAlbums => "full_albums",
+    }
+}
+
+pub struct OrganizerConfig {
+    pub single_template: str
+    pub album_template: str
+    pub folder_template: str
+    pub disc_mode: DiscMode
+    pub track_padding: u64
+    pub illegal_chars: IllegalCharPolicy
+    pub whitespace: WhitespacePolicy
+    pub flat_library: bool
+    pub conflict_mode: ConflictMode
+    pub dedup_mode: DedupMode
+    pub playlist_folder: str
+}
+
+pub fn default_organizer_config() -> OrganizerConfig {
+    OrganizerConfig {
+        single_template: "{artist} - {title}",
+        album_template: "{track} - {title}",
+        folder_template: "Albums/{album_artist}/{album} ({year})",
+        disc_mode: .Prefix,
+        track_padding: 2u64,
+        illegal_chars: .Replace,
+        whitespace: .Collapse,
+        flat_library: false,
+        conflict_mode: .Rename,
+        dedup_mode: .Smart,
+        playlist_folder: "Playlists",
+    }
+}
+
+priv fn clamp_track_padding(raw: i64) -> u64 {
+    if raw < 1i64 { 1u64 }
+    else if raw > 6i64 { 6u64 }
+    else { raw.to_u64() }
+}
+
+pub fn organizer_config_from_settings(settings: antra.config.Settings) -> OrganizerConfig {
+    OrganizerConfig {
+        single_template: settings.library_single_template.clone(),
+        album_template: settings.library_album_template.clone(),
+        folder_template: settings.library_folder_template.clone(),
+        disc_mode: parse_disc_mode(settings.library_disc_mode),
+        track_padding: clamp_track_padding(settings.library_track_padding),
+        illegal_chars: parse_illegal_char_policy(settings.library_illegal_char_mode),
+        whitespace: parse_whitespace_policy(settings.library_whitespace_mode),
+        flat_library: settings.library_flat,
+        conflict_mode: parse_conflict_mode(settings.library_conflict_mode),
+        dedup_mode: parse_dedup_mode(settings.library_dedup_mode),
+        playlist_folder: settings.library_playlist_folder.clone(),
+    }
+}
+
+pub struct OrganizeInput {
+    pub title: str
+    pub artist: str
+    pub album_artist: str
+    pub album: str
+    pub year: str
+    pub track_number: Option<i64>
+    pub disc_number: Option<i64>
+    pub disc_total: Option<i64>
+    pub genre: str
+    pub composer: str
+    pub isrc: str
+    pub track_id: str
+    pub codec: str
+    pub bitrate_kbps: Option<u64>
+    pub quality: str
+    pub ext: str
+    pub is_album: bool
+}
+
+pub fn organize_input_from_tag_data(
+    td: antra.tagger.TagData,
+    codec: str,
+    bitrate_kbps: Option<u64>,
+    quality: str,
+    ext: str,
+    is_album: bool,
+) -> OrganizeInput {
+    let artist: str = if td.artists.len() > 0u64 {
+        let joined: str = td.artists[0u64].clone()
+        for i in 1..td.artists.len() {
+            joined = "${joined}, ${td.artists[i]}"
+        }
+        joined
+    } else {
+        td.album_artist.clone()
+    }
+    let album_artist: str = if td.album_artist.trim().len() > 0u64 {
+        td.album_artist.clone()
+    } else {
+        artist.clone()
+    }
+    OrganizeInput {
+        title: td.title.clone(),
+        artist: artist,
+        album_artist: album_artist,
+        album: td.album.clone(),
+        year: extract_year4(td.date),
+        track_number: td.track_number,
+        disc_number: td.disc_number,
+        disc_total: td.disc_total,
+        genre: td.genre.clone(),
+        composer: td.composer.clone(),
+        isrc: td.isrc.clone(),
+        track_id: td.url.clone(),
+        codec: codec.clone(),
+        bitrate_kbps: bitrate_kbps,
+        quality: quality.clone(),
+        ext: ext.clone(),
+        is_album: is_album,
+    }
+}
+
+priv fn extract_year4(raw: str) -> str {
+    let s: str = raw.trim()
+    if s.len() < 4u64 { return "" }
+    let i: u64 = 0u64
+    while i + 4u64 <= s.len() {
+        if is_ascii_digit(s.byte(i))
+            && is_ascii_digit(s.byte(i + 1u64))
+            && is_ascii_digit(s.byte(i + 2u64))
+            && is_ascii_digit(s.byte(i + 3u64)) {
+            return s[i..i + 4u64].clone()
+        }
+        i = i + 1u64
+    }
+    ""
+}
+
+priv fn is_illegal_path_byte(b: u8) -> bool {
+    b < 32u8
+        || b == 127u8
+        || b == 60u8  // <
+        || b == 62u8  // >
+        || b == 58u8  // :
+        || b == 34u8  // "
+        || b == 47u8  // /
+        || b == 92u8  // \
+        || b == 124u8 // |
+        || b == 63u8  // ?
+        || b == 42u8  // *
+}
+
+priv fn push_ascii_translit(mut out: Vec<u8>, b0: u8, b1: u8, b2: u8, len: u64) -> bool {
+    if len == 2u64 && b0 == 0xc2u8 && b1 == 0xa0u8 {
+        out.push(32u8)
+        return true
+    }
+    if len == 3u64 && b0 == 0xe2u8 && b1 == 0x80u8 {
+        if b2 == 0x93u8 || b2 == 0x94u8 {
+            out.push(45u8)
+            return true
+        }
+        if b2 == 0x98u8 || b2 == 0x99u8 {
+            out.push(39u8)
+            return true
+        }
+        if b2 == 0x9cu8 || b2 == 0x9du8 {
+            out.push(34u8)
+            return true
+        }
+        if b2 == 0xa6u8 {
+            out.push(46u8)
+            out.push(46u8)
+            out.push(46u8)
+            return true
+        }
+    }
+    false
+}
+
+priv fn utf8_seq_len(b: u8) -> u64 {
+    if b < 0x80u8 { 1u64 }
+    else if (b & 0xe0u8) == 0xc0u8 { 2u64 }
+    else if (b & 0xf0u8) == 0xe0u8 { 3u64 }
+    else if (b & 0xf8u8) == 0xf0u8 { 4u64 }
+    else { 1u64 }
+}
+
+priv fn utf8_truncate_bytes(raw: str, max_bytes: u64) -> str {
+    if raw.len() <= max_bytes { return raw.clone() }
+    let end: u64 = max_bytes
+    while end > 0u64 && (raw.byte(end) & 0xc0u8) == 0x80u8 {
+        end = end - 1u64
+    }
+    raw[0u64..end].clone()
+}
+
+priv fn is_windows_reserved(stem: str) -> bool {
+    let base: str = stem.clone()
+    let dot: u64 = 0u64
+    while dot < base.len() && base.byte(dot) != 46u8 {
+        dot = dot + 1u64
+    }
+    let up: str = std.text.ascii_upper_str(base[0u64..dot].trim())
+    if up == "CON" || up == "PRN" || up == "AUX" || up == "NUL" {
+        return true
+    }
+    if up.len() == 4u64 && (up.starts_with("COM") || up.starts_with("LPT")) {
+        let d: u8 = up.byte(3u64)
+        return d >= 49u8 && d <= 57u8
+    }
+    false
+}
+
+priv fn apply_whitespace_policy(raw: str, policy: WhitespacePolicy) -> str {
+    let out: Vec<u8> = Vec.new<u8>()
+    let in_ws: bool = false
+    for i in 0..raw.len() {
+        let b: u8 = raw.byte(i)
+        let ws: bool = b == 32u8 || b == 9u8 || b == 10u8 || b == 13u8
+        if ws {
+            match policy {
+                .Collapse => {
+                    if !in_ws && out.len() > 0u64 {
+                        out.push(32u8)
+                    }
+                    in_ws = true
+                },
+                .Underscore => {
+                    if !in_ws && out.len() > 0u64 {
+                        out.push(95u8)
+                    }
+                    in_ws = true
+                },
+                .Preserve => {
+                    out.push(32u8)
+                },
+            }
+        } else {
+            out.push(b)
+            in_ws = false
+        }
+    }
+    let text: str = try {
+        std.text.from_utf8_slice(out.view_of())?
+    } catch {
+        std.Malformed => std.text.from_utf8_lossy(out.view_of()),
+    }
+    let trimmed: str = text.trim()
+    if policy == .Underscore {
+        let start: u64 = 0u64
+        let end: u64 = trimmed.len()
+        while start < end && trimmed.byte(start) == 95u8 { start = start + 1u64 }
+        while end > start && trimmed.byte(end - 1u64) == 95u8 { end = end - 1u64 }
+        return trimmed[start..end].clone()
+    }
+    trimmed
+}
+
+pub fn sanitize_segment(raw: str, illegal: IllegalCharPolicy, whitespace: WhitespacePolicy) -> str {
+    let out: Vec<u8> = Vec.new<u8>()
+    let i: u64 = 0u64
+    while i < raw.len() {
+        let b: u8 = raw.byte(i)
+        if b < 128u8 {
+            if is_illegal_path_byte(b) {
+                match illegal {
+                    .Replace => out.push(95u8),
+                    .Strip => (),
+                    .Ascii => {
+                        if b >= 32u8 && b != 127u8 { out.push(95u8) }
+                    },
+                }
+            } else {
+                out.push(b)
+            }
+            i = i + 1u64
+        } else {
+            let slen: u64 = utf8_seq_len(b)
+            if i + slen > raw.len() { break }
+            match illegal {
+                .Ascii => {
+                    let b1: u8 = if slen >= 2u64 { raw.byte(i + 1u64) } else { 0u8 }
+                    let b2: u8 = if slen >= 3u64 { raw.byte(i + 2u64) } else { 0u8 }
+                    let _ = push_ascii_translit(mut out, b, b1, b2, slen)
+                },
+                _ => {
+                    for j in 0..slen {
+                        out.push(raw.byte(i + j))
+                    }
+                },
+            }
+            i = i + slen
+        }
+    }
+    let decoded: str = try {
+        std.text.from_utf8_slice(out.view_of())?
+    } catch {
+        std.Malformed => std.text.from_utf8_lossy(out.view_of()),
+    }
+    let spaced: str = apply_whitespace_policy(decoded, whitespace)
+    let end: u64 = spaced.len()
+    while end > 0u64 && (spaced.byte(end - 1u64) == 46u8 || spaced.byte(end - 1u64) == 32u8) {
+        end = end - 1u64
+    }
+    let cleaned: str = spaced[0u64..end].trim().clone()
+    if cleaned == "." || cleaned == ".." {
+        return ""
+    }
+    let collapsed_dots: str = ""
+    let k: u64 = 0u64
+    while k < cleaned.len() {
+        if k + 1u64 < cleaned.len() && cleaned.byte(k) == 46u8 && cleaned.byte(k + 1u64) == 46u8 {
+            while k < cleaned.len() && cleaned.byte(k) == 46u8 {
+                k = k + 1u64
+            }
+            collapsed_dots = "${collapsed_dots}_"
+        } else {
+            let slen: u64 = utf8_seq_len(cleaned.byte(k))
+            let seg_end: u64 = if k + slen <= cleaned.len() { k + slen } else { cleaned.len() }
+            collapsed_dots = "${collapsed_dots}${cleaned[k..seg_end]}"
+            k = seg_end
+        }
+    }
+    let truncated: str = utf8_truncate_bytes(collapsed_dots, MAX_SEGMENT_BYTES)
+    if is_windows_reserved(truncated) {
+        return "${truncated}_"
+    }
+    truncated
+}
+
+priv fn pad_track_number(num: u64, width: u64) -> str {
+    let digits: str = std.text.show(num)
+    if digits.len() >= width { return digits }
+    let out: str = ""
+    let need: u64 = width - digits.len()
+    for _i in 0..need {
+        out = "${out}0"
+    }
+    "${out}${digits}"
+}
+
+priv fn is_multidisc(input: OrganizeInput) -> bool {
+    let total: i64 = input.disc_total ?? 0i64
+    let disc: i64 = input.disc_number ?? 0i64
+    total > 1i64 || disc > 1i64
+}
+
+priv fn template_has_token(template: str, wanted: str) -> bool {
+    let needle: str = "{${wanted}}"
+    std.text.ascii_lower_str(template).contains(needle)
+}
+
+priv fn format_track_token(input: OrganizeInput, cfg: OrganizerConfig, has_disc_token: bool) -> str {
+    let tnum: i64 = input.track_number ?? 0i64
+    if tnum <= 0i64 { return "" }
+    let disc: i64 = input.disc_number ?? 0i64
+    let multi: bool = is_multidisc(input)
+    let width: u64 = if cfg.track_padding < 1u64 { 1u64 } else if cfg.track_padding > 6u64 { 6u64 } else { cfg.track_padding }
+    match cfg.disc_mode {
+        .Offset => {
+            if multi && disc > 0i64 && disc <= 9999i64 && tnum <= 99i64 {
+                let offset_num: u64 = (disc.to_u64() * 100u64) + tnum.to_u64()
+                return std.text.show(offset_num)
+            }
+            pad_track_number(tnum.to_u64(), width)
+        },
+        .Prefix => {
+            let padded: str = pad_track_number(tnum.to_u64(), width)
+            if multi && disc > 0i64 && !has_disc_token {
+                "${std.text.show(disc.to_u64())}-${padded}"
+            } else {
+                padded
+            }
+        },
+        .TrackOnly => pad_track_number(tnum.to_u64(), width),
+        .Folder => pad_track_number(tnum.to_u64(), width),
+    }
+}
+
+priv fn resolve_token_value(
+    name: str,
+    input: OrganizeInput,
+    cfg: OrganizerConfig,
+    has_disc_token: bool,
+) -> Option<str> {
+    let key: str = std.text.ascii_lower_str(name)
+    if key == "title" {
+        let v: str = input.title.trim()
+        return .Some(if v.len() > 0u64 { v } else { "Unknown Title" })
+    }
+    if key == "artist" {
+        let v: str = input.artist.trim()
+        return .Some(if v.len() > 0u64 { v } else { "Unknown Artist" })
+    }
+    if key == "album_artist" {
+        let aa: str = input.album_artist.trim()
+        if aa.len() > 0u64 { return .Some(aa) }
+        let a: str = input.artist.trim()
+        return .Some(if a.len() > 0u64 { a } else { "Unknown Artist" })
+    }
+    if key == "album" {
+        let v: str = input.album.trim()
+        if v.len() > 0u64 { return .Some(v) }
+        return .Some(if input.is_album { "Unknown Album" } else { "" })
+    }
+    if key == "year" {
+        return .Some(extract_year4(input.year))
+    }
+    if key == "track" {
+        return .Some(format_track_token(input, cfg, has_disc_token))
+    }
+    if key == "disc" {
+        let d: i64 = input.disc_number ?? 0i64
+        return .Some(if d > 0i64 { std.text.show(d.to_u64()) } else { "" })
+    }
+    if key == "genre" {
+        return .Some(input.genre.trim())
+    }
+    if key == "composer" {
+        return .Some(input.composer.trim())
+    }
+    if key == "isrc" {
+        return .Some(std.text.ascii_upper_str(input.isrc.trim()))
+    }
+    if key == "codec" {
+        return .Some(std.text.ascii_lower_str(input.codec.trim()))
+    }
+    if key == "bitrate" {
+        match input.bitrate_kbps {
+            .Some(br) => {
+                if br > 0u64 { return .Some("${std.text.show(br)}kbps") }
+                return .Some("")
+            },
+            .None => return .Some(""),
+        }
+    }
+    if key == "quality" {
+        return .Some(input.quality.trim())
+    }
+    .None
+}
+
+priv fn cleanup_empty_wrappers(raw: str) -> str {
+    let cur: str = raw.clone()
+    let changed: bool = true
+    while changed {
+        changed = false
+        let next: str = ""
+        let i: u64 = 0u64
+        while i < cur.len() {
+            if i + 1u64 < cur.len() && cur.byte(i) == 40u8 && cur.byte(i + 1u64) == 41u8 {
+                i = i + 2u64
+                changed = true
+            } else if i + 1u64 < cur.len() && cur.byte(i) == 91u8 && cur.byte(i + 1u64) == 93u8 {
+                i = i + 2u64
+                changed = true
+            } else {
+                let slen: u64 = utf8_seq_len(cur.byte(i))
+                let end: u64 = if i + slen <= cur.len() { i + slen } else { cur.len() }
+                next = "${next}${cur[i..end]}"
+                i = end
+            }
+        }
+        cur = next
+    }
+    let trimmed: str = cur.trim()
+    while trimmed.starts_with("-") || trimmed.starts_with("_") {
+        let rest: str = trimmed[1u64..trimmed.len()].trim()
+        if rest.len() == 0u64 { break }
+        if trimmed.starts_with("_") && !trimmed.starts_with("_-") && !trimmed.starts_with("__") {
+            break
+        }
+        trimmed = rest
+    }
+    while trimmed.ends_with("-") || trimmed.ends_with(" -") {
+        trimmed = trimmed[0u64..trimmed.len() - 1u64].trim()
+    }
+    trimmed
+}
+
+pub fn render_template_segment(template: str, input: OrganizeInput, cfg: OrganizerConfig) -> str {
+    let has_disc_token: bool = template_has_token(template, "disc")
+    let out: str = ""
+    let i: u64 = 0u64
+    while i < template.len() {
+        let b: u8 = template.byte(i)
+        if b == 123u8 { // '{'
+            let close: Option<u64> = for j in (i + 1u64)..template.len() {
+                if template.byte(j) == 125u8 { break .Some(j) }
+                if template.byte(j) == 123u8 { break .None }
+            } else {
+                .None
+            }
+            match close {
+                .Some(end_idx) => {
+                    let name: str = template[i + 1u64..end_idx].clone()
+                    match resolve_token_value(name, input, cfg, has_disc_token) {
+                        .Some(val) => {
+                            let safe_val: str = sanitize_segment(val, cfg.illegal_chars, cfg.whitespace)
+                            out = "${out}${safe_val}"
+                        },
+                        .None => {
+                            out = "${out}${template[i..end_idx + 1u64]}"
+                        },
+                    }
+                    i = end_idx + 1u64
+                },
+                .None => {
+                    out = "${out}{"
+                    i = i + 1u64
+                },
+            }
+        } else {
+            let slen: u64 = utf8_seq_len(b)
+            let end: u64 = if i + slen <= template.len() { i + slen } else { template.len() }
+            out = "${out}${template[i..end]}"
+            i = end
+        }
+    }
+    let tidied: str = cleanup_empty_wrappers(out)
+    sanitize_segment(tidied, cfg.illegal_chars, cfg.whitespace)
+}
+
+priv fn validate_template_path_safety(template: str) fails { antra.errors.AppError } {
+    if template.trim().starts_with("/") {
+        fail antra.errors.unsafe_request("template must be relative to the library root")
+    }
+    for i in 0..template.len() {
+        let b: u8 = template.byte(i)
+        if b < 32u8 || b == 127u8 {
+            fail antra.errors.unsafe_request("template contains control characters")
+        }
+        if b == 92u8 {
+            fail antra.errors.unsafe_request("template must use forward slashes")
+        }
+    }
+    if has_parent_segment(template) {
+        fail antra.errors.unsafe_request("template must not contain .. segments")
+    }
+}
+
+priv fn normalize_audio_ext(raw: str) -> str {
+    let trimmed: str = std.text.ascii_lower_str(raw.trim())
+    if trimmed.len() == 0u64 { return ".flac" }
+    let with_dot: str = if trimmed.starts_with(".") { trimmed } else { ".${trimmed}" }
+    sanitize_segment(with_dot, .Strip, .Collapse)
+}
+
+pub fn render_relative_path(
+    cfg: OrganizerConfig,
+    input: OrganizeInput,
+) -> (str, str) fails { antra.errors.AppError } {
+    validate_template_path_safety(cfg.folder_template)?
+    validate_template_path_safety(cfg.single_template)?
+    validate_template_path_safety(cfg.album_template)?
+    let ext: str = normalize_audio_ext(input.ext)
+    let file_tpl: str = if input.is_album { cfg.album_template } else { cfg.single_template }
+    let parts: Vec<str> = Vec.new<str>()
+    if !cfg.flat_library && input.is_album {
+        for seg in cfg.folder_template.split("/") {
+            let trimmed: str = seg.trim()
+            if trimmed.len() == 0u64 || trimmed == "." { continue }
+            let rendered: str = render_template_segment(trimmed, input, cfg)
+            if rendered.len() > 0u64 && rendered != "." && rendered != ".." {
+                parts.push(rendered)
+            }
+        }
+        if cfg.disc_mode == .Folder && is_multidisc(input) {
+            let d: i64 = input.disc_number ?? 0i64
+            if d > 0i64 {
+                let disc_seg: str = sanitize_segment("Disc ${std.text.show(d.to_u64())}", cfg.illegal_chars, cfg.whitespace)
+                if disc_seg.len() > 0u64 {
+                    parts.push(disc_seg)
+                }
+            }
+        }
+    }
+    let file_segs: Vec<str> = Vec.new<str>()
+    for seg in file_tpl.split("/") {
+        let trimmed: str = seg.trim()
+        if trimmed.len() == 0u64 || trimmed == "." { continue }
+        file_segs.push(trimmed)
+    }
+    if file_segs.len() == 0u64 {
+        let fallback_stem: str = sanitize_segment(
+            if input.title.trim().len() > 0u64 { input.title.trim() } else { "track" },
+            cfg.illegal_chars,
+            cfg.whitespace,
+        )
+        let leaf: str = if fallback_stem.len() > 0u64 { "${fallback_stem}${ext}" } else { "track${ext}" }
+        let dir: str = join_rel_parts(parts)
+        return (dir, leaf)
+    }
+    if !cfg.flat_library && file_segs.len() > 1u64 {
+        for i in 0..(file_segs.len() - 1u64) {
+            let rendered: str = render_template_segment(file_segs[i], input, cfg)
+            if rendered.len() > 0u64 && rendered != "." && rendered != ".." {
+                parts.push(rendered)
+            }
+        }
+    }
+    let leaf_tpl: str = file_segs[file_segs.len() - 1u64]
+    let stem: str = render_template_segment(leaf_tpl, input, cfg)
+    let safe_stem: str = if stem.len() > 0u64 { stem } else { "track" }
+    let leaf: str = "${safe_stem}${ext}"
+    (join_rel_parts(parts), leaf)
+}
+
+priv fn join_rel_parts(parts: Vec<str>) -> str {
+    let out: str = ""
+    for p in parts {
+        if out.len() == 0u64 { out = p.clone() }
+        else { out = "${out}/${p}" }
+    }
+    out
+}
+
+pub struct OrganizePlan {
+    pub relative_dir: str
+    pub relative_path: str
+    pub absolute_path: str
+    pub filename: str
+    pub action: str
+    pub conflict_reason: str
+}
+
+priv fn resolve_confined_dest(root_resolved: str, rel_dir: str, filename: str) -> str needs { std.sys.Fs } fails { antra.errors.AppError } {
+    if rel_dir.len() > 0u64 {
+        validate_path_text(rel_dir, "destination directory")?
+    }
+    validate_path_text(filename, "destination filename")?
+    let cur: str = root_resolved.clone()
+    if rel_dir.len() > 0u64 {
+        for seg in rel_dir.split("/") {
+            if seg.len() == 0u64 || seg == "." { continue }
+            if seg == ".." {
+                fail antra.errors.unsafe_request("destination path must not contain .. segments")
+            }
+            let next: str = std.path.join(cur, seg)
+            if !is_within_root(next, root_resolved) {
+                fail antra.errors.unsafe_request("destination path must stay inside the library root")
+            }
+            let st_opt: Option<std.sys.FileKind> = try {
+                .Some(std.sys.Fs.lstat(next)?.kind)
+            } catch {
+                std.sys.IoError { .. } => .None,
+            }
+            match st_opt {
+                .Some(kind) => {
+                    if kind == .Symlink {
+                        let resolved_link: str = try {
+                            std.sys.Fs.resolve(next)?
+                        } catch {
+                            std.sys.IoError { .. } => fail antra.errors.unsafe_request("destination symlink cannot be resolved inside library root"),
+                        }
+                        if !is_within_root(resolved_link, root_resolved) {
+                            fail antra.errors.unsafe_request("destination symlink escapes library root")
+                        }
+                        fail antra.errors.unsafe_request("refusing to organize through symlink directory")
+                    }
+                    if kind != .Dir {
+                        fail antra.errors.bad_request("destination parent path is not a directory")
+                    }
+                },
+                .None => (),
+            }
+            cur = next
+        }
+    }
+    let full: str = std.path.join(cur, filename)
+    if !is_within_root(full, root_resolved) || full == root_resolved {
+        fail antra.errors.unsafe_request("destination path must stay inside the library root")
+    }
+    let leaf_opt: Option<std.sys.FileKind> = try {
+        .Some(std.sys.Fs.lstat(full)?.kind)
+    } catch {
+        std.sys.IoError { .. } => .None,
+    }
+    match leaf_opt {
+        .Some(kind) => {
+            if kind == .Symlink {
+                fail antra.errors.unsafe_request("refusing to overwrite symlink destination")
+            }
+        },
+        .None => (),
+    }
+    full
+}
+
+priv fn path_exists_lstat(path: str) -> bool needs { std.sys.Fs } {
+    try {
+        let _ = std.sys.Fs.lstat(path)?
+        true
+    } catch {
+        std.sys.IoError { .. } => false,
+    }
+}
+
+pub fn plan_organized_path(
+    root_resolved: str,
+    cfg: OrganizerConfig,
+    input: OrganizeInput,
+) -> OrganizePlan needs { std.sys.Fs } fails { antra.errors.AppError } {
+    let (rel_dir, filename): (str, str) = render_relative_path(cfg, input)?
+    let abs_path: str = resolve_confined_dest(root_resolved, rel_dir, filename)?
+    let rel_path: str = if rel_dir.len() > 0u64 { "${rel_dir}/${filename}" } else { filename.clone() }
+    if !path_exists_lstat(abs_path) {
+        return OrganizePlan {
+            relative_dir: rel_dir,
+            relative_path: rel_path,
+            absolute_path: abs_path,
+            filename: filename,
+            action: "write",
+            conflict_reason: "",
+        }
+    }
+    match cfg.conflict_mode {
+        .Skip => OrganizePlan {
+            relative_dir: rel_dir,
+            relative_path: rel_path,
+            absolute_path: abs_path,
+            filename: filename,
+            action: "skip",
+            conflict_reason: "destination already exists",
+        },
+        .Overwrite => OrganizePlan {
+            relative_dir: rel_dir,
+            relative_path: rel_path,
+            absolute_path: abs_path,
+            filename: filename,
+            action: "overwrite",
+            conflict_reason: "destination exists; will overwrite",
+        },
+        .TagOnly => OrganizePlan {
+            relative_dir: rel_dir,
+            relative_path: rel_path,
+            absolute_path: abs_path,
+            filename: filename,
+            action: "tag_only",
+            conflict_reason: "destination exists; will update tags only",
+        },
+        .Rename => {
+            let stem: str = path_stem(filename)
+            let ext: str = lower_ext(filename)
+            let counter: u64 = 2u64
+            while counter < 10000u64 {
+                let next_name: str = "${stem} (${std.text.show(counter)})${ext}"
+                let next_abs: str = resolve_confined_dest(root_resolved, rel_dir, next_name)?
+                if !path_exists_lstat(next_abs) {
+                    let next_rel: str = if rel_dir.len() > 0u64 { "${rel_dir}/${next_name}" } else { next_name.clone() }
+                    return OrganizePlan {
+                        relative_dir: rel_dir,
+                        relative_path: next_rel,
+                        absolute_path: next_abs,
+                        filename: next_name,
+                        action: "rename",
+                        conflict_reason: "destination exists; renamed to avoid collision",
+                    }
+                }
+                counter = counter + 1u64
+            }
+            fail antra.errors.bad_request("too many colliding filenames at destination")
+        },
+    }
+}
+
+// ── Atomic confined IO helpers for index, state & manifests ─────────────────
+
+priv fn relative_to_root(path: str, root_resolved: str) -> str {
+    if !is_within_root(path, root_resolved) { return path.clone() }
+    if path == root_resolved { return "" }
+    let prefix_len: u64 = if root_resolved.ends_with("/") { root_resolved.len() } else { root_resolved.len() + 1u64 }
+    if prefix_len >= path.len() { return "" }
+    path[prefix_len..path.len()].clone()
+}
+
+priv fn read_regular_confined_bounded(path: str, root_resolved: str, max_bytes: u64) -> Option<std.bytes.Bytes> needs { std.sys.Fs } {
+    let target: str = match confined_target_path(path, root_resolved) {
+        .Some(p) => p,
+        .None => return .None,
+    }
+    let fd: std.os.Fd = try {
+        std.sys.Fs.open(target, std.sys.OpenHow.ReadNonBlockNoFollow)?
+    } catch {
+        std.sys.IoError { .. } => return .None,
+    }
+    let st: std.sys.Stat = try {
+        std.sys.Fs.stat_fd(fd)?
+    } catch {
+        std.sys.IoError { .. } => {
+            std.sys.Fs.close_quiet(move fd)
+            return .None
+        },
+    }
+    if st.kind != .File || st.len > max_bytes {
+        std.sys.Fs.close_quiet(move fd)
+        return .None
+    }
+    let buf: std.bytes.Bytes = std.bytes.Bytes.with_capacity(st.len)
+    let got: u64 = 0u64
+    while got < st.len {
+        let n: u64 = try {
+            std.sys.Fs.read_at(fd, got, st.len - got, mut buf)?
+        } catch {
+            std.sys.IoError { .. } => {
+                std.sys.Fs.close_quiet(move fd)
+                return .None
+            },
+        }
+        if n == 0u64 || n > st.len - got {
+            std.sys.Fs.close_quiet(move fd)
+            return .None
+        }
+        got = got + n
+    }
+    std.sys.Fs.close_quiet(move fd)
+    .Some(buf)
+}
+
+priv fn write_atomic_confined(path: str, root_resolved: str, data: [u8]) -> bool needs { std.sys.Fs } {
+    let target: str = match confined_target_path(path, root_resolved) {
+        .Some(p) => p,
+        .None => return false,
+    }
+    let existing: Option<std.sys.FileKind> = try {
+        .Some(std.sys.Fs.lstat(target)?.kind)
+    } catch {
+        std.sys.IoError { .. } => .None,
+    }
+    match existing {
+        .Some(kind) => {
+            if kind != .File { return false }
+        },
+        .None => (),
+    }
+    let parent: str = try { std.path.parent(target)? } catch { std.NotFound => return false }
+    let seed = std.sys.Fs.temp_seed(parent)
+    let tmp: str = std.path.join(parent, ".antra-tmp-${std.text.show(seed.0)}-${std.text.show(seed.1)}")
+    let fd: std.os.Fd = try {
+        std.sys.Fs.open(tmp, .CreateNew)?
+    } catch {
+        std.sys.IoError { .. } => return false,
+    }
+    let wrote: bool = try {
+        std.sys.Fs.write_all(fd, data)?
+        true
+    } catch {
+        std.sys.IoError { .. } => false,
+    }
+    std.sys.Fs.close_quiet(move fd)
+    if !wrote {
+        let _removed: bool = try {
+            std.sys.Fs.remove(tmp)?
+            true
+        } catch {
+            std.sys.IoError { .. } => false,
+        }
+        return false
+    }
+    let moved: bool = try {
+        std.sys.Fs.rename(tmp, target)?
+        true
+    } catch {
+        std.sys.IoError { .. } => false,
+    }
+    if !moved {
+        let _removed: bool = try {
+            std.sys.Fs.remove(tmp)?
+            true
+        } catch {
+            std.sys.IoError { .. } => false,
+        }
+        return false
+    }
+    true
+}
+
+// ── Persistent identity index (.antra_index.json) ───────────────────────────
+
+pub struct TrackIdentityQuery {
+    pub isrc: str
+    pub track_id: str
+    pub title: str
+    pub artist: str
+    pub album: str
+}
+
+pub struct IdentityRecord {
+    pub path: str
+    pub isrc: str
+    pub track_id: str
+    pub title: str
+    pub artist: str
+    pub album: str
+    pub quality_rank: i32
+    pub size_bytes: u64
+}
+
+pub struct IdentityIndex {
+    pub version: u64
+    pub entries: Vec<IdentityRecord>
+}
+
+pub fn empty_identity_index() -> IdentityIndex {
+    IdentityIndex { version: 1u64, entries: Vec.new<IdentityRecord>() }
+}
+
+priv fn cmp_identity_record(a: IdentityRecord, b: IdentityRecord) -> std.Ordering {
+    cmp_lower_then_exact(a.path, b.path)
+}
+
+priv fn record_from_track_entry(track: TrackEntry, full_path: str, root_resolved: str) -> IdentityRecord {
+    let isrc: str = ""
+    let tid: str = ""
+    let album: str = ""
+    for k in track.identity_keys {
+        if k.starts_with("isrc:") && isrc.len() == 0u64 {
+            isrc = k[5u64..k.len()].clone()
+        } else if k.starts_with("spotify:") && tid.len() == 0u64 {
+            tid = k[8u64..k.len()].clone()
+        } else if k.starts_with("title_artist_album:") && album.len() == 0u64 {
+            let last_colon: u64 = k.len()
+            while last_colon > 0u64 && k.byte(last_colon - 1u64) != 58u8 {
+                last_colon = last_colon - 1u64
+            }
+            if last_colon > 0u64 && last_colon < k.len() {
+                album = k[last_colon..k.len()].clone()
+            }
+        }
+    }
+    IdentityRecord {
+        path: relative_to_root(full_path, root_resolved),
+        isrc: isrc,
+        track_id: tid,
+        title: track.title.clone(),
+        artist: track.artist.clone(),
+        album: album,
+        quality_rank: track.quality_rank,
+        size_bytes: 0u64,
+    }
+}
+
+pub fn index_track_keys(q: TrackIdentityQuery) -> Vec<str> {
+    let keys: Vec<str> = Vec.new<str>()
+    let clean_isrc: str = std.text.ascii_lower_str(q.isrc.trim())
+    if clean_isrc.len() > 0u64 {
+        push_unique_str(mut keys, "isrc:${clean_isrc}")
+    }
+    let clean_id: str = q.track_id.trim()
+    if clean_id.len() > 0u64 {
+        push_unique_str(mut keys, "track_id:${clean_id}")
+    }
+    let tk: str = normalize_key(q.title)
+    let ak: str = normalize_key(q.artist)
+    if tk.len() > 0u64 && ak.len() > 0u64 {
+        push_unique_str(mut keys, "title_artist:${tk}:${ak}")
+    }
+    keys
+}
+
+priv fn record_matches_key(rec: IdentityRecord, key: str) -> bool {
+    if key.starts_with("isrc:") {
+        let want: str = key[5u64..key.len()].clone()
+        return std.text.ascii_lower_str(rec.isrc.trim()) == want && want.len() > 0u64
+    }
+    if key.starts_with("track_id:") {
+        let want: str = key[9u64..key.len()].clone()
+        return rec.track_id.trim() == want && want.len() > 0u64
+    }
+    if key.starts_with("title_artist:") {
+        let tk: str = normalize_key(rec.title)
+        let ak: str = normalize_key(rec.artist)
+        return tk.len() > 0u64 && ak.len() > 0u64 && "title_artist:${tk}:${ak}" == key
+    }
+    false
+}
+
+pub fn index_lookup(idx: IdentityIndex, q: TrackIdentityQuery) -> Option<IdentityRecord> {
+    let keys: Vec<str> = index_track_keys(q)
+    for k in keys {
+        for rec in idx.entries {
+            if record_matches_key(rec, k) {
+                return .Some(rec.clone())
+            }
+        }
+    }
+    .None
+}
+
+pub fn index_has_duplicate(idx: IdentityIndex, q: TrackIdentityQuery, dedup_mode: DedupMode) -> bool {
+    let keys: Vec<str> = index_track_keys(q)
+    if keys.len() == 0u64 { return false }
+    let want_album: str = normalize_key(q.album)
+    for k in keys {
+        for rec in idx.entries {
+            if record_matches_key(rec, k) {
+                match dedup_mode {
+                    .Smart => return true,
+                    .FullAlbums => {
+                        let rec_album: str = normalize_key(rec.album)
+                        if want_album.len() > 0u64 && rec_album.len() > 0u64 && rec_album == want_album {
+                            return true
+                        }
+                        if want_album.len() == 0u64 && rec_album.len() == 0u64 {
+                            return true
+                        }
+                    },
+                }
+            }
+        }
+    }
+    false
+}
+
+pub fn index_upsert(mut idx: IdentityIndex, rec: IdentityRecord) {
+    let found: Option<u64> = for i in 0..idx.entries.len() {
+        if idx.entries[i].path == rec.path { break .Some(i) }
+    } else {
+        .None
+    }
+    match found {
+        .Some(pos) => idx.entries[pos] = rec.clone(),
+        .None => idx.entries.push(rec.clone()),
+    }
+    idx.entries.sort_by(cmp_identity_record)
+}
+
+pub fn index_remove_path(mut idx: IdentityIndex, rel_path: str) -> bool {
+    let next: Vec<IdentityRecord> = Vec.new<IdentityRecord>()
+    let removed: bool = false
+    for rec in idx.entries {
+        if rec.path == rel_path {
+            removed = true
+        } else {
+            next.push(rec.clone())
+        }
+    }
+    idx.entries = next
+    removed
+}
+
+pub fn index_rebuild(root_resolved: str) -> IdentityIndex needs { std.sys.Fs } {
+    let tracks: Vec<TrackEntry> = Vec.new<TrackEntry>()
+    collect_track_entries(root_resolved, mut tracks)
+    let idx: IdentityIndex = empty_identity_index()
+    for track in tracks {
+        let tags: TagFields = read_tag_fields(track.path)
+        let size: u64 = measure_file_bytes(track.path)
+        let rec: IdentityRecord = IdentityRecord {
+            path: relative_to_root(track.path, root_resolved),
+            isrc: (tags.isrc ?? "").clone(),
+            track_id: (tags.spotify_id ?? "").clone(),
+            title: track.title.clone(),
+            artist: track.artist.clone(),
+            album: (tags.album ?? albums_fallback_pair(track.path).1).clone(),
+            quality_rank: track.quality_rank,
+            size_bytes: size,
+        }
+        idx.entries.push(rec)
+    }
+    idx.entries.sort_by(cmp_identity_record)
+    idx
+}
+
+pub fn index_encode(idx: IdentityIndex) -> str {
+    let arr: buf<std.json.Value> = antra.jsonutil.arr()
+    for rec in idx.entries {
+        let o: std.json.ObjectBuilder = antra.jsonutil.obj()
+        antra.jsonutil.put_str(mut o, "path", rec.path)
+        antra.jsonutil.put_str(mut o, "isrc", rec.isrc)
+        antra.jsonutil.put_str(mut o, "track_id", rec.track_id)
+        antra.jsonutil.put_str(mut o, "title", rec.title)
+        antra.jsonutil.put_str(mut o, "artist", rec.artist)
+        antra.jsonutil.put_str(mut o, "album", rec.album)
+        antra.jsonutil.put_i64(mut o, "quality_rank", rec.quality_rank.to_i64())
+        antra.jsonutil.put_u64(mut o, "size_bytes", rec.size_bytes)
+        antra.jsonutil.push_value(mut arr, antra.jsonutil.finish(move o))
+    }
+    let root: std.json.ObjectBuilder = antra.jsonutil.obj()
+    antra.jsonutil.put_u64(mut root, "version", idx.version)
+    antra.jsonutil.put_value(mut root, "entries", antra.jsonutil.list(move arr))
+    antra.jsonutil.encode(antra.jsonutil.finish(move root))
+}
+
+priv fn json_field_opt(obj: std.json.Value, key: str) -> Option<std.json.Value> {
+    try {
+        .Some(obj.get(key)?)
+    } catch {
+        std.NotFound => .None,
+    }
+}
+
+priv fn json_field_str(obj: std.json.Value, key: str) -> str {
+    match json_field_opt(obj, key) {
+        .Some(v) => (v.as_str() ?? "").clone(),
+        .None => "",
+    }
+}
+
+priv fn json_field_u64(obj: std.json.Value, key: str) -> u64 {
+    match json_field_opt(obj, key) {
+        .Some(v) => {
+            let n: i64 = v.as_i64() ?? 0i64
+            if n > 0i64 { n.to_u64() } else { 0u64 }
+        },
+        .None => 0u64,
+    }
+}
+
+pub fn index_decode(raw: str) -> Result<IdentityIndex, str> {
+    let parsed: std.json.Value = try {
+        std.json.Value.parse(raw)?
+    } catch {
+        _ => return .Err { error: "invalid identity index JSON" },
+    }
+    let version: u64 = json_field_u64(parsed, "version")
+    if version == 0u64 { version = 1u64 }
+    let entries: Vec<IdentityRecord> = Vec.new<IdentityRecord>()
+    match json_field_opt(parsed, "entries") {
+        .Some(list_val) => match list_val {
+            .List { items } => {
+                for i in 0..std.buf.len(items) {
+                    let item: std.json.Value = items[i]
+                    let path: str = json_field_str(item, "path")
+                    if path.len() == 0u64 || has_parent_segment(path) || path.starts_with("/") {
+                        continue
+                    }
+                    let qr: i64 = match json_field_opt(item, "quality_rank") {
+                        .Some(v) => v.as_i64() ?? 0i64,
+                        .None => 0i64,
+                    }
+                    entries.push(IdentityRecord {
+                        path: path,
+                        isrc: json_field_str(item, "isrc"),
+                        track_id: json_field_str(item, "track_id"),
+                        title: json_field_str(item, "title"),
+                        artist: json_field_str(item, "artist"),
+                        album: json_field_str(item, "album"),
+                        quality_rank: if qr > 100i64 { 100i32 } else if qr < -100i64 { -100i32 } else { qr.to_i32() },
+                        size_bytes: json_field_u64(item, "size_bytes"),
+                    })
+                }
+            },
+            _ => return .Err { error: "identity index entries must be a list" },
+        },
+        .None => return .Err { error: "identity index missing entries" },
+    }
+    entries.sort_by(cmp_identity_record)
+    .Ok { value: IdentityIndex { version: version, entries: entries } }
+}
+
+pub fn load_identity_index(root_resolved: str) -> IdentityIndex needs { std.sys.Fs } {
+    let path: str = std.path.join(root_resolved, INDEX_FILENAME)
+    let bytes: std.bytes.Bytes = match read_regular_confined_bounded(path, root_resolved, MAX_INDEX_BYTES) {
+        .Some(b) => b,
+        .None => return empty_identity_index(),
+    }
+    let text: str = try {
+        std.text.from_utf8_slice(bytes.view_of())?
+    } catch {
+        std.Malformed => return empty_identity_index(),
+    }
+    match index_decode(text) {
+        .Ok { value } => value,
+        .Err { .. } => empty_identity_index(),
+    }
+}
+
+pub fn save_identity_index(root_resolved: str, idx: IdentityIndex) -> bool needs { std.sys.Fs } {
+    let path: str = std.path.join(root_resolved, INDEX_FILENAME)
+    let encoded: str = index_encode(idx)
+    write_atomic_confined(path, root_resolved, std.bytes.of_str(encoded).view_of())
+}
+
+pub fn rebuild_and_save_identity_index(root_resolved: str) -> IdentityIndex needs { std.sys.Fs } {
+    let idx: IdentityIndex = index_rebuild(root_resolved)
+    let _ = save_identity_index(root_resolved, idx)
+    idx
+}
+
+pub fn check_pre_download_duplicate(
+    root_resolved: str,
+    cfg: OrganizerConfig,
+    q: TrackIdentityQuery,
+) -> Option<str> needs { std.sys.Fs } {
+    let idx: IdentityIndex = load_identity_index(root_resolved)
+    if !index_has_duplicate(idx, q, cfg.dedup_mode) {
+        return .None
+    }
+    match index_lookup(idx, q) {
+        .Some(rec) => .Some(rec.path),
+        .None => .None,
+    }
+}
+
+// ── Library state tracking (.antra_state.json) ──────────────────────────────
+
+pub struct PlaylistState {
+    pub name: str
+    pub folder: str
+    pub tracks: Vec<str>
+}
+
+pub struct LibraryState {
+    pub version: u64
+    pub last_organized_at_ns: i64
+    pub total_organized: u64
+    pub total_deduped: u64
+    pub total_rewritten_entries: u64
+    pub playlists: Vec<PlaylistState>
+}
+
+pub fn empty_library_state() -> LibraryState {
+    LibraryState {
+        version: 1u64,
+        last_organized_at_ns: 0i64,
+        total_organized: 0u64,
+        total_deduped: 0u64,
+        total_rewritten_entries: 0u64,
+        playlists: Vec.new<PlaylistState>(),
+    }
+}
+
+priv fn cmp_playlist_state(a: PlaylistState, b: PlaylistState) -> std.Ordering {
+    cmp_lower_then_exact(a.name, b.name)
+}
+
+pub fn state_encode(state: LibraryState) -> str {
+    let pls: buf<std.json.Value> = antra.jsonutil.arr()
+    for p in state.playlists {
+        let trk: buf<std.json.Value> = antra.jsonutil.arr()
+        for t in p.tracks {
+            antra.jsonutil.push_str(mut trk, t)
+        }
+        let po: std.json.ObjectBuilder = antra.jsonutil.obj()
+        antra.jsonutil.put_str(mut po, "name", p.name)
+        antra.jsonutil.put_str(mut po, "folder", p.folder)
+        antra.jsonutil.put_value(mut po, "tracks", antra.jsonutil.list(move trk))
+        antra.jsonutil.push_value(mut pls, antra.jsonutil.finish(move po))
+    }
+    let o: std.json.ObjectBuilder = antra.jsonutil.obj()
+    antra.jsonutil.put_u64(mut o, "version", state.version)
+    antra.jsonutil.put_i64(mut o, "last_organized_at_ns", state.last_organized_at_ns)
+    antra.jsonutil.put_u64(mut o, "total_organized", state.total_organized)
+    antra.jsonutil.put_u64(mut o, "total_deduped", state.total_deduped)
+    antra.jsonutil.put_u64(mut o, "total_rewritten_entries", state.total_rewritten_entries)
+    antra.jsonutil.put_value(mut o, "playlists", antra.jsonutil.list(move pls))
+    antra.jsonutil.encode(antra.jsonutil.finish(move o))
+}
+
+pub fn state_decode(raw: str) -> Result<LibraryState, str> {
+    let parsed: std.json.Value = try {
+        std.json.Value.parse(raw)?
+    } catch {
+        _ => return .Err { error: "invalid library state JSON" },
+    }
+    let version: u64 = json_field_u64(parsed, "version")
+    if version == 0u64 { version = 1u64 }
+    let last_ns: i64 = match json_field_opt(parsed, "last_organized_at_ns") {
+        .Some(v) => v.as_i64() ?? 0i64,
+        .None => 0i64,
+    }
+    let playlists: Vec<PlaylistState> = Vec.new<PlaylistState>()
+    match json_field_opt(parsed, "playlists") {
+        .Some(list_val) => match list_val {
+            .List { items } => {
+                for i in 0..std.buf.len(items) {
+                    let item: std.json.Value = items[i]
+                    let name: str = json_field_str(item, "name")
+                    let folder: str = json_field_str(item, "folder")
+                    if name.len() == 0u64 || has_parent_segment(folder) || folder.starts_with("/") {
+                        continue
+                    }
+                    let tracks: Vec<str> = Vec.new<str>()
+                    match json_field_opt(item, "tracks") {
+                        .Some(tlist) => match tlist {
+                            .List { items: titems } => {
+                                for j in 0..std.buf.len(titems) {
+                                    match titems[j].as_str() {
+                                        .Some(ts) => {
+                                            if ts.len() > 0u64 && !has_parent_segment(ts) && !ts.starts_with("/") {
+                                                tracks.push(ts.clone())
+                                            }
+                                        },
+                                        .None => (),
+                                    }
+                                }
+                            },
+                            _ => (),
+                        },
+                        .None => (),
+                    }
+                    playlists.push(PlaylistState { name: name, folder: folder, tracks: tracks })
+                }
+            },
+            _ => return .Err { error: "library state playlists must be a list" },
+        },
+        .None => (),
+    }
+    playlists.sort_by(cmp_playlist_state)
+    .Ok {
+        value: LibraryState {
+            version: version,
+            last_organized_at_ns: last_ns,
+            total_organized: json_field_u64(parsed, "total_organized"),
+            total_deduped: json_field_u64(parsed, "total_deduped"),
+            total_rewritten_entries: json_field_u64(parsed, "total_rewritten_entries"),
+            playlists: playlists,
+        },
+    }
+}
+
+pub fn load_library_state(root_resolved: str) -> LibraryState needs { std.sys.Fs } {
+    let path: str = std.path.join(root_resolved, STATE_FILENAME)
+    let bytes: std.bytes.Bytes = match read_regular_confined_bounded(path, root_resolved, MAX_STATE_BYTES) {
+        .Some(b) => b,
+        .None => return empty_library_state(),
+    }
+    let text: str = try {
+        std.text.from_utf8_slice(bytes.view_of())?
+    } catch {
+        std.Malformed => return empty_library_state(),
+    }
+    match state_decode(text) {
+        .Ok { value } => value,
+        .Err { .. } => empty_library_state(),
+    }
+}
+
+pub fn save_library_state(root_resolved: str, state: LibraryState) -> bool needs { std.sys.Fs } {
+    let path: str = std.path.join(root_resolved, STATE_FILENAME)
+    let encoded: str = state_encode(state)
+    write_atomic_confined(path, root_resolved, std.bytes.of_str(encoded).view_of())
+}
+
+// ── .m3u / .m3u8 manifest rewriting & playlist folder management ────────────
+
+pub struct PathReplacement {
+    pub old_path: str
+    pub new_path: str
+}
+
+@derive(Copy)
+pub struct RewriteSummary {
+    pub manifests_scanned: u64
+    pub manifests_updated: u64
+    pub entries_rewritten: u64
+}
+
+priv fn clean_crlf_safe(raw: str) -> str {
+    let out: Vec<u8> = Vec.new<u8>()
+    for i in 0..raw.len() {
+        let b: u8 = raw.byte(i)
+        if b != 13u8 && b != 10u8 && b != 0u8 {
+            out.push(b)
+        }
+    }
+    try {
+        std.text.from_utf8_slice(out.view_of())?
+    } catch {
+        std.Malformed => std.text.from_utf8_lossy(out.view_of()),
+    }
+}
+
+priv fn make_relative_between(from_dir: str, to_abs: str) -> str {
+    let fparts: Vec<str> = Vec.new<str>()
+    let tparts: Vec<str> = Vec.new<str>()
+    for p in from_dir.split("/") {
+        if p.len() > 0u64 { fparts.push(p.clone()) }
+    }
+    for p in to_abs.split("/") {
+        if p.len() > 0u64 { tparts.push(p.clone()) }
+    }
+    let common: u64 = 0u64
+    while common < fparts.len() && common < tparts.len() && fparts[common] == tparts[common] {
+        common = common + 1u64
+    }
+    let out: Vec<str> = Vec.new<str>()
+    for _i in common..fparts.len() {
+        out.push("..")
+    }
+    for j in common..tparts.len() {
+        out.push(tparts[j].clone())
+    }
+    join_rel_parts(out)
+}
+
+priv fn match_replacement(
+    line: str,
+    manifest_dir: str,
+    root_resolved: str,
+    replacements: Vec<PathReplacement>,
+) -> Option<str> {
+    let is_abs: bool = line.starts_with("/")
+    let resolved_entry: str = if is_abs {
+        line.clone()
+    } else {
+        normalize_lex_path(std.path.join(manifest_dir, line))
+    }
+    for rep in replacements {
+        let old_abs: str = if rep.old_path.starts_with("/") {
+            normalize_lex_path(rep.old_path)
+        } else {
+            normalize_lex_path(std.path.join(root_resolved, rep.old_path))
+        }
+        let new_abs: str = if rep.new_path.starts_with("/") {
+            normalize_lex_path(rep.new_path)
+        } else {
+            normalize_lex_path(std.path.join(root_resolved, rep.new_path))
+        }
+        if resolved_entry == old_abs || line == rep.old_path {
+            let rewritten: str = if is_abs {
+                new_abs
+            } else {
+                make_relative_between(manifest_dir, new_abs)
+            }
+            return .Some(clean_crlf_safe(rewritten))
+        }
+    }
+    .None
+}
+
+priv fn normalize_lex_path(raw: str) -> str {
+    let parts: Vec<str> = Vec.new<str>()
+    for seg in raw.split("/") {
+        if seg.len() == 0u64 || seg == "." { continue }
+        if seg == ".." {
+            if parts.len() > 0u64 {
+                let _popped: bool = try {
+                    let _ = parts.pop()?
+                    true
+                } catch {
+                    std.NotFound => false,
+                }
+            }
+        } else {
+            parts.push(seg.clone())
+        }
+    }
+    if parts.len() == 0u64 { return "/" }
+    let out: str = ""
+    for p in parts {
+        out = "${out}/${p}"
+    }
+    out
+}
+
+priv fn is_manifest_file(name: str) -> bool {
+    let ext: str = lower_ext(name)
+    ext == ".m3u" || ext == ".m3u8"
+}
+
+pub fn rewrite_m3u_manifests(
+    root_resolved: str,
+    replacements: Vec<PathReplacement>,
+    dry_run: bool,
+) -> RewriteSummary needs { std.sys.Fs } {
+    let summary: RewriteSummary = RewriteSummary {
+        manifests_scanned: 0u64,
+        manifests_updated: 0u64,
+        entries_rewritten: 0u64,
+    }
+    if replacements.len() == 0u64 {
+        return summary
+    }
+    let stack: Vec<str> = Vec.new<str>()
+    stack.push(root_resolved.clone())
+    while stack.len() > 0u64 {
+        let dir: str = stack[stack.len() - 1u64].clone()
+        try {
+            let _ = stack.pop()?
+        } catch {
+            std.NotFound => break,
+        }
+        for child in list_dir_sorted(dir) {
+            let child_path: str = std.path.join(dir, child.name)
+            if child.kind == .Dir {
+                if child.name == ".antra-stash" || child.name == ".git" { continue }
+                stack.push(child_path)
+            } else if child.kind == .File && is_manifest_file(child.name) {
+                summary.manifests_scanned = summary.manifests_scanned + 1u64
+                let raw_bytes: std.bytes.Bytes = match read_regular_confined_bounded(child_path, root_resolved, MAX_M3U_BYTES) {
+                    .Some(b) => b,
+                    .None => continue,
+                }
+                let text: str = try {
+                    std.text.from_utf8_slice(raw_bytes.view_of())?
+                } catch {
+                    std.Malformed => continue,
+                }
+                let manifest_dir: str = try { std.path.parent(child_path)? } catch { std.NotFound => continue }
+                let out_lines: Vec<str> = Vec.new<str>()
+                let file_changed: bool = false
+                for raw_line in text.split("\n") {
+                    let line: str = if raw_line.ends_with("\r") {
+                        raw_line[0u64..raw_line.len() - 1u64].clone()
+                    } else {
+                        raw_line.clone()
+                    }
+                    let trimmed: str = line.trim()
+                    if trimmed.len() == 0u64 || trimmed.starts_with("#") {
+                        out_lines.push(line)
+                    } else {
+                        match match_replacement(trimmed, manifest_dir, root_resolved, replacements) {
+                            .Some(new_line) => {
+                                if new_line != trimmed {
+                                    out_lines.push(new_line)
+                                    summary.entries_rewritten = summary.entries_rewritten + 1u64
+                                    file_changed = true
+                                } else {
+                                    out_lines.push(line)
+                                }
+                            },
+                            .None => out_lines.push(line),
+                        }
+                    }
+                }
+                if file_changed {
+                    summary.manifests_updated = summary.manifests_updated + 1u64
+                    if !dry_run {
+                        let rebuilt: str = ""
+                        for i in 0..out_lines.len() {
+                            if i == 0u64 { rebuilt = out_lines[i].clone() }
+                            else { rebuilt = "${rebuilt}\n${out_lines[i]}" }
+                        }
+                        let _ = write_atomic_confined(child_path, root_resolved, std.bytes.of_str(rebuilt).view_of())
+                    }
+                }
+            }
+        }
+    }
+    summary
+}
+
+pub struct PlaylistSyncResult {
+    pub manifest_path: str
+    pub entries_written: u64
+    pub orphans_pruned: u64
+    pub renumbered: u64
+}
+
+priv fn strip_track_number_prefix(filename: str) -> str {
+    let ext: str = lower_ext(filename)
+    let title: str = filename_title(filename)
+    "${title}${ext}"
+}
+
+pub fn sync_playlist_folder(
+    root_resolved: str,
+    cfg: OrganizerConfig,
+    playlist_name: str,
+    ordered_rel_tracks: Vec<str>,
+    dry_run: bool,
+) -> PlaylistSyncResult needs { std.sys.Fs } fails { antra.errors.AppError } {
+    validate_template_path_safety(cfg.playlist_folder)?
+    let safe_playlist: str = sanitize_segment(playlist_name, cfg.illegal_chars, cfg.whitespace)
+    if safe_playlist.len() == 0u64 {
+        fail antra.errors.bad_request("playlist name must not be empty")
+    }
+    let pl_base: str = resolve_confined_dest(root_resolved, cfg.playlist_folder, safe_playlist)?
+    let pl_manifest: str = resolve_confined_dest(
+        root_resolved,
+        if cfg.playlist_folder.len() > 0u64 { "${cfg.playlist_folder}/${safe_playlist}" } else { safe_playlist.clone() },
+        "${safe_playlist}.m3u",
+    )?
+    let valid_tracks: Vec<str> = Vec.new<str>()
+    for rel in ordered_rel_tracks {
+        validate_path_text(rel, "playlist track path")?
+        if rel.starts_with("/") {
+            fail antra.errors.unsafe_request("playlist track path must be relative to library root")
+        }
+        let abs: str = std.path.join(root_resolved, rel)
+        if !is_within_root(abs, root_resolved) {
+            fail antra.errors.unsafe_request("playlist track path escapes library root")
+        }
+        valid_tracks.push(clean_crlf_safe(rel))
+    }
+
+    let orphans_pruned: u64 = 0u64
+    let renumbered: u64 = 0u64
+    let existing_pl_dir: bool = is_real_dir(pl_base)
+    if existing_pl_dir {
+        let wanted_stems: Vec<str> = Vec.new<str>()
+        for rel in valid_tracks {
+            wanted_stems.push(normalize_key(strip_track_number_prefix(path_base(rel))))
+        }
+        let to_renumber: Vec<PathReplacement> = Vec.new<PathReplacement>()
+        for child in list_dir_sorted(pl_base) {
+            if child.kind != .File || is_manifest_file(child.name) || child.name.starts_with(".") {
+                continue
+            }
+            if !is_supported_audio(child.name) {
+                continue
+            }
+            let child_path: str = std.path.join(pl_base, child.name)
+            let stripped_key: str = normalize_key(strip_track_number_prefix(child.name))
+            let wanted_idx: Option<u64> = for i in 0..wanted_stems.len() {
+                if wanted_stems[i] == stripped_key { break .Some(i) }
+            } else {
+                .None
+            }
+            match wanted_idx {
+                .None => {
+                    if dry_run {
+                        orphans_pruned = orphans_pruned + 1u64
+                    } else if delete_track_bundle(child_path, root_resolved) {
+                        orphans_pruned = orphans_pruned + 1u64
+                    }
+                },
+                .Some(idx) => {
+                    let prefix: str = pad_track_number(idx + 1u64, cfg.track_padding)
+                    let base_tail: str = strip_track_number_prefix(child.name)
+                    let target_name: str = "${prefix} - ${base_tail}"
+                    if child.name != target_name {
+                        let target_path: str = std.path.join(pl_base, target_name)
+                        to_renumber.push(PathReplacement { old_path: child_path, new_path: target_path })
+                    }
+                },
+            }
+        }
+        if dry_run {
+            renumbered = to_renumber.len()
+        } else if to_renumber.len() > 0u64 {
+            // Two-phase rename prevents collisions when swapping track positions.
+            let staged: Vec<PathReplacement> = Vec.new<PathReplacement>()
+            let seed = std.sys.Fs.temp_seed(pl_base)
+            for i in 0..to_renumber.len() {
+                let rep: PathReplacement = to_renumber[i]
+                let tmp_name: str = ".antra-renum-${std.text.show(seed.0)}-${std.text.show(i)}${lower_ext(rep.old_path)}"
+                let tmp_path: str = std.path.join(pl_base, tmp_name)
+                let moved_tmp: bool = try {
+                    std.sys.Fs.rename(rep.old_path, tmp_path)?
+                    true
+                } catch {
+                    std.sys.IoError { .. } => false,
+                }
+                if moved_tmp {
+                    move_sidecars(rep.old_path, tmp_path, root_resolved)
+                    staged.push(PathReplacement { old_path: tmp_path, new_path: rep.new_path.clone() })
+                }
+            }
+            for rep in staged {
+                let moved_final: bool = try {
+                    std.sys.Fs.rename(rep.old_path, rep.new_path)?
+                    true
+                } catch {
+                    std.sys.IoError { .. } => false,
+                }
+                if moved_final {
+                    move_sidecars(rep.old_path, rep.new_path, root_resolved)
+                    renumbered = renumbered + 1u64
+                }
+            }
+        }
+    }
+
+    if !dry_run {
+        try {
+            std.sys.Fs.make_dir_all(pl_base)?
+        } catch {
+            std.sys.IoError { .. } => fail antra.errors.internal_error("failed to create playlist folder"),
+        }
+        let manifest_content: str = "#EXTM3U\n"
+        for rel in valid_tracks {
+            let abs_track: str = std.path.join(root_resolved, rel)
+            let rel_from_manifest: str = clean_crlf_safe(make_relative_between(pl_base, abs_track))
+            manifest_content = "${manifest_content}${rel_from_manifest}\n"
+        }
+        if !write_atomic_confined(pl_manifest, root_resolved, std.bytes.of_str(manifest_content).view_of()) {
+            fail antra.errors.internal_error("failed to write playlist manifest")
+        }
+        let st: LibraryState = load_library_state(root_resolved)
+        let rel_folder: str = relative_to_root(pl_base, root_resolved)
+        let updated: bool = for i in 0..st.playlists.len() {
+            if st.playlists[i].name == safe_playlist {
+                st.playlists[i] = PlaylistState {
+                    name: safe_playlist.clone(),
+                    folder: rel_folder.clone(),
+                    tracks: valid_tracks.clone(),
+                }
+                break true
+            }
+        } else {
+            false
+        }
+        if !updated {
+            st.playlists.push(PlaylistState {
+                name: safe_playlist.clone(),
+                folder: rel_folder,
+                tracks: valid_tracks.clone(),
+            })
+            st.playlists.sort_by(cmp_playlist_state)
+        }
+        let _ = save_library_state(root_resolved, st)
+    }
+
+    PlaylistSyncResult {
+        manifest_path: pl_manifest,
+        entries_written: valid_tracks.len(),
+        orphans_pruned: orphans_pruned,
+        renumbered: renumbered,
+    }
+}
+
+// ── End-to-end track organizer ──────────────────────────────────────────────
+
+pub struct OrganizeResult {
+    pub dry_run: bool
+    pub action: str
+    pub source_path: str
+    pub destination_path: str
+    pub relative_path: str
+    pub sidecars_moved: u64
+    pub sidecars_deleted: u64
+    pub manifest_entries_rewritten: u64
+    pub duplicate_of: Option<str>
+}
+
+pub fn organize_track(
+    root_resolved: str,
+    cfg: OrganizerConfig,
+    input: OrganizeInput,
+    src_raw: str,
+    dry_run: bool,
+) -> OrganizeResult needs { std.sys.Env, std.sys.Fs } fails { antra.errors.AppError } {
+    let src_path: str = resolve_inside_root(root_resolved, src_raw)?
+    let src_meta: std.sys.Stat = try {
+        std.sys.Fs.lstat(src_path)?
+    } catch {
+        std.sys.IoError { .. } => fail antra.errors.not_found("source track not found"),
+    }
+    if src_meta.kind != .File {
+        fail antra.errors.bad_request("source path must be a regular file")
+    }
+    let src_rel: str = relative_to_root(src_path, root_resolved)
+    let id_q: TrackIdentityQuery = TrackIdentityQuery {
+        isrc: input.isrc.clone(),
+        track_id: input.track_id.clone(),
+        title: input.title.clone(),
+        artist: input.artist.clone(),
+        album: input.album.clone(),
+    }
+    match check_pre_download_duplicate(root_resolved, cfg, id_q) {
+        .Some(existing_rel) => {
+            if existing_rel != src_rel {
+                return OrganizeResult {
+                    dry_run: dry_run,
+                    action: "duplicate_skipped",
+                    source_path: src_path,
+                    destination_path: std.path.join(root_resolved, existing_rel),
+                    relative_path: existing_rel.clone(),
+                    sidecars_moved: 0u64,
+                    sidecars_deleted: 0u64,
+                    manifest_entries_rewritten: 0u64,
+                    duplicate_of: .Some(existing_rel),
+                }
+            }
+        },
+        .None => (),
+    }
+    let plan: OrganizePlan = plan_organized_path(root_resolved, cfg, input)?
+    if dry_run || plan.action == "skip" || plan.action == "tag_only" {
+        return OrganizeResult {
+            dry_run: dry_run,
+            action: plan.action,
+            source_path: src_path,
+            destination_path: plan.absolute_path,
+            relative_path: plan.relative_path,
+            sidecars_moved: 0u64,
+            sidecars_deleted: 0u64,
+            manifest_entries_rewritten: 0u64,
+            duplicate_of: .None,
+        }
+    }
+    let dst_parent: str = try {
+        std.path.parent(plan.absolute_path)?
+    } catch {
+        std.NotFound => fail antra.errors.unsafe_request("invalid destination path"),
+    }
+    if !is_within_root(dst_parent, root_resolved) {
+        fail antra.errors.unsafe_request("destination directory escapes library root")
+    }
+    try {
+        std.sys.Fs.make_dir_all(dst_parent)?
+    } catch {
+        std.sys.IoError { .. } => fail antra.errors.internal_error("failed to create destination directory"),
+    }
+    let sidecars_moved: u64 = 0u64
+    let rewritten: u64 = 0u64
+    if src_path != plan.absolute_path {
+        let moved: bool = try {
+            std.sys.Fs.rename(src_path, plan.absolute_path)?
+            true
+        } catch {
+            std.sys.IoError { .. } => fail antra.errors.internal_error("failed to move track into organized path"),
+        }
+        if moved {
+            sidecars_moved = move_sidecars_counted(src_path, plan.absolute_path, root_resolved)
+            let reps: Vec<PathReplacement> = Vec.new<PathReplacement>()
+            reps.push(PathReplacement { old_path: src_path.clone(), new_path: plan.absolute_path.clone() })
+            let rw: RewriteSummary = rewrite_m3u_manifests(root_resolved, reps, false)
+            rewritten = rw.entries_rewritten
+            match parent_opt(src_path) {
+                .Some(src_parent) => remove_empty_parents(src_parent, root_resolved),
+                .None => (),
+            }
+        }
+    }
+    let idx: IdentityIndex = load_identity_index(root_resolved)
+    let _ = index_remove_path(mut idx, src_rel)
+    let rec: IdentityRecord = IdentityRecord {
+        path: plan.relative_path.clone(),
+        isrc: input.isrc.clone(),
+        track_id: input.track_id.clone(),
+        title: input.title.clone(),
+        artist: input.artist.clone(),
+        album: input.album.clone(),
+        quality_rank: quality_rank(plan.absolute_path),
+        size_bytes: measure_file_bytes(plan.absolute_path),
+    }
+    index_upsert(mut idx, rec)
+    let _ = save_identity_index(root_resolved, idx)
+
+    let st: LibraryState = load_library_state(root_resolved)
+    st.total_organized = st.total_organized + 1u64
+    st.total_rewritten_entries = st.total_rewritten_entries + rewritten
+    let _ = save_library_state(root_resolved, st)
+
+    OrganizeResult {
+        dry_run: false,
+        action: plan.action,
+        source_path: src_path,
+        destination_path: plan.absolute_path,
+        relative_path: plan.relative_path,
+        sidecars_moved: sidecars_moved,
+        sidecars_deleted: 0u64,
+        manifest_entries_rewritten: rewritten,
+        duplicate_of: .None,
+    }
+}
+
+// ── P69 Tests ───────────────────────────────────────────────────────────────
+
+priv fn sample_p69_input(is_album: bool, disc: i64, disc_total: i64) -> OrganizeInput {
+    OrganizeInput {
+        title: "Nightfall",
+        artist: "Aurora",
+        album_artist: "Aurora Collective",
+        album: "Echoes",
+        year: "2024-05-12",
+        track_number: .Some(3i64),
+        disc_number: .Some(disc),
+        disc_total: .Some(disc_total),
+        genre: "Synthwave",
+        composer: "A. Composer",
+        isrc: "usabc2400003",
+        track_id: "trk-99",
+        codec: "FLAC",
+        bitrate_kbps: .Some(1411u64),
+        quality: "24bit-96kHz",
+        ext: ".flac",
+        is_album: is_album,
+    }
+}
+
+test "p69 template rendering covers all 13 tokens deterministically" {
+    let cfg: OrganizerConfig = default_organizer_config()
+    cfg.single_template = "{title}|{artist}|{album_artist}|{album}|{year}|{track}|{disc}|{genre}|{composer}|{isrc}|{codec}|{bitrate}|{quality}"
+    cfg.illegal_chars = .Replace
+    cfg.whitespace = .Collapse
+    let inp: OrganizeInput = sample_p69_input(false, 1i64, 1i64)
+    let rendered: str = render_template_segment(cfg.single_template, inp, cfg)
+    assert rendered == "Nightfall_Aurora_Aurora Collective_Echoes_2024_03_1_Synthwave_A. Composer_USABC2400003_flac_1411kbps_24bit-96kHz"
+
+    let (dir, leaf): (str, str) = render_relative_path(cfg, inp)?
+    assert dir == ""
+    assert leaf == "${rendered}.flac"
+    assert render_template_segment("{unknown} - {title}", inp, cfg) == "{unknown} - Nightfall"
+    assert render_template_segment("Album ({year})", OrganizeInput { year: "", ..sample_p69_input(true, 1i64, 1i64) }, cfg) == "Album"
+}
+
+test "p69 disc modes track padding illegal chars whitespace and flat root" {
+    let inp_multi: OrganizeInput = sample_p69_input(true, 2i64, 2i64)
+
+    let c_prefix: OrganizerConfig = default_organizer_config()
+    c_prefix.disc_mode = .Prefix
+    let (d1, f1): (str, str) = render_relative_path(c_prefix, inp_multi)?
+    assert d1 == "Albums/Aurora Collective/Echoes (2024)"
+    assert f1 == "2-03 - Nightfall.flac"
+
+    let c_offset: OrganizerConfig = default_organizer_config()
+    c_offset.disc_mode = .Offset
+    let (d2, f2): (str, str) = render_relative_path(c_offset, inp_multi)?
+    assert d2 == "Albums/Aurora Collective/Echoes (2024)"
+    assert f2 == "203 - Nightfall.flac"
+
+    let c_track: OrganizerConfig = default_organizer_config()
+    c_track.disc_mode = .TrackOnly
+    c_track.track_padding = 3u64
+    let (_d3, f3): (str, str) = render_relative_path(c_track, inp_multi)?
+    assert f3 == "003 - Nightfall.flac"
+
+    let c_folder: OrganizerConfig = default_organizer_config()
+    c_folder.disc_mode = .Folder
+    let (d4, f4): (str, str) = render_relative_path(c_folder, inp_multi)?
+    assert d4 == "Albums/Aurora Collective/Echoes (2024)/Disc 2"
+    assert f4 == "03 - Nightfall.flac"
+
+    let c_flat: OrganizerConfig = default_organizer_config()
+    c_flat.flat_library = true
+    c_flat.disc_mode = .Folder
+    let (d5, f5): (str, str) = render_relative_path(c_flat, inp_multi)?
+    assert d5 == ""
+    assert f5 == "03 - Nightfall.flac"
+
+    let nasty: str = "A: B? <C> / \"D\"  —  E"
+    assert sanitize_segment(nasty, .Replace, .Collapse) == "A_ B_ _C_ _ _D_ — E"
+    assert sanitize_segment(nasty, .Strip, .Collapse) == "A B C D — E"
+    assert sanitize_segment(nasty, .Ascii, .Underscore) == "A__B___C_____D__-_E"
+    assert sanitize_segment("CON", .Replace, .Collapse) == "CON_"
+    assert sanitize_segment("..", .Replace, .Collapse) == ""
+}
+
+test "p69 conflict modes and path traversal symlink rejection" {
+    provide { std.sys.Env.Test, std.sys.MemFs } {
+        std.sys.Fs.make_dir_all("/p69lib/Albums/Aurora Collective/Echoes (2024)")?
+        std.sys.Fs.make_dir_all("/outside")?
+        std.sys.Fs.write("/p69lib/Albums/Aurora Collective/Echoes (2024)/03 - Nightfall.flac", std.bytes.of_str("old"))?
+        std.sys.Fs.symlink("/outside", "/p69lib/Escape")?
+
+        let inp: OrganizeInput = sample_p69_input(true, 1i64, 1i64)
+        let cfg: OrganizerConfig = default_organizer_config()
+
+        cfg.conflict_mode = .Skip
+        assert plan_organized_path("/p69lib", cfg, inp)?.action == "skip"
+        cfg.conflict_mode = .Overwrite
+        assert plan_organized_path("/p69lib", cfg, inp)?.action == "overwrite"
+        cfg.conflict_mode = .TagOnly
+        assert plan_organized_path("/p69lib", cfg, inp)?.action == "tag_only"
+        cfg.conflict_mode = .Rename
+        let renamed: OrganizePlan = plan_organized_path("/p69lib", cfg, inp)?
+        assert renamed.action == "rename"
+        assert renamed.filename == "03 - Nightfall (2).flac"
+
+        let trav: OrganizerConfig = default_organizer_config()
+        trav.folder_template = "../outside/{album}"
+        let trav_err: Result<OrganizePlan, antra.errors.AppError> = try {
+            .Ok { value: plan_organized_path("/p69lib", trav, inp)? }
+        } catch {
+            error => .Err { error },
+        }
+        match trav_err {
+            .Ok { .. } => assert false,
+            .Err { error } => assert error.code == "unsafe_request",
+        }
+
+        let sym: OrganizerConfig = default_organizer_config()
+        sym.folder_template = "Escape/{album}"
+        let sym_err: Result<OrganizePlan, antra.errors.AppError> = try {
+            .Ok { value: plan_organized_path("/p69lib", sym, inp)? }
+        } catch {
+            error => .Err { error },
+        }
+        match sym_err {
+            .Ok { .. } => assert false,
+            .Err { error } => assert error.code == "unsafe_request",
+        }
+
+        // Malicious token value cannot escape segment.
+        let evil_inp: OrganizeInput = sample_p69_input(true, 1i64, 1i64)
+        evil_inp.album = "../../etc/passwd"
+        let (edir, _eleaf): (str, str) = render_relative_path(default_organizer_config(), evil_inp)?
+        assert !has_parent_segment(edir)
+        assert !edir.contains("..")
+    }
+}
+
+test "p69 identity index rebuild smart-dedup full-albums sidecars m3u rewrite and restart persistence" {
+    provide { std.sys.Env.Test, std.sys.MemFs } {
+        std.sys.Fs.make_dir_all("/idxlib/Albums/Band/Album One (2022)")?
+        std.sys.Fs.make_dir_all("/idxlib/Albums/Band/Album Two (2023)")?
+        std.sys.Fs.make_dir_all("/idxlib/Singles")?
+        std.sys.Fs.make_dir_all("/idxlib/Playlists/Favs")?
+
+        let t1: [str; 4] = ["TITLE=Beacon", "ARTIST=Band", "ALBUM=Album One", "ISRC=USXYZ2200001"]
+        let t2: [str; 4] = ["TITLE=Beacon", "ARTIST=Band", "ALBUM=Album Two", "ISRC=USXYZ2200001"]
+        let flac1: str = "/idxlib/Albums/Band/Album One (2022)/01 - Beacon.flac"
+        let flac2: str = "/idxlib/Albums/Band/Album Two (2023)/01 - Beacon.flac"
+        let mp3_dup: str = "/idxlib/Singles/beacon.mp3"
+
+        std.sys.Fs.write(flac1, build_flac_fixture(t1))?
+        std.sys.Fs.write(flac2, build_flac_fixture(t2))?
+        std.sys.Fs.write(mp3_dup, build_id3_fixture("Beacon", "Band", "Singles", "USXYZ2200001"))?
+        std.sys.Fs.write("/idxlib/Singles/beacon.lrc", std.bytes.of_str("[00:01.00]line"))?
+        std.sys.Fs.write("/idxlib/Singles/beacon.nfo", std.bytes.of_str("<music/>"))?
+        std.sys.Fs.write("/idxlib/Singles/beacon.json", std.bytes.of_str("{}"))?
+        std.sys.Fs.write("/idxlib/Playlists/Favs/Favs.m3u", std.bytes.of_str("#EXTM3U\n../../Singles/beacon.mp3\n"))?
+
+        // Rebuild and persist index, then reload (simulating restart).
+        let built: IdentityIndex = rebuild_and_save_identity_index("/idxlib")
+        assert built.entries.len() == 3u64
+        let reloaded: IdentityIndex = load_identity_index("/idxlib")
+        assert reloaded.entries.len() == 3u64
+
+        let q_other_album: TrackIdentityQuery = TrackIdentityQuery {
+            isrc: "USXYZ2200001",
+            track_id: "",
+            title: "Beacon",
+            artist: "Band",
+            album: "Greatest Hits",
+        }
+        assert index_has_duplicate(reloaded, q_other_album, .Smart)
+        assert !index_has_duplicate(reloaded, q_other_album, .FullAlbums)
+
+        // Dry run touches nothing.
+        let dry_res: std.json.Value = dedupe_duplicate_songs_with_mode("/idxlib", true, .Smart)
+        assert (dry_res.get("dry_run")?.as_bool() ?? false)
+        assert std.sys.Fs.exists(mp3_dup)?
+        assert std.sys.Fs.exists("/idxlib/Singles/beacon.nfo")?
+
+        // Full-albums mode keeps Album Two copy intact while still deleting standalone Singles copy.
+        let fa_res: std.json.Value = dedupe_duplicate_songs_with_mode("/idxlib", false, .FullAlbums)
+        assert (fa_res.get("duplicate_tracks_deleted")?.as_i64() ?? 0i64) == 1i64
+        assert (fa_res.get("sidecars_deleted")?.as_i64() ?? 0i64) == 3i64
+        assert (fa_res.get("playlist_entries_rewritten")?.as_i64() ?? 0i64) == 1i64
+        assert !std.sys.Fs.exists(mp3_dup)?
+        assert !std.sys.Fs.exists("/idxlib/Singles/beacon.lrc")?
+        assert !std.sys.Fs.exists("/idxlib/Singles/beacon.nfo")?
+        assert !std.sys.Fs.exists("/idxlib/Singles/beacon.json")?
+        assert std.sys.Fs.exists(flac1)?
+        assert std.sys.Fs.exists(flac2)?
+
+        let m3u_after: str = std.sys.Fs.read_text("/idxlib/Playlists/Favs/Favs.m3u")?
+        assert m3u_after == "#EXTM3U\n../../Albums/Band/Album One (2022)/01 - Beacon.flac\n"
+
+        // Restart persistence of .antra_state.json and .antra_index.json.
+        let st: LibraryState = load_library_state("/idxlib")
+        assert st.total_deduped == 1u64
+        assert st.total_rewritten_entries == 1u64
+        let idx_after: IdentityIndex = load_identity_index("/idxlib")
+        assert idx_after.entries.len() == 2u64
+    }
+}
+
+test "p69 playlist sync renumbers prunes orphans and organize track moves sidecars and rewrites m3u" {
+    provide { std.sys.Env.Test, std.sys.MemFs } {
+        std.sys.Fs.make_dir_all("/orglib/Inbox")?
+        std.sys.Fs.make_dir_all("/orglib/Playlists/Mix")?
+        std.sys.Fs.write("/orglib/Inbox/raw.flac", build_flac_fixture(["TITLE=Nightfall", "ARTIST=Aurora"]))?
+        std.sys.Fs.write("/orglib/Inbox/raw.lrc", std.bytes.of_str("[00:01.00]night"))?
+        std.sys.Fs.write("/orglib/Inbox/raw.cue", std.bytes.of_str("FILE \"raw.flac\" WAVE"))?
+        std.sys.Fs.write("/orglib/Playlists/Mix/Mix.m3u", std.bytes.of_str("#EXTM3U\n../../Inbox/raw.flac\n"))?
+
+        let cfg: OrganizerConfig = default_organizer_config()
+        let inp: OrganizeInput = sample_p69_input(true, 1i64, 1i64)
+        let dry: OrganizeResult = organize_track("/orglib", cfg, inp, "Inbox/raw.flac", true)?
+        assert dry.dry_run
+        assert dry.action == "write"
+        assert std.sys.Fs.exists("/orglib/Inbox/raw.flac")?
+
+        let org: OrganizeResult = organize_track("/orglib", cfg, inp, "Inbox/raw.flac", false)?
+        assert org.action == "write"
+        assert org.relative_path == "Albums/Aurora Collective/Echoes (2024)/03 - Nightfall.flac"
+        assert org.sidecars_moved == 2u64
+        assert org.manifest_entries_rewritten == 1u64
+        assert std.sys.Fs.exists(org.destination_path)?
+        assert std.sys.Fs.exists("/orglib/Albums/Aurora Collective/Echoes (2024)/03 - Nightfall.lrc")?
+        assert std.sys.Fs.exists("/orglib/Albums/Aurora Collective/Echoes (2024)/03 - Nightfall.cue")?
+        assert !std.sys.Fs.exists("/orglib/Inbox/raw.flac")?
+        let m3u_org: str = std.sys.Fs.read_text("/orglib/Playlists/Mix/Mix.m3u")?
+        assert m3u_org == "#EXTM3U\n../../Albums/Aurora Collective/Echoes (2024)/03 - Nightfall.flac\n"
+
+        // Playlist folder renumbering & orphan pruning (including two-phase swap without collision).
+        std.sys.Fs.write("/orglib/Playlists/Mix/01 - Alpha.flac", std.bytes.of_str("a"))?
+        std.sys.Fs.write("/orglib/Playlists/Mix/02 - Beta.flac", std.bytes.of_str("b"))?
+        std.sys.Fs.write("/orglib/Playlists/Mix/03 - Orphan.flac", std.bytes.of_str("o"))?
+        std.sys.Fs.write("/orglib/Playlists/Mix/03 - Orphan.lrc", std.bytes.of_str("orphan lyrics"))?
+        let order: Vec<str> = Vec.new<str>()
+        order.push("Playlists/Mix/02 - Beta.flac")
+        order.push("Playlists/Mix/01 - Alpha.flac")
+
+        let dry_sync: PlaylistSyncResult = sync_playlist_folder("/orglib", cfg, "Mix", order, true)?
+        assert dry_sync.orphans_pruned == 1u64
+        assert dry_sync.renumbered == 2u64
+        assert std.sys.Fs.exists("/orglib/Playlists/Mix/03 - Orphan.flac")?
+
+        let live_sync: PlaylistSyncResult = sync_playlist_folder("/orglib", cfg, "Mix", order, false)?
+        assert live_sync.orphans_pruned == 1u64
+        assert live_sync.renumbered == 2u64
+        assert live_sync.entries_written == 2u64
+        assert !std.sys.Fs.exists("/orglib/Playlists/Mix/03 - Orphan.flac")?
+        assert !std.sys.Fs.exists("/orglib/Playlists/Mix/03 - Orphan.lrc")?
+        assert std.sys.Fs.read_text("/orglib/Playlists/Mix/01 - Beta.flac")? == "b"
+        assert std.sys.Fs.read_text("/orglib/Playlists/Mix/02 - Alpha.flac")? == "a"
+
+        // Persisted playlist state survives reload.
+        let reloaded_state: LibraryState = load_library_state("/orglib")
+        assert reloaded_state.total_organized == 1u64
+        assert reloaded_state.playlists.len() == 1u64
+        assert reloaded_state.playlists[0u64].name == "Mix"
+        assert reloaded_state.playlists[0u64].tracks.len() == 2u64
     }
 }

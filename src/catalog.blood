@@ -2204,6 +2204,18 @@ priv fn test_settings() -> antra.config.Settings {
         post_download_hook: "",
         post_download_hook_args: "",
         post_download_hook_timeout_seconds: 30i64,
+        library_organize: false,
+        library_single_template: "{artist} - {title}",
+        library_album_template: "{track} - {title}",
+        library_folder_template: "Albums/{album_artist}/{album} ({year})",
+        library_disc_mode: "prefix",
+        library_track_padding: 2i64,
+        library_illegal_char_mode: "replace",
+        library_whitespace_mode: "collapse",
+        library_flat: false,
+        library_conflict_mode: "rename",
+        library_dedup_mode: "smart",
+        library_playlist_folder: "Playlists",
     }
 }
 

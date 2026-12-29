@@ -1004,6 +1004,205 @@ pub fn save_to_library(
     }
 }
 
+priv fn build_quality_label(info: AudioInfo) -> str {
+    let bd: i64 = info.bit_depth ?? 0i64
+    let sr: i64 = info.sample_rate_hz ?? 0i64
+    if bd > 0i64 && sr > 0i64 {
+        let khz_whole: i64 = sr / 1000i64
+        let khz_tenth: i64 = (sr % 1000i64) / 100i64
+        if khz_tenth > 0i64 {
+            "${std.text.show(bd)}bit-${std.text.show(khz_whole)}.${std.text.show(khz_tenth)}kHz"
+        } else {
+            "${std.text.show(bd)}bit-${std.text.show(khz_whole)}kHz"
+        }
+    } else if info.is_lossless {
+        "lossless"
+    } else {
+        info.container.clone()
+    }
+}
+
+priv fn estimate_bitrate_kbps(info: AudioInfo, byte_len: u64) -> Option<u64> {
+    let dur_ms: i64 = info.duration_ms ?? 0i64
+    if dur_ms <= 0i64 || byte_len == 0u64 { return .None }
+    let secs: u64 = dur_ms.to_u64() / 1000u64
+    if secs == 0u64 { return .None }
+    let bits: u64 = if byte_len <= 2000000000000000u64 { byte_len * 8u64 } else { 0u64 }
+    if bits == 0u64 { return .None }
+    let kbps: u64 = (bits / secs) / 1000u64
+    if kbps > 0u64 { .Some(kbps) } else { .None }
+}
+
+priv fn stash_existing_for_overwrite(
+    root: str,
+    target_path: str,
+    now_ns: u64,
+    policy: antra.tagger.StashPolicy,
+) -> Option<antra.tagger.StashBackup> needs { std.sys.Fs } {
+    if !policy.enabled { return .None }
+    let fd: std.os.Fd = try {
+        std.sys.Fs.open(target_path, std.sys.OpenHow.ReadNonBlockNoFollow)?
+    } catch {
+        std.sys.IoError { .. } => return .None,
+    }
+    let st: std.sys.Stat = try {
+        std.sys.Fs.stat_fd(fd)?
+    } catch {
+        std.sys.IoError { .. } => {
+            std.sys.Fs.close_quiet(move fd)
+            return .None
+        },
+    }
+    if st.kind != .File || st.len > policy.max_file_bytes {
+        std.sys.Fs.close_quiet(move fd)
+        return .None
+    }
+    let existing: std.bytes.Bytes = std.bytes.Bytes.with_capacity(st.len)
+    let got: u64 = 0u64
+    while got < st.len {
+        let n: u64 = try {
+            std.sys.Fs.read_at(fd, got, st.len - got, mut existing)?
+        } catch {
+            std.sys.IoError { .. } => {
+                std.sys.Fs.close_quiet(move fd)
+                return .None
+            },
+        }
+        if n == 0u64 || n > st.len - got {
+            std.sys.Fs.close_quiet(move fd)
+            return .None
+        }
+        got = got + n
+    }
+    std.sys.Fs.close_quiet(move fd)
+    let backup_res: Result<antra.tagger.StashBackup, antra.errors.AppError> = try {
+        .Ok { value: antra.tagger.create_stash_backup(root, target_path, existing.view_of(), st.mode.to_u32(), now_ns, policy)? }
+    } catch {
+        error => .Err { error },
+    }
+    match backup_res {
+        .Ok { value } => .Some(value),
+        .Err { .. } => .None,
+    }
+}
+
+pub fn save_organized_to_library(
+    settings: antra.config.Settings,
+    td: antra.tagger.TagData,
+    info: AudioInfo,
+    bytes: Vec<u8>,
+    is_album: bool,
+    now_s: u64,
+) -> (str, str) needs { std.sys.Env, std.sys.Fs } fails { antra.errors.AppError } {
+    if !settings.download_save_to_library {
+        return ("", "")
+    }
+    if !settings.allow_writes {
+        fail antra.errors.forbidden("library writes are disabled (ANTRA_ALLOW_WRITES=false)")
+    }
+    let root: str = antra.library.resolve_library_root(settings, .None)?
+    let cfg: antra.library.OrganizerConfig = antra.library.organizer_config_from_settings(settings)
+    let id_q: antra.library.TrackIdentityQuery = antra.library.TrackIdentityQuery {
+        isrc: td.isrc.clone(),
+        track_id: td.url.clone(),
+        title: td.title.clone(),
+        artist: if td.artists.len() > 0u64 { td.artists[0u64].clone() } else { td.album_artist.clone() },
+        album: td.album.clone(),
+    }
+    match antra.library.check_pre_download_duplicate(root, cfg, id_q) {
+        .Some(existing_rel) => {
+            let leaf: str = try { std.path.file_name(existing_rel)? } catch { std.NotFound => existing_rel.clone() }
+            return (std.path.join(root, existing_rel), leaf)
+        },
+        .None => (),
+    }
+    let br_opt: Option<u64> = estimate_bitrate_kbps(info, bytes.len())
+    let org_inp: antra.library.OrganizeInput = antra.library.organize_input_from_tag_data(
+        td,
+        info.container,
+        br_opt,
+        build_quality_label(info),
+        extension_for_container(info.container),
+        is_album,
+    )
+    let plan: antra.library.OrganizePlan = antra.library.plan_organized_path(root, cfg, org_inp)?
+    if plan.action == "skip" || plan.action == "tag_only" {
+        return (plan.absolute_path, plan.filename)
+    }
+    let dst_parent: str = try {
+        std.path.parent(plan.absolute_path)?
+    } catch {
+        std.NotFound => fail antra.errors.unsafe_request("invalid destination path"),
+    }
+    try {
+        std.sys.Fs.make_dir_all(dst_parent)?
+    } catch {
+        std.sys.IoError { .. } => fail antra.errors.upstream_error("failed to create library directory"),
+    }
+    let seed = std.sys.Fs.temp_seed(dst_parent)
+    let tmp: str = std.path.join(dst_parent, ".antra-dl-${std.text.show(seed.0)}-${std.text.show(seed.1)}.antra-tmp")
+    match write_temp_file(tmp, bytes.view_of()) {
+        .Ok { .. } => (),
+        .Err { .. } => fail antra.errors.upstream_error("failed to write temporary download file"),
+    }
+    let write_ok: bool = if plan.action == "overwrite" {
+        let backup: Option<antra.tagger.StashBackup> = if settings.stash_enabled {
+            let now_ns: u64 = if now_s <= 18446744073u64 { now_s * 1000000000u64 } else { 0u64 }
+            let policy: antra.tagger.StashPolicy = antra.tagger.stash_policy_from_settings(settings)
+            stash_existing_for_overwrite(root, plan.absolute_path, now_ns, policy)
+        } else {
+            .None
+        }
+        let replaced: bool = try {
+            std.sys.Fs.rename(tmp, plan.absolute_path)?
+            true
+        } catch {
+            std.sys.IoError { .. } => false,
+        }
+        if !replaced {
+            remove_quiet(tmp)
+            match backup {
+                .Some(b) => {
+                    let _ = antra.tagger.restore_stash_backup(root, b)
+                },
+                .None => (),
+            }
+        }
+        replaced
+    } else {
+        let linked: bool = try {
+            std.sys.Fs.link_os(std.path.OsPath.from_str(tmp), std.path.OsPath.from_str(plan.absolute_path))?
+            true
+        } catch {
+            std.sys.IoError { .. } => false,
+        }
+        remove_quiet(tmp)
+        linked
+    }
+    if !write_ok {
+        fail antra.errors.upstream_error("failed to save organized download into library")
+    }
+    let idx: antra.library.IdentityIndex = antra.library.load_identity_index(root)
+    let qr: i32 = if info.container == "flac" { 3i32 }
+        else if info.container == "m4a" || info.container == "mp4" { 2i32 }
+        else { 1i32 }
+    antra.library.index_upsert(mut idx, antra.library.IdentityRecord {
+        path: plan.relative_path.clone(),
+        isrc: td.isrc.clone(),
+        track_id: td.url.clone(),
+        title: td.title.clone(),
+        artist: if td.artists.len() > 0u64 { td.artists[0u64].clone() } else { td.album_artist.clone() },
+        album: td.album.clone(),
+        quality_rank: qr,
+        size_bytes: bytes.len(),
+    })
+    let _ = antra.library.save_identity_index(root, idx)
+    let st: antra.library.LibraryState = antra.library.load_library_state(root)
+    st.total_organized = st.total_organized + 1u64
+    let _ = antra.library.save_library_state(root, st)
+    (plan.absolute_path, plan.filename)
+}
+
 priv fn fetch_with_retries(
     target: antra.resolver.StreamTarget,
     retries: u64,
@@ -1254,7 +1453,16 @@ pub fn run_pipeline_with_state(
         }
         let filename: str = antra.resolver.safe_stream_filename(
             title, extension_for_container(final_info.container))
-        let library_path: str = save_to_library(settings, filename, tagged_bytes)?
+        let td_org: antra.tagger.TagData = antra.tagger.tag_data_from_track(track)
+        let library_path: str = if settings.library_organize {
+            let is_album: bool = track.album.trim().len() > 0u64
+            let (saved_path, saved_name): (str, str) = save_organized_to_library(
+                settings, td_org, final_info, tagged_bytes, is_album, now_s)?
+            if saved_name.len() > 0u64 { filename = saved_name }
+            saved_path
+        } else {
+            save_to_library(settings, filename, tagged_bytes)?
+        }
         let sidecars: Vec<str> = Vec.new()
         let sidecar_failures: Vec<str> = Vec.new()
         let hook_executed: bool = false
@@ -1714,5 +1922,41 @@ test "run_pipeline writes configured sidecars, runs safe hook, and surfaces tag 
         assert !out2.hook_error.contains("LEAK_DL_SECRET")
         assert !out2.hook_error.contains("SECRET_KEY_P68B")
         assert std.sys.Fs.exists("/p68b-lib/Afterglow.flac")?
+    }
+}
+
+test "p69 run_pipeline organizes downloads using templates, prevents duplicates via index, and persists state" {
+    provide { std.sys.Env.Test, std.sys.MemFs, P68bDownloadHookProcess, antra.upstream.StubUpstreamHttp } {
+        std.sys.Fs.make_dir_all("/p69-dl")?
+        std.sys.Fs.make_dir_all("/tmp")?
+        std.sys.Env.Test.set("ANTRA_LIBRARY_ROOT", "/p69-dl")
+        std.sys.Env.Test.set("ANTRA_ALLOW_WRITES", "1")
+        std.sys.Env.Test.set("ANTRA_LIBRARY_ORGANIZE", "1")
+        std.sys.Env.Test.set("ANTRA_LIBRARY_FOLDER_TEMPLATE", "Albums/{album_artist}/{album}")
+        std.sys.Env.Test.set("ANTRA_LIBRARY_ALBUM_TEMPLATE", "{artist} - {title} [{quality}]")
+        std.sys.Env.Test.set("ANTRA_LIBRARY_CONFLICT_MODE", "rename")
+        std.sys.Env.Test.set("ANTRA_API_UPSTREAM_HOSTS", "tidal.example")
+        std.sys.Env.Test.set("TIDAL_MIRROR_URL", "https://tidal.example")
+        std.sys.Env.Test.set("ANTRA_DOWNLOAD_SAVE_TO_LIBRARY", "1")
+
+        let track: antra.catalog.TrackMetadata = dl_test_track("Horizon", .Some(10000i64))
+        track.isrc = .Some("USNEW2500001")
+        let flac24: Vec<u8> = synthetic_flac(96000u64, 24u64, 96000u64 * 10u64)
+        dl_stub_json(200u16, "{\"track_id\":\"h-1\",\"bitDepth\":24,\"sampleRate\":96000,\"audioQuality\":\"HI_RES\"}")
+        dl_stub_bytes(200u16, flac24)
+
+        let first: DownloadOutcome = run_pipeline(antra.config.load(), track, "lossless-24", 100u64, .None)?
+        assert first.library_path == "/p69-dl/Albums/Artist/Album/Artist - Horizon [24bit-96kHz].flac"
+        assert std.sys.Fs.exists(first.library_path)?
+        assert antra.library.load_identity_index("/p69-dl").entries.len() == 1u64
+        assert antra.library.load_library_state("/p69-dl").total_organized == 1u64
+
+        // Re-running with same ISRC reuses indexed track instead of creating a duplicate.
+        dl_stub_json(200u16, "{\"track_id\":\"h-2\",\"bitDepth\":24,\"sampleRate\":96000,\"audioQuality\":\"HI_RES\"}")
+        dl_stub_bytes(200u16, flac24)
+        let dup: DownloadOutcome = run_pipeline(antra.config.load(), track, "lossless-24", 101u64, .None)?
+        assert dup.library_path == first.library_path
+        assert antra.library.load_identity_index("/p69-dl").entries.len() == 1u64
+        assert antra.library.load_library_state("/p69-dl").total_organized == 1u64
     }
 }

@@ -993,10 +993,15 @@ priv fn handle_library_write(
         .Ok(value) => value,
         .Err(message) => return error_response_with_id(antra.errors.internal_error(message), request_id),
     }
+    let org_cfg: antra.library.OrganizerConfig = antra.library.organizer_config_from_settings(settings)
+    let dedup_mode: antra.library.DedupMode = match payload.mode {
+        .Some(m) => antra.library.parse_dedup_mode(m),
+        .None => org_cfg.dedup_mode,
+    }
     let report: std.json.Value = if kind == "dedupe.albums" {
-        antra.library.dedupe_duplicate_albums(resolved, payload.dry_run)
+        antra.library.dedupe_duplicate_albums_with_mode(resolved, payload.dry_run, dedup_mode)
     } else if kind == "dedupe.songs" {
-        antra.library.dedupe_duplicate_songs(resolved, payload.dry_run)
+        antra.library.dedupe_duplicate_songs_with_mode(resolved, payload.dry_run, dedup_mode)
     } else {
         antra.library.cleanup_project_junk(resolved, payload.dry_run)
     }
@@ -3178,6 +3183,67 @@ test "library write routes default dry_run gate writes execute jobs and reject b
         let sng_id: str = std.json.Value.parse(response_text(sng_exec))?.get("job_id")?.as_str() ?? ""
         let sng_poll: str = response_text(app_call(.Get, "/api/v1/jobs/${sng_id}", ""))
         assert sng_poll.contains("\"duplicate_tracks_deleted\":1")
+
+        let bad_mode: http.Response = app_call(.Post, "/api/v1/library/dedupe/songs", "Content-Type: application/json\r\nX-Request-ID: w-mode\r\n", "{\"dry_run\":true,\"mode\":\"bogus\"}")
+        assert bad_mode.status == 400u16
+        assert response_text(bad_mode).contains("\"code\":\"bad_request\"")
+    }
+}
+
+test "p69 dedupe songs route supports full_albums mode and rewrites m3u manifests" {
+    provide { std.sys.Env.Test, std.sys.Clock.Fixed, std.sys.MemFs, std.sys.Process.Test, antra.upstream.StubUpstreamHttp, AntraApp } {
+        std.sys.Env.Test.set("HOME", "/home/tester")
+        std.sys.Env.Test.set("ANTRA_ENGINE_PATH", "/missing-engine")
+        std.sys.Env.Test.set("ANTRA_LIBRARY_ROOT", "/p69http")
+        std.sys.Env.Test.set("ANTRA_ALLOW_WRITES", "1")
+        std.sys.Env.Test.set("ANTRA_API_RATE_LIMIT", "30")
+        std.sys.Fs.make_dir_all("/p69http/Albums/Artist/First (2021)")?
+        std.sys.Fs.make_dir_all("/p69http/Albums/Artist/Second (2022)")?
+        std.sys.Fs.make_dir_all("/p69http/Singles")?
+        std.sys.Fs.make_dir_all("/p69http/Playlists/Main")?
+        let td1: antra.tagger.TagData = antra.tagger.empty_tag_data()
+        td1.title = "Song"
+        td1.artists.push("Artist")
+        td1.album = "First"
+        td1.isrc = "USP690000001"
+        let flac_base: Vec<u8> = antra.download.synthetic_flac(44100u64, 16u64, 44100u64)
+        let (flac1_bytes, _r1): (Vec<u8>, antra.tagger.TagResult) = antra.tagger.apply_tags_to_bytes(
+            move flac_base, "flac", td1, antra.tagger.default_tag_options(), "")
+        let td2: antra.tagger.TagData = antra.tagger.empty_tag_data()
+        td2.title = "Song"
+        td2.artists.push("Artist")
+        td2.album = "Second"
+        td2.isrc = "USP690000001"
+        let flac_base2: Vec<u8> = antra.download.synthetic_flac(44100u64, 16u64, 44100u64)
+        let (flac2_bytes, _r2): (Vec<u8>, antra.tagger.TagResult) = antra.tagger.apply_tags_to_bytes(
+            move flac_base2, "flac", td2, antra.tagger.default_tag_options(), "")
+        let td3: antra.tagger.TagData = antra.tagger.empty_tag_data()
+        td3.title = "Song"
+        td3.artists.push("Artist")
+        td3.album = "Singles"
+        td3.isrc = "USP690000001"
+        let mp3_base: Vec<u8> = antra.download.synthetic_mp3(128u64)
+        let (mp3_bytes, _r3): (Vec<u8>, antra.tagger.TagResult) = antra.tagger.apply_tags_to_bytes(
+            move mp3_base, "mp3", td3, antra.tagger.default_tag_options(), "")
+        std.sys.Fs.write("/p69http/Albums/Artist/First (2021)/01 - Song.flac", flac1_bytes)?
+        std.sys.Fs.write("/p69http/Albums/Artist/Second (2022)/01 - Song.flac", flac2_bytes)?
+        std.sys.Fs.write("/p69http/Singles/01 - Song.mp3", mp3_bytes)?
+        std.sys.Fs.write("/p69http/Singles/01 - Song.nfo", std.bytes.of_str("<track/>"))?
+        std.sys.Fs.write("/p69http/Playlists/Main/Main.m3u", std.bytes.of_str("#EXTM3U\n../../Singles/01 - Song.mp3\n"))?
+
+        let resp: http.Response = app_call(.Post, "/api/v1/library/dedupe/songs", "Content-Type: application/json\r\nX-Request-ID: p69-fa\r\n", "{\"dry_run\":false,\"mode\":\"full_albums\"}")
+        assert resp.status == 202u16
+        let jid: str = std.json.Value.parse(response_text(resp))?.get("job_id")?.as_str() ?? ""
+        let poll: str = response_text(app_call(.Get, "/api/v1/jobs/${jid}", ""))
+        assert poll.contains("\"mode\":\"full_albums\"")
+        assert poll.contains("\"duplicate_tracks_deleted\":1")
+        assert poll.contains("\"sidecars_deleted\":1")
+        assert poll.contains("\"playlist_entries_rewritten\":1")
+        assert !std.sys.Fs.exists("/p69http/Singles/01 - Song.mp3")?
+        assert !std.sys.Fs.exists("/p69http/Singles/01 - Song.nfo")?
+        assert std.sys.Fs.exists("/p69http/Albums/Artist/First (2021)/01 - Song.flac")?
+        assert std.sys.Fs.exists("/p69http/Albums/Artist/Second (2022)/01 - Song.flac")?
+        assert std.sys.Fs.read_text("/p69http/Playlists/Main/Main.m3u")? == "#EXTM3U\n../../Albums/Artist/First (2021)/01 - Song.flac\n"
     }
 }
 
