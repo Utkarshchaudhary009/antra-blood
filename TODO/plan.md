@@ -700,7 +700,7 @@ of scope; only backend capabilities usable through the HTTP API, CLI, and librar
     enrichment, `fetch_lyrics`/`enrich_album_data` flag application, secret-free Spotify `sp_dc`
     handling, and opt-in live metadata probe.
 
-- [ ] P69: Library organizer and maintenance (working naming, identity index, state).
+- [x] P69: Library organizer and maintenance (working naming, identity index, state).
   - Scope: extend `src/library.blood` with template-based single-track, album-track, and folder
     naming across all 13 tokens (`{title}`, `{artist}`, `{album_artist}`, `{album}`, `{year}`,
     `{track}`, `{disc}`, `{genre}`, `{composer}`, `{isrc}`, `{codec}`, `{bitrate}`, `{quality}`),

@@ -61,6 +61,18 @@ pub struct Settings {
     pub post_download_hook: str
     pub post_download_hook_args: str
     pub post_download_hook_timeout_seconds: i64
+    pub library_organize: bool
+    pub library_single_template: str
+    pub library_album_template: str
+    pub library_folder_template: str
+    pub library_disc_mode: str
+    pub library_track_padding: i64
+    pub library_illegal_char_mode: str
+    pub library_whitespace_mode: str
+    pub library_flat: bool
+    pub library_conflict_mode: str
+    pub library_dedup_mode: str
+    pub library_playlist_folder: str
 }
 
 priv fn env_bool(name: str, fallback: bool) -> bool needs { std.sys.Env } {
@@ -277,6 +289,18 @@ pub fn load() -> Settings needs { std.sys.Env } {
         post_download_hook: env_trimmed("ANTRA_POST_DOWNLOAD_HOOK", ""),
         post_download_hook_args: env_trimmed("ANTRA_POST_DOWNLOAD_HOOK_ARGS", ""),
         post_download_hook_timeout_seconds: env_positive_int("ANTRA_POST_DOWNLOAD_HOOK_TIMEOUT_SECONDS", 30i64),
+        library_organize: env_bool("ANTRA_LIBRARY_ORGANIZE", false),
+        library_single_template: env_trimmed_or("ANTRA_LIBRARY_SINGLE_TEMPLATE", "{artist} - {title}"),
+        library_album_template: env_trimmed_or("ANTRA_LIBRARY_ALBUM_TEMPLATE", "{track} - {title}"),
+        library_folder_template: env_trimmed_or("ANTRA_LIBRARY_FOLDER_TEMPLATE", "Albums/{album_artist}/{album} ({year})"),
+        library_disc_mode: std.text.ascii_lower_str(env_trimmed_or("ANTRA_LIBRARY_DISC_MODE", "prefix")),
+        library_track_padding: env_positive_int("ANTRA_LIBRARY_TRACK_PADDING", 2i64),
+        library_illegal_char_mode: std.text.ascii_lower_str(env_trimmed_or("ANTRA_LIBRARY_ILLEGAL_CHARS", "replace")),
+        library_whitespace_mode: std.text.ascii_lower_str(env_trimmed_or("ANTRA_LIBRARY_WHITESPACE", "collapse")),
+        library_flat: env_bool("ANTRA_LIBRARY_FLAT", false),
+        library_conflict_mode: std.text.ascii_lower_str(env_trimmed_or("ANTRA_LIBRARY_CONFLICT_MODE", "rename")),
+        library_dedup_mode: std.text.ascii_lower_str(env_trimmed_or("ANTRA_LIBRARY_DEDUP_MODE", "smart")),
+        library_playlist_folder: env_trimmed_or("ANTRA_LIBRARY_PLAYLIST_FOLDER", "Playlists"),
     }
 }
 
@@ -727,5 +751,57 @@ test "p68c metadata enrichment env settings parse safely and keep sp_dc secret" 
         assert !snap.contains(sentinel)
         assert !snap.contains("sp_dc")
         assert !snap.contains("CustomAgent")
+    }
+}
+
+test "p69 library organizer env settings parse safely and keep snapshot unchanged" {
+    provide { std.sys.Env.Test } {
+        let d: Settings = load()
+        assert !d.library_organize
+        assert d.library_single_template == "{artist} - {title}"
+        assert d.library_album_template == "{track} - {title}"
+        assert d.library_folder_template == "Albums/{album_artist}/{album} ({year})"
+        assert d.library_disc_mode == "prefix"
+        assert d.library_track_padding == 2i64
+        assert d.library_illegal_char_mode == "replace"
+        assert d.library_whitespace_mode == "collapse"
+        assert !d.library_flat
+        assert d.library_conflict_mode == "rename"
+        assert d.library_dedup_mode == "smart"
+        assert d.library_playlist_folder == "Playlists"
+
+        std.sys.Env.Test.set("ANTRA_LIBRARY_ORGANIZE", "1")
+        std.sys.Env.Test.set("ANTRA_LIBRARY_SINGLE_TEMPLATE", " {artist}/{title} [{quality}] ")
+        std.sys.Env.Test.set("ANTRA_LIBRARY_ALBUM_TEMPLATE", " {disc}-{track} {title} ")
+        std.sys.Env.Test.set("ANTRA_LIBRARY_FOLDER_TEMPLATE", " Music/{album_artist}/{album} ")
+        std.sys.Env.Test.set("ANTRA_LIBRARY_DISC_MODE", " FOLDER ")
+        std.sys.Env.Test.set("ANTRA_LIBRARY_TRACK_PADDING", "3")
+        std.sys.Env.Test.set("ANTRA_LIBRARY_ILLEGAL_CHARS", " STRIP ")
+        std.sys.Env.Test.set("ANTRA_LIBRARY_WHITESPACE", " UNDERSCORE ")
+        std.sys.Env.Test.set("ANTRA_LIBRARY_FLAT", "true")
+        std.sys.Env.Test.set("ANTRA_LIBRARY_CONFLICT_MODE", " TAG_ONLY ")
+        std.sys.Env.Test.set("ANTRA_LIBRARY_DEDUP_MODE", " FULL_ALBUMS ")
+        std.sys.Env.Test.set("ANTRA_LIBRARY_PLAYLIST_FOLDER", " Mixes ")
+        let s: Settings = load()
+        assert s.library_organize
+        assert s.library_single_template == "{artist}/{title} [{quality}]"
+        assert s.library_album_template == "{disc}-{track} {title}"
+        assert s.library_folder_template == "Music/{album_artist}/{album}"
+        assert s.library_disc_mode == "folder"
+        assert s.library_track_padding == 3i64
+        assert s.library_illegal_char_mode == "strip"
+        assert s.library_whitespace_mode == "underscore"
+        assert s.library_flat
+        assert s.library_conflict_mode == "tag_only"
+        assert s.library_dedup_mode == "full_albums"
+        assert s.library_playlist_folder == "Mixes"
+
+        std.sys.Env.Test.set("ANTRA_LIBRARY_TRACK_PADDING", "0")
+        assert load().library_track_padding == 2i64
+
+        let snap: str = snapshot_json(s)
+        assert !snap.contains("library_single_template")
+        assert !snap.contains("library_playlist_folder")
+        assert !snap.contains("Mixes")
     }
 }
