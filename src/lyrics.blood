@@ -280,23 +280,22 @@ priv fn find_opt(haystack: str, needle: str) -> Option<u64> {
     }
 }
 
-pub fn redact_secret(text: str, secret: str) -> str {
-    let trimmed: str = secret.trim()
-    if trimmed.len() == 0u64 || !text.contains(trimmed) {
+priv fn replace_all_exact(text: str, needle: str, replacement: str) -> str {
+    if needle.len() == 0u64 || !text.contains(needle) {
         return text.clone()
     }
     let out: str = ""
     let cursor: u64 = 0u64
     let n: u64 = text.len()
-    let s_len: u64 = trimmed.len()
+    let s_len: u64 = needle.len()
     while cursor < n {
         let rest: str = text[cursor..n].clone()
-        match find_opt(rest, trimmed) {
+        match find_opt(rest, needle) {
             .Some(rel) => {
                 if rel > 0u64 {
                     out.push(rest[0u64..rel].clone())
                 }
-                out.push("[redacted]")
+                out.push(replacement)
                 cursor = cursor + rel + s_len
             },
             .None => {
@@ -304,6 +303,20 @@ pub fn redact_secret(text: str, secret: str) -> str {
                 break
             },
         }
+    }
+    out
+}
+
+pub fn redact_secret(text: str, secret: str) -> str {
+    let trimmed: str = secret.trim()
+    if trimmed.len() == 0u64 {
+        return text.clone()
+    }
+    let out: str = replace_all_exact(text, trimmed, "[redacted]")
+    let encoded: str = ""
+    std.url.encode_component(mut encoded, trimmed)
+    if encoded.len() > 0u64 && encoded != trimmed {
+        out = replace_all_exact(out, encoded, "[redacted]")
     }
     out
 }
@@ -1761,13 +1774,40 @@ priv fn parse_candidate_from_body(body: str) -> Option<CandidatePair> {
     .None
 }
 
+priv fn normalize_provider_base_url(raw: str) -> Option<str> {
+    let base: str = raw.trim()
+    while base.ends_with("/") {
+        base = base[..base.len() - 1u64].clone()
+    }
+    if base.len() <= 8u64 {
+        return .None
+    }
+    let lower: str = std.text.ascii_lower_str(base[..8u64].clone())
+    if lower != "https://" {
+        return .None
+    }
+    for i in 0..base.len() {
+        let b: u8 = base.byte(i)
+        if b <= 32u8 || b == 127u8 || b == 92u8 || b == 35u8 || b == 63u8 {
+            return .None
+        }
+    }
+    let rest: str = base[8u64..].clone()
+    let authority_end: u64 = find_opt(rest, "/") ?? rest.len()
+    let authority: str = rest[..authority_end].clone()
+    if authority.len() == 0u64 || authority.contains("@") {
+        return .None
+    }
+    .Some(base)
+}
+
 priv fn fetch_boidu(
     base_url: str,
     track: LyricsTrack,
 ) -> Option<CandidatePair> needs { antra.upstream.UpstreamHttp } fails { antra.errors.AppError } {
-    let base: str = base_url.trim()
-    if base.len() == 0u64 {
-        return .None
+    let base: str = match normalize_provider_base_url(base_url) {
+        .Some(v) => v,
+        .None => return .None,
     }
     let qs: str = ""
     push_query_param(mut qs, "s", track.title)
@@ -1793,9 +1833,9 @@ priv fn fetch_mirror_lyrics(
     api_key: str,
     track: LyricsTrack,
 ) -> Option<CandidatePair> needs { antra.upstream.UpstreamHttp } fails { antra.errors.AppError } {
-    let base: str = base_url.trim()
-    if base.len() == 0u64 {
-        return .None
+    let base: str = match normalize_provider_base_url(base_url) {
+        .Some(v) => v,
+        .None => return .None,
     }
     let qs: str = ""
     push_query_param(mut qs, "title", track.title)
@@ -3404,4 +3444,28 @@ test "p71 credential gating skips paid providers when unset and keeps errors sec
     assert !clean.message.contains(mxm_secret)
     assert !clean.message.contains(gen_secret)
     assert clean.message == "bad key [redacted] and [redacted]"
+
+    let enc_secret: str = "KEY+WITH/SLASH=1"
+    assert redact_secret("apikey=KEY%2BWITH%2FSLASH%3D1&raw=${enc_secret}", enc_secret) == "apikey=[redacted]&raw=[redacted]"
+
+    let unsafe_cfg: LyricsConfig = LyricsConfig {
+        boidu_base_url: "http://boidu.example",
+        apple_mirror_url: "https://apple.example?x=1",
+        deezer_mirror_url: "https://user@deezer.example",
+        mirror_api_key: "",
+        musixmatch_api_key: "",
+        genius_api_token: "",
+        cache_max_entries: 8u64,
+        cache_ttl_seconds: 60u64,
+    }
+    provide { antra.upstream.StubUpstreamHttp } {
+        stub_resp(404u16, "")
+        stub_resp(404u16, "")
+        stub_resp(404u16, "")
+        stub_resp(404u16, "")
+        let res: LyricsResult = fetch_lyrics_with_config(track, unsafe_cfg)
+        assert res.plain is .None
+        assert res.synced is .None
+        assert antra.upstream.UpstreamStubCtrl.call_count() == 4u64
+    }
 }
