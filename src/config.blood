@@ -27,6 +27,11 @@ pub struct Settings {
     pub artwork_cache_ttl_seconds: i64
     pub artwork_cache_max_entries: i64
     pub artwork_timeout_seconds: i64
+    pub boidu_lyrics_url: str
+    pub genius_api_token: str
+    pub musixmatch_api_key: str
+    pub lyrics_cache_ttl_seconds: i64
+    pub lyrics_cache_max_entries: i64
     pub spotify_client_id: str
     pub spotify_client_secret: str
     pub spotify_market: str
@@ -212,6 +217,9 @@ priv fn default_upstream_hosts() -> Vec<str> {
     out.push("api-partner.spotify.com")
     out.push("music.apple.com")
     out.push("soundcloud.com")
+    out.push("lyrics-api.boidu.dev")
+    out.push("api.musixmatch.com")
+    out.push("api.genius.com")
     out
 }
 
@@ -255,6 +263,11 @@ pub fn load() -> Settings needs { std.sys.Env } {
         artwork_cache_ttl_seconds: env_nonnegative_int("ANTRA_API_ARTWORK_CACHE_TTL_SECONDS", 86400i64),
         artwork_cache_max_entries: env_positive_int("ANTRA_API_ARTWORK_CACHE_MAX_ENTRIES", 256i64),
         artwork_timeout_seconds: env_positive_int("ANTRA_API_ARTWORK_TIMEOUT_SECONDS", 15i64),
+        boidu_lyrics_url: env_url("ANTRA_BOIDU_LYRICS_URL", "https://lyrics-api.boidu.dev"),
+        genius_api_token: env_trimmed("GENIUS_API_TOKEN", ""),
+        musixmatch_api_key: env_trimmed("MUSIXMATCH_API_KEY", ""),
+        lyrics_cache_ttl_seconds: env_nonnegative_int("ANTRA_LYRICS_CACHE_TTL_SECONDS", 86400i64),
+        lyrics_cache_max_entries: env_positive_int("ANTRA_LYRICS_CACHE_MAX_ENTRIES", 512i64),
         spotify_client_id: env_trimmed("SPOTIFY_CLIENT_ID", ""),
         spotify_client_secret: env_trimmed("SPOTIFY_CLIENT_SECRET", ""),
         spotify_market: env_trimmed_or("SPOTIFY_MARKET", "US"),
@@ -341,7 +354,7 @@ test "defaults match the reference contract" {
         assert s.rate_limit_per_minute == 120i64
         assert s.max_artwork_bytes == 8388608i64
         assert s.request_timeout_seconds == 60i64
-        assert s.upstream_hosts.len() == 14u64
+        assert s.upstream_hosts.len() == 17u64
         assert s.upstream_hosts[0u64] == "itunes.apple.com"
         assert s.upstream_hosts[1u64] == "api.spotify.com"
         assert s.upstream_hosts[2u64] == "accounts.spotify.com"
@@ -356,6 +369,9 @@ test "defaults match the reference contract" {
         assert s.upstream_hosts[11u64] == "api-partner.spotify.com"
         assert s.upstream_hosts[12u64] == "music.apple.com"
         assert s.upstream_hosts[13u64] == "soundcloud.com"
+        assert s.upstream_hosts[14u64] == "lyrics-api.boidu.dev"
+        assert s.upstream_hosts[15u64] == "api.musixmatch.com"
+        assert s.upstream_hosts[16u64] == "api.genius.com"
         assert s.upstream_timeout_seconds == 20i64
         assert s.upstream_max_response_bytes == 8388608i64
         assert s.upstream_max_redirects == 3i64
@@ -840,5 +856,43 @@ test "p70 artwork cache and timeout env settings parse safely and stay out of sn
         let snap: str = snapshot_json(s)
         assert !snap.contains("artwork_cache")
         assert !snap.contains("artwork_timeout")
+    }
+}
+
+test "p71 lyrics provider and cache env settings are parsed and stay secret-free in snapshots" {
+    provide { std.sys.Env.Test } {
+        let d: Settings = load()
+        assert d.boidu_lyrics_url == "https://lyrics-api.boidu.dev"
+        assert d.genius_api_token.len() == 0u64
+        assert d.musixmatch_api_key.len() == 0u64
+        assert d.lyrics_cache_ttl_seconds == 86400i64
+        assert d.lyrics_cache_max_entries == 512i64
+
+        std.sys.Env.Test.set("ANTRA_BOIDU_LYRICS_URL", " https://boidu.example/// ")
+        std.sys.Env.Test.set("GENIUS_API_TOKEN", "  SENTINEL_GENIUS_KEY  ")
+        std.sys.Env.Test.set("MUSIXMATCH_API_KEY", "  SENTINEL_MXM_KEY  ")
+        std.sys.Env.Test.set("ANTRA_LYRICS_CACHE_TTL_SECONDS", "120")
+        std.sys.Env.Test.set("ANTRA_LYRICS_CACHE_MAX_ENTRIES", "64")
+        let s: Settings = load()
+        assert s.boidu_lyrics_url == "https://boidu.example"
+        assert s.genius_api_token == "SENTINEL_GENIUS_KEY"
+        assert s.musixmatch_api_key == "SENTINEL_MXM_KEY"
+        assert s.lyrics_cache_ttl_seconds == 120i64
+        assert s.lyrics_cache_max_entries == 64i64
+
+        std.sys.Env.Test.set("ANTRA_LYRICS_CACHE_TTL_SECONDS", "0")
+        assert load().lyrics_cache_ttl_seconds == 0i64
+        std.sys.Env.Test.set("ANTRA_LYRICS_CACHE_TTL_SECONDS", "-5")
+        std.sys.Env.Test.set("ANTRA_LYRICS_CACHE_MAX_ENTRIES", "0")
+        let fb: Settings = load()
+        assert fb.lyrics_cache_ttl_seconds == 86400i64
+        assert fb.lyrics_cache_max_entries == 512i64
+
+        let snap: str = snapshot_json(s)
+        assert !snap.contains("SENTINEL_GENIUS_KEY")
+        assert !snap.contains("SENTINEL_MXM_KEY")
+        assert !snap.contains("genius_api_token")
+        assert !snap.contains("musixmatch_api_key")
+        assert !snap.contains("lyrics_cache")
     }
 }

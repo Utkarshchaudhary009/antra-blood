@@ -864,9 +864,10 @@ priv fn prepare_tags(data: TagData, opts: TagOptions) -> PreparedTags {
     if !opts.write_barcode && data.barcode.trim().len() > 0u64 { skipped.push("barcode") }
     let out_iswc: str = if opts.write_iswc { capped_text(data.iswc, 64u64) } else { "" }
     if !opts.write_iswc && data.iswc.trim().len() > 0u64 { skipped.push("iswc") }
-    let out_lyrics: str = if opts.write_lyrics { capped_text(data.lyrics_plain, MAX_TAG_TEXT_BYTES) } else { "" }
+    let out_lyrics: str = if opts.write_lyrics { capped_text(antra.lyrics.normalize_newlines(data.lyrics_plain), MAX_TAG_TEXT_BYTES) } else { "" }
     if !opts.write_lyrics && data.lyrics_plain.trim().len() > 0u64 { skipped.push("lyrics") }
-    let out_synced: str = if opts.write_synced_lyrics { capped_text(data.lyrics_synced, MAX_TAG_TEXT_BYTES) } else { "" }
+    let cleaned_synced: str = antra.lyrics.strip_word_tags(antra.lyrics.normalize_newlines(data.lyrics_synced))
+    let out_synced: str = if opts.write_synced_lyrics { capped_text(cleaned_synced, MAX_TAG_TEXT_BYTES) } else { "" }
     if !opts.write_synced_lyrics && data.lyrics_synced.trim().len() > 0u64 { skipped.push("synced_lyrics") }
     let out_prov: str = if opts.provenance { PROVENANCE_VALUE } else { "" }
 
@@ -2616,12 +2617,33 @@ priv fn safe_leaf_only(raw: str) -> str {
     if clean.len() == 0u64 || clean == "." || clean == ".." { "track" } else { clean }
 }
 
+pub fn apply_lyrics_result(mut data: TagData, lyrics: antra.lyrics.LyricsResult) {
+    match lyrics.plain {
+        .Some(p) => {
+            let clean: str = antra.lyrics.normalize_newlines(p).trim()
+            if clean.len() > 0u64 {
+                data.lyrics_plain = clean
+            }
+        },
+        .None => {},
+    }
+    match lyrics.synced {
+        .Some(s) => {
+            let clean: str = antra.lyrics.strip_word_tags(antra.lyrics.normalize_newlines(s)).trim()
+            if clean.len() > 0u64 {
+                data.lyrics_synced = clean
+            }
+        },
+        .None => {},
+    }
+}
+
 pub fn render_lrc_sidecar(data: TagData) -> str {
-    normalize_lyric_text(data.lyrics_synced)
+    normalize_lyric_text(antra.lyrics.strip_word_tags(antra.lyrics.normalize_newlines(data.lyrics_synced)))
 }
 
 pub fn render_txt_sidecar(data: TagData) -> str {
-    normalize_lyric_text(data.lyrics_plain)
+    normalize_lyric_text(antra.lyrics.normalize_newlines(data.lyrics_plain))
 }
 
 pub fn render_cue_sidecar(data: TagData, audio_leaf: str, opts: TagOptions) -> str {
@@ -4272,5 +4294,85 @@ test "post-download hook enforces allowlisted tokens, no shell, scrubbed env, ti
         let miss_res: HookResult = run_post_download_hook(cfg_miss, ctx)
         assert !miss_res.executed && !miss_res.ok
         assert miss_res.error.contains("not found")
+    }
+}
+
+test "p71 embedded and sidecar lyrics round-trip across FLAC MP3 MP4 and enforce path safety" {
+    provide { std.sys.Env.Test, std.sys.MemFs } {
+        std.sys.Fs.make_dir_all("/music")?
+        let root: str = "/music"
+        let lyrics: antra.lyrics.LyricsResult = antra.lyrics.LyricsResult {
+            plain: .Some("Line one\nLine two\nLine three"),
+            synced: .Some("[00:01.00]<00:01.00>Line <00:01.40>one\r\n[00:02.00]Line two\r\n[00:03.00]Line three"),
+            has_timing: true,
+            line_count: 3i64,
+        }
+        let expected_synced: str = "[00:01.00]Line one\n[00:02.00]Line two\n[00:03.00]Line three"
+        let expected_plain: str = "Line one\nLine two\nLine three"
+        let data: TagData = empty_tag_data()
+        data.title = "Lyric Song"
+        apply_lyrics_result(mut data, lyrics)
+        let opts: TagOptions = default_tag_options()
+        let stash: StashPolicy = default_stash_policy()
+        stash.enabled = false
+        let sidecars: SidecarOptions = no_sidecars()
+        sidecars.write_lrc = true
+        sidecars.write_txt = true
+
+        // FLAC round-trip (embedded + .lrc/.txt sidecars)
+        let flac_path: str = "/music/song.flac"
+        std.sys.Fs.write(flac_path, antra.download.synthetic_flac(44100u64, 16u64, 44100u64))?
+        let flac_out: TagFileOutcome = tag_file_with_context(root, flac_path, data, opts, stash, sidecars, 1000u64)?
+        assert flac_out.tag.tagged
+        assert flac_out.sidecars.written.len() == 2u64
+        let flac_read: antra.lyrics.LyricsResult = antra.lyrics.read_file_lyrics(root, flac_path)?
+        assert flac_read.has_timing == true
+        assert flac_read.line_count == 3i64
+        assert flac_read.synced == .Some(expected_synced.clone())
+        assert flac_read.plain == .Some(expected_plain.clone())
+
+        // Sidecar-only reading when audio has no embedded lyrics
+        let bare_path: str = "/music/bare.flac"
+        std.sys.Fs.write(bare_path, antra.download.synthetic_flac(44100u64, 16u64, 44100u64))?
+        std.sys.Fs.write("/music/bare.lrc", std.bytes.of_str(expected_synced))?
+        std.sys.Fs.write("/music/bare.txt", std.bytes.of_str(expected_plain))?
+        let bare_read: antra.lyrics.LyricsResult = antra.lyrics.read_file_lyrics(root, bare_path)?
+        assert bare_read.has_timing == true
+        assert bare_read.synced == .Some(expected_synced.clone())
+        assert bare_read.plain == .Some(expected_plain.clone())
+
+        // MP3 embedded round-trip (ID3v2.4 USLT + SYLT + TXXX:SYNCEDLYRICS)
+        let mp3_raw: Vec<u8> = antra.download.synthetic_mp3(1200u64)
+        let (mp3_tagged, mp3_res): (Vec<u8>, TagResult) = apply_tags_to_bytes(move mp3_raw, "mp3", data, opts, "/music/song.mp3")
+        assert mp3_res.tagged
+        let mp3_read: antra.lyrics.LyricsResult = antra.lyrics.read_embedded_lyrics(mp3_tagged.view_of(), ".mp3")
+        assert mp3_read.has_timing == true
+        assert mp3_read.synced == .Some(expected_synced.clone())
+        assert mp3_read.plain == .Some(expected_plain.clone())
+
+        // MP4 embedded round-trip (©lyr + ----:com.apple.iTunes:SYNCEDLYRICS)
+        let mp4_raw: Vec<u8> = antra.download.synthetic_mp4("mp4a", 0u8, 12u64)
+        let (mp4_tagged, mp4_res): (Vec<u8>, TagResult) = apply_tags_to_bytes(move mp4_raw, "mp4", data, opts, "/music/song.m4a")
+        assert mp4_res.tagged
+        let mp4_read: antra.lyrics.LyricsResult = antra.lyrics.read_embedded_lyrics(mp4_tagged.view_of(), ".m4a")
+        assert mp4_read.has_timing == true
+        assert mp4_read.synced == .Some(expected_synced)
+        assert mp4_read.plain == .Some(expected_plain)
+
+        // Path traversal rejected
+        let trav_failed: bool = try {
+            let _: antra.lyrics.LyricsResult = antra.lyrics.read_file_lyrics(root, "../etc/passwd")?
+            false
+        } catch {
+            antra.errors.AppError { .. } => true,
+        }
+        assert trav_failed
+        let out_failed: bool = try {
+            let _: antra.lyrics.LyricsResult = antra.lyrics.read_sidecar_lyrics(root, "/outside/song.flac")?
+            false
+        } catch {
+            antra.errors.AppError { .. } => true,
+        }
+        assert out_failed
     }
 }
