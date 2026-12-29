@@ -27,6 +27,11 @@ pub struct Settings {
     pub spotify_client_id: str
     pub spotify_client_secret: str
     pub spotify_market: str
+    pub spotify_sp_dc: str
+    pub musicbrainz_user_agent: str
+    pub metadata_max_pages: i64
+    pub metadata_max_tracks: i64
+    pub isrc_cache_max_entries: i64
     pub tidal_mirror_url: str
     pub qobuz_mirror_url: str
     pub deezer_mirror_url: str
@@ -185,6 +190,13 @@ priv fn default_upstream_hosts() -> Vec<str> {
     out.push("lrc.red")
     out.push("lyricsplus.binimum.org")
     out.push("lyricsplus.prjktla.my.id")
+    out.push("api.deezer.com")
+    out.push("musicbrainz.org")
+    out.push("api.song.link")
+    out.push("open.spotify.com")
+    out.push("api-partner.spotify.com")
+    out.push("music.apple.com")
+    out.push("soundcloud.com")
     out
 }
 
@@ -228,6 +240,14 @@ pub fn load() -> Settings needs { std.sys.Env } {
         spotify_client_id: env_trimmed("SPOTIFY_CLIENT_ID", ""),
         spotify_client_secret: env_trimmed("SPOTIFY_CLIENT_SECRET", ""),
         spotify_market: env_trimmed_or("SPOTIFY_MARKET", "US"),
+        spotify_sp_dc: env_trimmed("SPOTIFY_SP_DC", ""),
+        musicbrainz_user_agent: env_trimmed_or(
+            "ANTRA_MUSICBRAINZ_USER_AGENT",
+            "Antra/1.0.0 (+https://github.com/Utkarshchaudhary009/antra-blood)",
+        ),
+        metadata_max_pages: env_positive_int("ANTRA_METADATA_MAX_PAGES", 20i64),
+        metadata_max_tracks: env_positive_int("ANTRA_METADATA_MAX_TRACKS", 2000i64),
+        isrc_cache_max_entries: env_positive_int("ANTRA_ISRC_CACHE_MAX_ENTRIES", 1024i64),
         tidal_mirror_url: env_url("TIDAL_MIRROR_URL", ""),
         qobuz_mirror_url: env_url("QOBUZ_MIRROR_URL", ""),
         deezer_mirror_url: env_url("DEEZER_MIRROR_URL", ""),
@@ -291,7 +311,7 @@ test "defaults match the reference contract" {
         assert s.rate_limit_per_minute == 120i64
         assert s.max_artwork_bytes == 8388608i64
         assert s.request_timeout_seconds == 60i64
-        assert s.upstream_hosts.len() == 7u64
+        assert s.upstream_hosts.len() == 14u64
         assert s.upstream_hosts[0u64] == "itunes.apple.com"
         assert s.upstream_hosts[1u64] == "api.spotify.com"
         assert s.upstream_hosts[2u64] == "accounts.spotify.com"
@@ -299,6 +319,13 @@ test "defaults match the reference contract" {
         assert s.upstream_hosts[4u64] == "lrc.red"
         assert s.upstream_hosts[5u64] == "lyricsplus.binimum.org"
         assert s.upstream_hosts[6u64] == "lyricsplus.prjktla.my.id"
+        assert s.upstream_hosts[7u64] == "api.deezer.com"
+        assert s.upstream_hosts[8u64] == "musicbrainz.org"
+        assert s.upstream_hosts[9u64] == "api.song.link"
+        assert s.upstream_hosts[10u64] == "open.spotify.com"
+        assert s.upstream_hosts[11u64] == "api-partner.spotify.com"
+        assert s.upstream_hosts[12u64] == "music.apple.com"
+        assert s.upstream_hosts[13u64] == "soundcloud.com"
         assert s.upstream_timeout_seconds == 20i64
         assert s.upstream_max_response_bytes == 8388608i64
         assert s.upstream_max_redirects == 3i64
@@ -663,5 +690,42 @@ test "p68b stash sidecar and hook env settings parse safely and stay out of snap
         assert !snap.contains("post_download_hook")
         assert !snap.contains("stash")
         assert !snap.contains("sidecars")
+    }
+}
+
+test "p68c metadata enrichment env settings parse safely and keep sp_dc secret" {
+    provide { std.sys.Env.Test } {
+        let d: Settings = load()
+        assert d.spotify_sp_dc.len() == 0u64
+        assert d.musicbrainz_user_agent.starts_with("Antra/")
+        assert d.metadata_max_pages == 20i64
+        assert d.metadata_max_tracks == 2000i64
+        assert d.isrc_cache_max_entries == 1024i64
+
+        let sentinel: str = "SP_DC_SENTINEL_8842_DO_NOT_LEAK"
+        std.sys.Env.Test.set("SPOTIFY_SP_DC", " ${sentinel} ")
+        std.sys.Env.Test.set("ANTRA_MUSICBRAINZ_USER_AGENT", " CustomAgent/2.0 ")
+        std.sys.Env.Test.set("ANTRA_METADATA_MAX_PAGES", "12")
+        std.sys.Env.Test.set("ANTRA_METADATA_MAX_TRACKS", "500")
+        std.sys.Env.Test.set("ANTRA_ISRC_CACHE_MAX_ENTRIES", "256")
+        let s: Settings = load()
+        assert s.spotify_sp_dc == sentinel
+        assert s.musicbrainz_user_agent == "CustomAgent/2.0"
+        assert s.metadata_max_pages == 12i64
+        assert s.metadata_max_tracks == 500i64
+        assert s.isrc_cache_max_entries == 256i64
+
+        std.sys.Env.Test.set("ANTRA_METADATA_MAX_PAGES", "0")
+        std.sys.Env.Test.set("ANTRA_METADATA_MAX_TRACKS", "-5")
+        std.sys.Env.Test.set("ANTRA_ISRC_CACHE_MAX_ENTRIES", "bad")
+        let fb: Settings = load()
+        assert fb.metadata_max_pages == 20i64
+        assert fb.metadata_max_tracks == 2000i64
+        assert fb.isrc_cache_max_entries == 1024i64
+
+        let snap: str = snapshot_json(s)
+        assert !snap.contains(sentinel)
+        assert !snap.contains("sp_dc")
+        assert !snap.contains("CustomAgent")
     }
 }
