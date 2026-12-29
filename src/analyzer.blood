@@ -2028,19 +2028,24 @@ priv fn read_regular_confined_bounded(
         if fmeta.len > max_bytes {
             fail antra.errors.bad_request("audio file exceeds configured analyzer byte limit")
         }
-        let out: Vec<u8> = Vec.new()
-        let buf: std.bytes.Bytes = std.bytes.Bytes.with_capacity(if fmeta.len > 0u64 { fmeta.len } else { 1u64 })
+        let out: Vec<u8> = Vec.with_capacity(fmeta.len)
+        let chunk: std.bytes.Bytes = std.bytes.Bytes.with_capacity(65536u64)
         let got: u64 = 0u64
         while got < fmeta.len {
-            let want: u64 = fmeta.len - got
-            let n: u64 = std.sys.Fs.read_at(fd, got, want, mut buf)?
-            if n == 0u64 || n > want {
+            let remaining: u64 = fmeta.len - got
+            let want: u64 = if remaining > 65536u64 { 65536u64 } else { remaining }
+            chunk.clear()
+            let n: u64 = std.sys.Fs.read_at(fd, got, want, mut chunk)?
+            let view: [u8] = chunk.view_of()
+            if n == 0u64 || n > want || view.len() < n {
                 fail antra.errors.internal_error("unexpected short read on audio file")
             }
+            if out.len() + n > max_bytes {
+                fail antra.errors.bad_request("audio file exceeds configured analyzer byte limit")
+            }
+            for i in 0..n { out.push_byte(view[i]) }
             got += n
         }
-        let view: [u8] = buf.view_of()
-        for i in 0..view.len() { out.push_byte(view[i]) }
         .Ok { value: out }
     } catch {
         std.sys.IoError { .. } => .Err { error: antra.errors.internal_error("failed to read audio file for analysis") },
@@ -2665,6 +2670,14 @@ test "analyzer supports verbatim FLAC, ReplayGain round-trip, batch album gain, 
         let v_bad: VerificationReport = verify_audio_bytes(short.view_of(), "/lib/bad.wav", .None, "", s)?
         assert !v_bad.ok
         assert v_bad.truncated
+
+        // Multi-chunk read (> 128 KiB across 64 KiB chunks) preserves exact byte length
+        let big_wav: Vec<u8> = synthetic_wav_sine(44100u64, 440.0, 0.5, 1600u64)
+        let big_len: u64 = big_wav.len()
+        assert big_len > 131072u64
+        std.sys.Fs.write("/lib/big.wav", big_wav)?
+        let (_, read_back): (str, Vec<u8>) = read_regular_confined_bounded("/lib", "/lib/big.wav", MAX_ANALYSIS_FILE_BYTES)?
+        assert read_back.len() == big_len
 
         // Missing fpcalc returns explicit actionable error
         let fp_probe: Vec<u8> = synthetic_flac_verbatim_sine(44100u64, 440.0, 0.5, 500u64)
