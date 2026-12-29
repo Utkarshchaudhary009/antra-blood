@@ -1,0 +1,2935 @@
+namespace antra.discovery
+
+pub const DEFAULT_ARTWORK_CACHE_TTL_SECONDS: u64 = 86_400u64
+pub const DEFAULT_ARTWORK_CACHE_MAX_ENTRIES: u64 = 256u64
+pub const DEFAULT_ARTWORK_TIMEOUT_SECONDS: u64 = 15u64
+pub const MAX_ARTWORK_CACHE_TOTAL_BYTES: u64 = 67_108_864u64
+pub const MAX_ARTWORK_CACHE_ENTRY_BYTES: u64 = 16_777_216u64
+pub const MAX_AVAILABILITY_MARKETS: u64 = 20u64
+pub const MIN_ARTWORK_SIZE: i64 = 16i64
+pub const MAX_ARTWORK_SIZE: i64 = 3000i64
+pub const MAX_DISCOGRAPHY_LIMIT: u64 = 200u64
+pub const MAX_DISCOVERY_LIMIT: u64 = 100u64
+priv const MAX_ARTWORK_URL_BYTES: u64 = 4096u64
+priv const MAX_STOREFRONT_MARKETS_RETURNED: u64 = 200u64
+
+// ── Shared helpers ───────────────────────────────────────────────────────────
+
+priv fn put_opt_str(mut o: std.json.ObjectBuilder, key: str, value: Option<str>) {
+    match value {
+        .Some(v) => antra.jsonutil.put_str(mut o, key, v),
+        .None => antra.jsonutil.put_null(mut o, key),
+    }
+}
+
+priv fn put_opt_i64(mut o: std.json.ObjectBuilder, key: str, value: Option<i64>) {
+    match value {
+        .Some(v) => antra.jsonutil.put_i64(mut o, key, v),
+        .None => antra.jsonutil.put_null(mut o, key),
+    }
+}
+
+priv fn opt_nonempty(raw: Option<str>) -> Option<str> {
+    match raw {
+        .Some(v) => {
+            let t: str = v.trim().clone()
+            if t.len() == 0u64 { .None } else { .Some(t) }
+        },
+        .None => .None,
+    }
+}
+
+pub fn normalize_storefront(raw: str) -> str fails { antra.errors.AppError } {
+    let trimmed: str = raw.trim().clone()
+    if trimmed.len() == 0u64 {
+        return "us"
+    }
+    if !antra.catalog.is_two_letter_storefront(trimmed) {
+        fail antra.errors.bad_request("storefront must be a 2-letter country code")
+    }
+    std.text.ascii_lower_str(trimmed)
+}
+
+pub fn validate_discovery_source(raw: str, allow_amazon: bool) -> str fails { antra.errors.AppError } {
+    let lower: str = std.text.ascii_lower_str(raw.trim())
+    if lower.len() == 0u64 || lower == "apple" {
+        return "apple"
+    }
+    if lower == "spotify" {
+        return "spotify"
+    }
+    if allow_amazon && lower == "amazon" {
+        return "amazon"
+    }
+    if allow_amazon {
+        fail antra.errors.bad_request("source must be apple, spotify, or amazon")
+    }
+    fail antra.errors.bad_request("source must be apple or spotify")
+}
+
+pub fn validate_genre_id(raw: Option<str>) -> Option<str> fails { antra.errors.AppError } {
+    match raw {
+        .None => .None,
+        .Some(v) => {
+            let t: str = v.trim().clone()
+            if t.len() == 0u64 {
+                return .None
+            }
+            if t.len() > 16u64 || !antra.catalog.all_digits(t) {
+                fail antra.errors.bad_request("genre_id must be digits")
+            }
+            .Some(t)
+        },
+    }
+}
+
+priv fn parse_json_object(text: str, label: str) -> std.json.Value fails { antra.errors.AppError } {
+    if text.trim().len() == 0u64 {
+        fail antra.errors.upstream_error("upstream ${label} response was empty")
+    }
+    let parsed: std.json.Value = try {
+        std.json.Value.parse(text)?
+    } catch {
+        std.json.Bad { .. } => fail antra.errors.upstream_error(
+            "upstream ${label} response was not valid JSON"),
+    }
+    if !parsed.is_object() {
+        fail antra.errors.upstream_error("upstream ${label} response must be a JSON object")
+    }
+    parsed
+}
+
+priv fn fetch_json_status(
+    url: str,
+    bearer: str,
+    label: str,
+) -> (u16, str) needs { antra.upstream.UpstreamHttp } fails { antra.errors.AppError } {
+    let req: antra.upstream.UpstreamRequest = antra.upstream.UpstreamRequest.get(url)
+        .with_header("Accept", "application/json")
+    if bearer.len() > 0u64 {
+        req = req.with_bearer(bearer)
+    }
+    let resp: antra.upstream.UpstreamResponse = antra.upstream.UpstreamHttp.send(req)?
+    let text: str = resp.text()?
+    let _ = label
+    (resp.status, text)
+}
+
+priv fn fetch_json_ok(
+    url: str,
+    label: str,
+) -> std.json.Value needs { antra.upstream.UpstreamHttp } fails { antra.errors.AppError } {
+    let (status, text): (u16, str) = fetch_json_status(url, "", label)?
+    if status < 200u16 || status >= 300u16 {
+        fail antra.errors.upstream_error("upstream ${label} request failed with HTTP ${status}")
+    }
+    parse_json_object(text, label)?
+}
+
+priv fn url_scheme_and_host(raw: str) -> (str, str, str, str) fails { antra.errors.AppError } {
+    if raw.len() == 0u64 || raw.len() > MAX_ARTWORK_URL_BYTES {
+        fail antra.errors.unsafe_request("URL is invalid")
+    }
+    for i in 0..raw.len() {
+        let b: u8 = raw.byte(i)
+        if b <= 32u8 || b == 127u8 {
+            fail antra.errors.unsafe_request("URL contains invalid characters")
+        }
+    }
+    if raw.contains("\\") {
+        fail antra.errors.unsafe_request("URL must not contain backslashes")
+    }
+    let sep: u64 = raw.find("://") ?? raw.len()
+    if sep == 0u64 || sep + 3u64 >= raw.len() {
+        fail antra.errors.unsafe_request("URL must be http(s)")
+    }
+    let scheme: str = std.text.ascii_lower_str(raw[0..sep].clone())
+    if scheme != "http" && scheme != "https" {
+        fail antra.errors.unsafe_request("URL must be http(s)")
+    }
+    let rest: str = raw[sep + 3u64..].clone()
+    let end: u64 = rest.len()
+    let i: u64 = 0u64
+    let scanning: bool = true
+    while i < rest.len() && scanning {
+        let b: u8 = rest.byte(i)
+        if b == 47u8 || b == 63u8 || b == 35u8 {
+            end = i
+            scanning = false
+        } else {
+            i = i + 1u64
+        }
+    }
+    let authority: str = rest[0..end].clone()
+    let tail: str = rest[end..].clone()
+    if authority.len() == 0u64 {
+        fail antra.errors.unsafe_request("URL host is missing")
+    }
+    let path_end: u64 = tail.find("?") ?? tail.len()
+    let hash_pos: u64 = tail.find("#") ?? tail.len()
+    let clean_path_end: u64 = if path_end < hash_pos { path_end } else { hash_pos }
+    let path: str = if tail.len() == 0u64 { "/" } else { tail[0..clean_path_end].clone() }
+    let query: str = if path_end < hash_pos {
+        tail[path_end + 1u64..hash_pos].clone()
+    } else {
+        ""
+    }
+    (scheme, authority, path, query)
+}
+
+priv fn host_matches_allowlist(host: str, allowed_hosts: Vec<str>) -> bool {
+    if host.len() == 0u64 {
+        return false
+    }
+    for entry in allowed_hosts {
+        let candidate: str = std.text.ascii_lower_str(entry.trim())
+        if candidate.len() > 0u64 {
+            if host == candidate || host.ends_with(".${candidate}") {
+                return true
+            }
+        }
+    }
+    false
+}
+
+priv fn json_label_field(obj: std.json.Value, key: str) -> Option<str> {
+    match antra.catalog.json_field(obj, key) {
+        .Some(inner) => opt_nonempty(antra.catalog.json_string(inner, "label")),
+        .None => .None,
+    }
+}
+
+priv fn ascii_contains_ci(haystack: str, needle: str) -> bool {
+    std.text.ascii_lower_str(haystack).contains(std.text.ascii_lower_str(needle))
+}
+
+// ── Artist discography ───────────────────────────────────────────────────────
+
+@derive(std.Eq)
+pub struct DiscographyArtist {
+    pub id: str
+    pub name: str
+    pub url: str
+    pub source: str
+    pub artwork_url: Option<str>
+}
+
+@derive(std.Eq)
+pub struct DiscographyRelease {
+    pub id: str
+    pub title: str
+    pub artist: str
+    pub release_type: str
+    pub release_date: Option<str>
+    pub year: Option<i64>
+    pub track_count: i64
+    pub url: str
+    pub artwork_url: Option<str>
+    pub source: str
+    pub explicit: bool
+    pub genre: Option<str>
+}
+
+@derive(Copy, std.Eq)
+pub struct DiscographyCounts {
+    pub album: i64
+    pub ep: i64
+    pub single: i64
+    pub compilation: i64
+    pub live: i64
+    pub appears_on: i64
+}
+
+@derive(std.Eq)
+pub struct DiscographyResponse {
+    pub artist: DiscographyArtist
+    pub source: str
+    pub storefront: str
+    pub total_count: i64
+    pub offset: u64
+    pub limit: u64
+    pub has_more: bool
+    pub next_offset: Option<i64>
+    pub counts: DiscographyCounts
+    pub items: Vec<DiscographyRelease>
+}
+
+pub struct DiscographyQuery {
+    pub artist_url: Option<str>
+    pub artist_name: Option<str>
+    pub source: str
+    pub storefront: str
+    pub release_type: str
+    pub limit: u64
+    pub offset: u64
+}
+
+@derive(std.Eq)
+pub enum ArtistTarget {
+    AppleArtist { storefront: str, id: str }
+    SpotifyArtist { id: str }
+    AmazonArtist { host: str, id: str, canonical_url: str }
+}
+
+pub fn parse_artist_url(raw_url: str) -> ArtistTarget fails { antra.errors.AppError } {
+    let trimmed: str = raw_url.trim().clone()
+    let (scheme, authority, path, _query): (str, str, str, str) = url_scheme_and_host(trimmed)?
+    if scheme != "https" && scheme != "http" {
+        fail antra.errors.bad_request("artist_url must be http(s)")
+    }
+    if authority.contains("@") {
+        fail antra.errors.unsafe_request("artist_url must not contain userinfo")
+    }
+    let colon: u64 = authority.find(":") ?? authority.len()
+    let host: str = std.text.ascii_lower_str(authority[0..colon].clone())
+    let segs: Vec<str> = antra.catalog.split_path_segments(path)
+
+    if host == "music.apple.com" || host == "itunes.apple.com" {
+        let idx: u64 = 0u64
+        let storefront: str = "us"
+        if segs.len() > 0u64 && antra.catalog.is_two_letter_storefront(segs[0u64]) {
+            storefront = std.text.ascii_lower_str(segs[0u64])
+            idx = 1u64
+        }
+        if idx + 1u64 >= segs.len() || std.text.ascii_lower_str(segs[idx]) != "artist" {
+            fail antra.errors.bad_request("invalid Apple Music artist URL")
+        }
+        let id: str = segs[segs.len() - 1u64].clone()
+        if !antra.catalog.all_digits(id) {
+            fail antra.errors.bad_request("invalid Apple Music artist id")
+        }
+        return ArtistTarget.AppleArtist { storefront, id }
+    }
+
+    if host == "open.spotify.com" {
+        let idx: u64 = 0u64
+        if segs.len() > 0u64 && std.text.ascii_lower_str(segs[0u64]).starts_with("intl-") {
+            idx = 1u64
+        }
+        if segs.len() - idx != 2u64 || std.text.ascii_lower_str(segs[idx]) != "artist" {
+            fail antra.errors.bad_request("invalid Spotify artist URL")
+        }
+        let id: str = segs[idx + 1u64].clone()
+        if !antra.catalog.is_spotify_id(id) {
+            fail antra.errors.bad_request("invalid Spotify artist id")
+        }
+        return ArtistTarget.SpotifyArtist { id }
+    }
+
+    if antra.catalog.is_amazon_music_host(host) {
+        if segs.len() >= 2u64 && std.text.ascii_lower_str(segs[0u64]) == "artists" {
+            let id: str = segs[1u64].clone()
+            if id.len() > 0u64 && id.len() <= 64u64 {
+                let canonical: str = "https://${host}/artists/${id}"
+                return ArtistTarget.AmazonArtist { host, id, canonical_url: canonical }
+            }
+        }
+        fail antra.errors.bad_request("invalid Amazon Music artist URL")
+    }
+
+    fail antra.errors.bad_request("unsupported artist URL host")
+}
+
+pub fn validate_release_type_filter(raw: Option<str>) -> str fails { antra.errors.AppError } {
+    match raw {
+        .None => "all",
+        .Some(v) => {
+            let low: str = std.text.ascii_lower_str(v.trim())
+            if low.len() == 0u64 || low == "all" {
+                "all"
+            } else if low == "album" || low == "ep" || low == "single"
+                || low == "compilation" || low == "live" || low == "appears_on" {
+                low
+            } else {
+                fail antra.errors.bad_request("release_type must be all, album, ep, single, compilation, live, or appears_on")
+            }
+        },
+    }
+}
+
+pub fn classify_release_type(
+    title: str,
+    artist: str,
+    track_count: i64,
+    raw_group: str,
+    raw_type: str,
+) -> str {
+    let group_low: str = std.text.ascii_lower_str(raw_group.trim())
+    let type_low: str = std.text.ascii_lower_str(raw_type.trim())
+    let title_low: str = std.text.ascii_lower_str(title.trim())
+    let artist_low: str = std.text.ascii_lower_str(artist.trim())
+
+    if group_low == "appears_on" {
+        return "appears_on"
+    }
+    if group_low == "compilation" || type_low == "compilation" || artist_low == "various artists" {
+        return "compilation"
+    }
+    if title_low.contains("(live") || title_low.contains("[live")
+        || title_low.ends_with(" - live") || title_low.ends_with(" live") {
+        return "live"
+    }
+    if title_low.ends_with(" - ep") || title_low.ends_with(" (ep)") || title_low.ends_with(" [ep]") {
+        return "ep"
+    }
+    if title_low.ends_with(" - single") || title_low.ends_with(" (single)") {
+        return "single"
+    }
+    if group_low == "single" || type_low == "single" {
+        if track_count >= 4i64 && track_count <= 6i64 {
+            return "ep"
+        }
+        return "single"
+    }
+    if track_count > 0i64 && track_count <= 3i64 {
+        return "single"
+    }
+    "album"
+}
+
+priv fn release_type_matches(release_type: str, filter: str) -> bool {
+    filter == "all" || release_type == filter
+}
+
+priv fn compare_releases(a: DiscographyRelease, b: DiscographyRelease) -> std.Ordering {
+    let ay: i64 = a.year ?? -1i64
+    let by: i64 = b.year ?? -1i64
+    if ay > by {
+        return .Less
+    }
+    if ay < by {
+        return .Greater
+    }
+    let at: str = std.text.ascii_lower_str(a.title)
+    let bt: str = std.text.ascii_lower_str(b.title)
+    if at < bt {
+        return .Less
+    }
+    if at > bt {
+        return .Greater
+    }
+    if a.id < b.id {
+        .Less
+    } else if a.id > b.id {
+        .Greater
+    } else {
+        .Equal
+    }
+}
+
+priv fn sort_releases(mut items: Vec<DiscographyRelease>) {
+    let n: u64 = items.len()
+    let i: u64 = 1u64
+    while i < n {
+        let key: DiscographyRelease = items[i].clone()
+        let j: u64 = i
+        while j > 0u64 && compare_releases(key, items[j - 1u64]) == .Less {
+            items[j] = items[j - 1u64].clone()
+            j = j - 1u64
+        }
+        items[j] = key
+        i = i + 1u64
+    }
+}
+
+priv fn dedupe_releases(items: Vec<DiscographyRelease>) -> Vec<DiscographyRelease> {
+    let out: Vec<DiscographyRelease> = Vec.new()
+    for item in items {
+        let norm_title: str = std.text.ascii_lower_str(item.title.trim())
+        let yr: i64 = item.year ?? -1i64
+        let matched: bool = false
+        for i in 0..out.len() {
+            let ex: DiscographyRelease = out[i]
+            if std.text.ascii_lower_str(ex.title.trim()) == norm_title
+                && ex.release_type == item.release_type
+                && (ex.year ?? -1i64) == yr {
+                matched = true
+                if item.track_count > ex.track_count
+                    || (item.track_count == ex.track_count && ex.artwork_url is .None && item.artwork_url is .Some(_)) {
+                    out[i] = item.clone()
+                }
+            }
+        }
+        if !matched {
+            out.push(item.clone())
+        }
+    }
+    out
+}
+
+priv fn count_releases(items: Vec<DiscographyRelease>) -> DiscographyCounts {
+    let album: i64 = 0i64
+    let ep: i64 = 0i64
+    let single: i64 = 0i64
+    let compilation: i64 = 0i64
+    let live: i64 = 0i64
+    let appears_on: i64 = 0i64
+    for item in items {
+        if item.release_type == "album" {
+            album = album + 1i64
+        } else if item.release_type == "ep" {
+            ep = ep + 1i64
+        } else if item.release_type == "single" {
+            single = single + 1i64
+        } else if item.release_type == "compilation" {
+            compilation = compilation + 1i64
+        } else if item.release_type == "live" {
+            live = live + 1i64
+        } else if item.release_type == "appears_on" {
+            appears_on = appears_on + 1i64
+        }
+    }
+    DiscographyCounts { album, ep, single, compilation, live, appears_on }
+}
+
+priv fn page_discography(
+    artist: DiscographyArtist,
+    source: str,
+    storefront: str,
+    raw_items: Vec<DiscographyRelease>,
+    release_type_filter: str,
+    offset: u64,
+    limit: u64,
+) -> DiscographyResponse {
+    let deduped: Vec<DiscographyRelease> = dedupe_releases(raw_items)
+    let filtered: Vec<DiscographyRelease> = Vec.new()
+    for item in deduped {
+        if release_type_matches(item.release_type, release_type_filter) {
+            filtered.push(item.clone())
+        }
+    }
+    sort_releases(mut filtered)
+    let counts: DiscographyCounts = count_releases(filtered)
+    let total_u64: u64 = filtered.len()
+    let clamped_limit: u64 = if limit == 0u64 {
+        50u64
+    } else if limit > MAX_DISCOGRAPHY_LIMIT {
+        MAX_DISCOGRAPHY_LIMIT
+    } else {
+        limit
+    }
+    let page: Vec<DiscographyRelease> = Vec.new()
+    let end: u64 = offset + clamped_limit
+    if end > total_u64 {
+        end = total_u64
+    }
+    if offset < total_u64 {
+        let idx: u64 = offset
+        while idx < end {
+            page.push(filtered[idx].clone())
+            idx = idx + 1u64
+        }
+    }
+    let has_more: bool = end < total_u64
+    let next_offset: Option<i64> = if has_more { .Some(end.to_i64()) } else { .None }
+    DiscographyResponse {
+        artist: artist.clone(),
+        source: source.clone(),
+        storefront: storefront.clone(),
+        total_count: total_u64.to_i64(),
+        offset,
+        limit: clamped_limit,
+        has_more,
+        next_offset,
+        counts,
+        items: page,
+    }
+}
+
+priv fn json_id_string(obj: std.json.Value, key: str) -> str {
+    match antra.catalog.json_string(obj, key) {
+        .Some(s) => s,
+        .None => match antra.catalog.json_i64(obj, key) {
+            .Some(n) => std.text.show(n),
+            .None => "",
+        },
+    }
+}
+
+priv fn fetch_apple_artist_id_by_name(
+    name: str,
+    storefront: str,
+) -> Option<str> needs { antra.upstream.UpstreamHttp } fails { antra.errors.AppError } {
+    let encoded: str = antra.catalog.url_encode_value(name)
+    let url: str = "${antra.catalog.ITUNES_SEARCH_URL}?term=${encoded}&entity=musicArtist&country=${storefront}&limit=1"
+    let parsed: std.json.Value = fetch_json_ok(url, "discography")?
+    let rows: buf<std.json.Value> = match antra.catalog.json_list(parsed, "results") {
+        .Some(r) => r,
+        .None => fail antra.errors.upstream_error("upstream discography response is missing results"),
+    }
+    if std.buf.len(rows) == 0u64 {
+        return .None
+    }
+    let id: str = json_id_string(rows[0u64], "artistId")
+    if id.len() == 0u64 { .None } else { .Some(id) }
+}
+
+priv fn fetch_apple_discography(
+    artist_id: str,
+    storefront: str,
+    query: DiscographyQuery,
+) -> DiscographyResponse needs { antra.upstream.UpstreamHttp } fails { antra.errors.AppError } {
+    let url: str = "${antra.catalog.ITUNES_LOOKUP_URL}?id=${artist_id}&entity=album&country=${storefront}&limit=200"
+    let parsed: std.json.Value = fetch_json_ok(url, "discography")?
+    let rows: buf<std.json.Value> = match antra.catalog.json_list(parsed, "results") {
+        .Some(r) => r,
+        .None => fail antra.errors.upstream_error("upstream discography response is missing results"),
+    }
+    let artist: DiscographyArtist = DiscographyArtist {
+        id: artist_id.clone(),
+        name: (query.artist_name ?? "").clone(),
+        url: "https://music.apple.com/${storefront}/artist/${artist_id}",
+        source: "apple",
+        artwork_url: .None,
+    }
+    let releases: Vec<DiscographyRelease> = Vec.new()
+    for i in 0..std.buf.len(rows) {
+        let row: std.json.Value = rows[i]
+        let wrapper: str = std.text.ascii_lower_str(antra.catalog.json_string(row, "wrapperType") ?? "")
+        if wrapper == "artist" {
+            let found_name: str = antra.catalog.json_string(row, "artistName") ?? artist.name
+            let found_url: str = antra.catalog.clean_itunes_url(
+                antra.catalog.json_string(row, "artistLinkUrl") ?? artist.url,
+            )
+            artist = DiscographyArtist {
+                id: json_id_string(row, "artistId"),
+                name: found_name,
+                url: found_url,
+                source: "apple",
+                artwork_url: .None,
+            }
+        } else if wrapper == "collection" {
+            let title: str = (antra.catalog.json_string(row, "collectionName") ?? "").trim().clone()
+            if title.len() > 0u64 {
+                let row_artist: str = (antra.catalog.json_string(row, "artistName") ?? artist.name).trim().clone()
+                let raw_type: str = antra.catalog.json_string(row, "collectionType") ?? ""
+                let track_count: i64 = antra.catalog.json_i64(row, "trackCount") ?? 0i64
+                let rel_date: Option<str> = antra.catalog.normalize_release_date(
+                    antra.catalog.json_string(row, "releaseDate"),
+                )
+                let year: Option<i64> = antra.catalog.itunes_year(antra.catalog.json_string(row, "releaseDate"))
+                let rel_type: str = classify_release_type(title, row_artist, track_count, "", raw_type)
+                let art: Option<str> = antra.catalog.itunes_artwork(antra.catalog.json_string(row, "artworkUrl100"))
+                let explicitness: str = std.text.ascii_lower_str(
+                    antra.catalog.json_string(row, "collectionExplicitness") ?? "",
+                )
+                let item_url: str = antra.catalog.clean_itunes_url(
+                    antra.catalog.json_string(row, "collectionViewUrl") ?? "",
+                )
+                let genre: Option<str> = opt_nonempty(antra.catalog.json_string(row, "primaryGenreName"))
+                releases.push(DiscographyRelease {
+                    id: json_id_string(row, "collectionId"),
+                    title,
+                    artist: row_artist,
+                    release_type: rel_type,
+                    release_date: rel_date,
+                    year,
+                    track_count,
+                    url: item_url,
+                    artwork_url: art,
+                    source: "apple",
+                    explicit: explicitness == "explicit",
+                    genre,
+                })
+            }
+        }
+    }
+    page_discography(artist, "apple", storefront, releases, query.release_type, query.offset, query.limit)
+}
+
+priv fn decode_spotify_release_row(
+    row: std.json.Value,
+    fallback_artist: str,
+) -> Option<DiscographyRelease> {
+    let id: str = (antra.catalog.json_string(row, "id") ?? "").trim().clone()
+    let title: str = (antra.catalog.json_string(row, "name") ?? "").trim().clone()
+    if title.len() == 0u64 {
+        return .None
+    }
+    let artist_name: str = antra.catalog.spotify_artist_names(row)
+    if artist_name.len() == 0u64 {
+        artist_name = fallback_artist.clone()
+    }
+    let raw_group: str = antra.catalog.json_string(row, "album_group") ?? ""
+    let raw_type: str = antra.catalog.json_string(row, "album_type") ?? ""
+    let track_count: i64 = antra.catalog.json_i64(row, "total_tracks") ?? 0i64
+    let raw_date: Option<str> = antra.catalog.json_string(row, "release_date")
+    let rel_date: Option<str> = antra.catalog.normalize_release_date(raw_date)
+    let year: Option<i64> = antra.catalog.itunes_year(raw_date)
+    let rel_type: str = classify_release_type(title, artist_name, track_count, raw_group, raw_type)
+    let url: str = antra.catalog.spotify_external_url(row, "album", id)
+    let art: Option<str> = antra.catalog.spotify_image(row)
+    .Some(DiscographyRelease {
+        id,
+        title,
+        artist: artist_name,
+        release_type: rel_type,
+        release_date: rel_date,
+        year,
+        track_count,
+        url,
+        artwork_url: art,
+        source: "spotify",
+        explicit: antra.catalog.json_bool(row, "explicit") ?? false,
+        genre: .None,
+    })
+}
+
+priv fn fetch_spotify_oauth_discography(
+    artist_id: str,
+    storefront: str,
+    query: DiscographyQuery,
+    credentials: antra.catalog.SpotifyCredentials,
+    cache: antra.catalog.SpotifyTokenCache,
+    settings: antra.config.Settings,
+    now_ns: u64,
+) -> Option<DiscographyResponse> needs { antra.upstream.UpstreamHttp } fails { antra.errors.AppError } {
+    let token: str = match antra.catalog.fetch_spotify_token(credentials, cache, now_ns)? {
+        .Some(t) => t,
+        .None => return .None,
+    }
+    let market: str = std.text.ascii_upper_str(storefront)
+    let max_pages: u64 = if settings.metadata_max_pages > 0i64 {
+        settings.metadata_max_pages.to_u64()
+    } else {
+        10u64
+    }
+    let releases: Vec<DiscographyRelease> = Vec.new()
+    let artist_name: str = (query.artist_name ?? "").clone()
+    let page_offset: u64 = 0u64
+    let pages: u64 = 0u64
+    let done: bool = false
+    while !done && pages < max_pages {
+        let url: str = "${antra.catalog.SPOTIFY_API_BASE_URL}/artists/${artist_id}/albums?include_groups=album,single,compilation,appears_on&limit=50&offset=${page_offset}&market=${market}"
+        let (status, text): (u16, str) = fetch_json_status(url, token, "Spotify discography")?
+        if antra.catalog.spotify_fallback_status(status) {
+            if status == 401u16 {
+                antra.catalog.invalidate_spotify_token(cache, token)
+            }
+            return .None
+        }
+        if status < 200u16 || status >= 300u16 {
+            fail antra.errors.upstream_error("upstream Spotify discography failed with HTTP ${status}")
+        }
+        let parsed: std.json.Value = parse_json_object(text, "Spotify discography")?
+        let items: buf<std.json.Value> = match antra.catalog.json_list(parsed, "items") {
+            .Some(list) => list,
+            .None => fail antra.errors.upstream_error("upstream Spotify discography is missing items"),
+        }
+        for i in 0..std.buf.len(items) {
+            let row: std.json.Value = items[i]
+            if artist_name.len() == 0u64 {
+                artist_name = antra.catalog.spotify_artist_names(row)
+            }
+            match decode_spotify_release_row(row, artist_name) {
+                .Some(rel) => releases.push(rel),
+                .None => (),
+            }
+        }
+        let next_is_present: bool = match antra.catalog.json_string(parsed, "next") {
+            .Some(n) => n.trim().len() > 0u64,
+            .None => false,
+        }
+        if !next_is_present || std.buf.len(items) == 0u64 {
+            done = true
+        } else {
+            page_offset = page_offset + std.buf.len(items)
+        }
+        pages = pages + 1u64
+    }
+    let artist: DiscographyArtist = DiscographyArtist {
+        id: artist_id.clone(),
+        name: artist_name.clone(),
+        url: "https://open.spotify.com/artist/${artist_id}",
+        source: "spotify",
+        artwork_url: .None,
+    }
+    .Some(page_discography(artist, "spotify", storefront, releases, query.release_type, query.offset, query.limit))
+}
+
+priv fn append_gql_discography_group(
+    mut releases: Vec<DiscographyRelease>,
+    discog: std.json.Value,
+    group_key: str,
+    raw_group: str,
+    artist_name: str,
+) {
+    let container: std.json.Value = match antra.catalog.json_field(discog, group_key) {
+        .Some(v) => v,
+        .None => return,
+    }
+    let groups: buf<std.json.Value> = match antra.catalog.json_list(container, "items") {
+        .Some(list) => list,
+        .None => return,
+    }
+    for gi in 0..std.buf.len(groups) {
+        let gobj: std.json.Value = groups[gi]
+        let inner: std.json.Value = match antra.catalog.json_field(gobj, "releases") {
+            .Some(r) => r,
+            .None => continue,
+        }
+        let rel_list: buf<std.json.Value> = match antra.catalog.json_list(inner, "items") {
+            .Some(l) => l,
+            .None => continue,
+        }
+        for ri in 0..std.buf.len(rel_list) {
+            let r: std.json.Value = rel_list[ri]
+            let title: str = (antra.catalog.json_string(r, "name") ?? "").trim().clone()
+            if title.len() == 0u64 {
+                continue
+            }
+            let id: str = (antra.catalog.json_string(r, "id") ?? "").trim().clone()
+            let raw_type: str = antra.catalog.json_string(r, "type") ?? raw_group
+            let track_count: i64 = match antra.catalog.json_field(r, "tracks") {
+                .Some(t) => antra.catalog.json_i64(t, "totalCount") ?? 0i64,
+                .None => 0i64,
+            }
+            let year: Option<i64> = match antra.catalog.json_field(r, "date") {
+                .Some(d) => antra.catalog.json_i64(d, "year"),
+                .None => .None,
+            }
+            let rel_date: Option<str> = match year {
+                .Some(y) => .Some(std.text.show(y)),
+                .None => .None,
+            }
+            let art: Option<str> = antra.catalog.spotify_cover_from_sources(r)
+            let url: str = if id.len() > 0u64 {
+                "https://open.spotify.com/album/${id}"
+            } else {
+                ""
+            }
+            let rel_type: str = classify_release_type(title, artist_name, track_count, raw_group, raw_type)
+            releases.push(DiscographyRelease {
+                id,
+                title,
+                artist: artist_name.clone(),
+                release_type: rel_type,
+                release_date: rel_date,
+                year,
+                track_count,
+                url,
+                artwork_url: art,
+                source: "spotify",
+                explicit: false,
+                genre: .None,
+            })
+        }
+    }
+}
+
+priv fn fetch_spotify_sp_dc_discography(
+    artist_id: str,
+    storefront: str,
+    query: DiscographyQuery,
+    sp_dc_raw: str,
+    cache: antra.catalog.SpotifyTokenCache,
+    now_ns: u64,
+) -> Option<DiscographyResponse> needs { antra.upstream.UpstreamHttp } fails { antra.errors.AppError } {
+    let sp_dc: str = match antra.catalog.sanitize_sp_dc(sp_dc_raw) {
+        .Some(v) => v,
+        .None => return .None,
+    }
+    let token: str = antra.catalog.fetch_spotify_web_token(sp_dc, cache, now_ns)?
+    let vars: std.json.ObjectBuilder = antra.jsonutil.obj()
+    antra.jsonutil.put_str(mut vars, "uri", "spotify:artist:${artist_id}")
+    antra.jsonutil.put_i64(mut vars, "offset", 0i64)
+    antra.jsonutil.put_i64(mut vars, "limit", 50i64)
+    let payload: std.json.Value = match antra.catalog.spotify_partner_gql_query(
+        cache,
+        sp_dc,
+        mut token,
+        now_ns,
+        "queryArtistDiscographyAll",
+        antra.jsonutil.finish(move vars),
+    ) {
+        .Some(v) => v,
+        .None => return .None,
+    }
+    let data: std.json.Value = match antra.catalog.json_field(payload, "data") {
+        .Some(v) => v,
+        .None => return .None,
+    }
+    let artist_union: std.json.Value = match antra.catalog.json_field(data, "artistUnion") {
+        .Some(v) => v,
+        .None => return .None,
+    }
+    let artist_name: str = match antra.catalog.json_field(artist_union, "profile") {
+        .Some(p) => antra.catalog.json_string(p, "name") ?? (query.artist_name ?? "").clone(),
+        .None => (query.artist_name ?? "").clone(),
+    }
+    let discog: std.json.Value = match antra.catalog.json_field(artist_union, "discography") {
+        .Some(v) => v,
+        .None => return .None,
+    }
+    let releases: Vec<DiscographyRelease> = Vec.new()
+    append_gql_discography_group(mut releases, discog, "albums", "album", artist_name)
+    append_gql_discography_group(mut releases, discog, "singles", "single", artist_name)
+    append_gql_discography_group(mut releases, discog, "compilations", "compilation", artist_name)
+    let artist: DiscographyArtist = DiscographyArtist {
+        id: artist_id.clone(),
+        name: artist_name.clone(),
+        url: "https://open.spotify.com/artist/${artist_id}",
+        source: "spotify",
+        artwork_url: .None,
+    }
+    .Some(page_discography(artist, "spotify", storefront, releases, query.release_type, query.offset, query.limit))
+}
+
+priv fn fetch_odesli_links(
+    canonical_url: str,
+) -> std.json.Value needs { antra.upstream.UpstreamHttp } fails { antra.errors.AppError } {
+    let encoded: str = antra.catalog.url_encode_value(canonical_url)
+    let url: str = "${antra.catalog.ODESLI_API_BASE_URL}?url=${encoded}"
+    fetch_json_ok(url, "Odesli")?
+}
+
+priv fn odesli_platform_url(parsed: std.json.Value, platform: str) -> Option<str> {
+    let links: std.json.Value = match antra.catalog.json_field(parsed, "linksByPlatform") {
+        .Some(v) => v,
+        .None => return .None,
+    }
+    let entry: std.json.Value = match antra.catalog.json_field(links, platform) {
+        .Some(v) => v,
+        .None => return .None,
+    }
+    opt_nonempty(antra.catalog.json_string(entry, "url"))
+}
+
+priv fn odesli_first_artist_name(parsed: std.json.Value) -> Option<str> {
+    let entities: std.json.Value = match antra.catalog.json_field(parsed, "entitiesByUniqueId") {
+        .Some(v) => v,
+        .None => return .None,
+    }
+    match entities {
+        .Object { keys: _, values } => {
+            for i in 0..std.buf.len(values) {
+                let candidate: Option<str> = opt_nonempty(antra.catalog.json_string(values[i], "artistName"))
+                if candidate is .Some(_) {
+                    return candidate
+                }
+            }
+            .None
+        },
+        _ => .None,
+    }
+}
+
+priv struct AmazonArtistRef {
+    host: str
+    id: str
+    canonical_url: str
+}
+
+priv fn fetch_amazon_discography(
+    amazon: AmazonArtistRef,
+    storefront: str,
+    query: DiscographyQuery,
+    settings: antra.config.Settings,
+    cache: antra.catalog.SpotifyTokenCache,
+    now_ns: u64,
+) -> DiscographyResponse needs { antra.upstream.UpstreamHttp } fails { antra.errors.AppError } {
+    let parsed: std.json.Value = fetch_odesli_links(amazon.canonical_url)?
+    match odesli_platform_url(parsed, "appleMusic") {
+        .Some(apple_url) => {
+            let parsed_apple: Result<ArtistTarget, antra.errors.AppError> = try {
+                .Ok(parse_artist_url(apple_url)?)
+            } catch {
+                _ => .Err(antra.errors.bad_request("invalid")),
+            }
+            match parsed_apple {
+                .Ok(ArtistTarget.AppleArtist { storefront: sf, id: aid }) => return fetch_apple_discography(aid, sf, query)?,
+                _ => (),
+            }
+        },
+        .None => (),
+    }
+    match odesli_platform_url(parsed, "spotify") {
+        .Some(sp_url) => {
+            let parsed_sp: Result<ArtistTarget, antra.errors.AppError> = try {
+                .Ok(parse_artist_url(sp_url)?)
+            } catch {
+                _ => .Err(antra.errors.bad_request("invalid")),
+            }
+            match parsed_sp {
+                .Ok(ArtistTarget.SpotifyArtist { id: sid }) => {
+                    match antra.catalog.spotify_credentials(settings) {
+                        .Some(creds) => {
+                            if fetch_spotify_oauth_discography(sid, storefront, query, creds, cache, settings, now_ns)? is .Some(res) {
+                                return res
+                            }
+                        },
+                        .None => (),
+                    }
+                    if settings.spotify_sp_dc.trim().len() > 0u64 {
+                        if fetch_spotify_sp_dc_discography(sid, storefront, query, settings.spotify_sp_dc, cache, now_ns)? is .Some(res) {
+                            return res
+                        }
+                    }
+                },
+                _ => (),
+            }
+        },
+        .None => (),
+    }
+    match odesli_first_artist_name(parsed) {
+        .Some(name) => {
+            match fetch_apple_artist_id_by_name(name, storefront)? {
+                .Some(aid) => return fetch_apple_discography(aid, storefront, query)?,
+                .None => (),
+            }
+        },
+        .None => (),
+    }
+    let _ = amazon.host
+    let artist: DiscographyArtist = DiscographyArtist {
+        id: amazon.id.clone(),
+        name: (query.artist_name ?? "").clone(),
+        url: amazon.canonical_url.clone(),
+        source: "amazon",
+        artwork_url: .None,
+    }
+    page_discography(artist, "amazon", storefront, Vec.new(), query.release_type, query.offset, query.limit)
+}
+
+pub fn fetch_discography(
+    query: DiscographyQuery,
+    settings: antra.config.Settings,
+    cache: antra.catalog.SpotifyTokenCache,
+    now_ns: u64,
+) -> DiscographyResponse needs { antra.upstream.UpstreamHttp } fails { antra.errors.AppError } {
+    let storefront: str = normalize_storefront(query.storefront)?
+    match query.artist_url {
+        .Some(raw_url) => {
+            let trimmed: str = raw_url.trim().clone()
+            if trimmed.len() == 0u64 {
+                fail antra.errors.bad_request("artist_url must not be blank")
+            }
+            let target: ArtistTarget = parse_artist_url(trimmed)?
+            match target {
+                .AppleArtist { storefront: sf, id } => {
+                    return fetch_apple_discography(id, sf, query)?
+                },
+                .SpotifyArtist { id } => {
+                    let has_oauth: bool = antra.catalog.spotify_credentials(settings) is .Some(_)
+                    let has_sp_dc: bool = settings.spotify_sp_dc.trim().len() > 0u64
+                    match antra.catalog.spotify_credentials(settings) {
+                        .Some(creds) => {
+                            match fetch_spotify_oauth_discography(id, storefront, query, creds, cache, settings, now_ns)? {
+                                .Some(res) => return res,
+                                .None => (),
+                            }
+                        },
+                        .None => (),
+                    }
+                    if has_sp_dc {
+                        match fetch_spotify_sp_dc_discography(id, storefront, query, settings.spotify_sp_dc, cache, now_ns)? {
+                            .Some(res) => return res,
+                            .None => (),
+                        }
+                    }
+                    if !has_oauth && !has_sp_dc {
+                        fail antra.errors.feature_unavailable("Spotify credentials are not configured")
+                    }
+                    fail antra.errors.upstream_error("upstream Spotify discography unavailable")
+                },
+                .AmazonArtist { host, id, canonical_url } => {
+                    return fetch_amazon_discography(
+                        AmazonArtistRef { host, id, canonical_url },
+                        storefront,
+                        query,
+                        settings,
+                        cache,
+                        now_ns,
+                    )?
+                },
+            }
+        },
+        .None => (),
+    }
+    let name: str = match query.artist_name {
+        .Some(n) => {
+            let t: str = n.trim().clone()
+            if t.len() == 0u64 {
+                fail antra.errors.bad_request("artist or artist_url is required")
+            }
+            t
+        },
+        .None => fail antra.errors.bad_request("artist or artist_url is required"),
+    }
+    match fetch_apple_artist_id_by_name(name, storefront)? {
+        .Some(id) => fetch_apple_discography(id, storefront, query)?,
+        .None => {
+            let artist: DiscographyArtist = DiscographyArtist {
+                id: "",
+                name,
+                url: "",
+                source: "apple",
+                artwork_url: .None,
+            }
+            page_discography(artist, "apple", storefront, Vec.new(), query.release_type, query.offset, query.limit)
+        },
+    }
+}
+
+priv fn discography_release_value(item: DiscographyRelease) -> std.json.Value {
+    let o: std.json.ObjectBuilder = antra.jsonutil.obj()
+    antra.jsonutil.put_str(mut o, "id", item.id)
+    antra.jsonutil.put_str(mut o, "title", item.title)
+    antra.jsonutil.put_str(mut o, "artist", item.artist)
+    antra.jsonutil.put_str(mut o, "release_type", item.release_type)
+    put_opt_str(mut o, "release_date", item.release_date)
+    put_opt_i64(mut o, "year", item.year)
+    antra.jsonutil.put_i64(mut o, "track_count", item.track_count)
+    antra.jsonutil.put_str(mut o, "url", item.url)
+    put_opt_str(mut o, "artwork_url", item.artwork_url)
+    antra.jsonutil.put_str(mut o, "source", item.source)
+    antra.jsonutil.put_bool(mut o, "explicit", item.explicit)
+    put_opt_str(mut o, "genre", item.genre)
+    antra.jsonutil.finish(move o)
+}
+
+pub fn discography_response_value(resp: DiscographyResponse) -> std.json.Value {
+    let root: std.json.ObjectBuilder = antra.jsonutil.obj()
+    let artist_obj: std.json.ObjectBuilder = antra.jsonutil.obj()
+    antra.jsonutil.put_str(mut artist_obj, "id", resp.artist.id)
+    antra.jsonutil.put_str(mut artist_obj, "name", resp.artist.name)
+    antra.jsonutil.put_str(mut artist_obj, "url", resp.artist.url)
+    antra.jsonutil.put_str(mut artist_obj, "source", resp.artist.source)
+    put_opt_str(mut artist_obj, "artwork_url", resp.artist.artwork_url)
+    antra.jsonutil.put_value(mut root, "artist", antra.jsonutil.finish(move artist_obj))
+    antra.jsonutil.put_str(mut root, "source", resp.source)
+    antra.jsonutil.put_str(mut root, "storefront", resp.storefront)
+    antra.jsonutil.put_i64(mut root, "total_count", resp.total_count)
+    antra.jsonutil.put_u64(mut root, "offset", resp.offset)
+    antra.jsonutil.put_u64(mut root, "limit", resp.limit)
+    antra.jsonutil.put_bool(mut root, "has_more", resp.has_more)
+    put_opt_i64(mut root, "next_offset", resp.next_offset)
+
+    let counts_obj: std.json.ObjectBuilder = antra.jsonutil.obj()
+    antra.jsonutil.put_i64(mut counts_obj, "album", resp.counts.album)
+    antra.jsonutil.put_i64(mut counts_obj, "ep", resp.counts.ep)
+    antra.jsonutil.put_i64(mut counts_obj, "single", resp.counts.single)
+    antra.jsonutil.put_i64(mut counts_obj, "compilation", resp.counts.compilation)
+    antra.jsonutil.put_i64(mut counts_obj, "live", resp.counts.live)
+    antra.jsonutil.put_i64(mut counts_obj, "appears_on", resp.counts.appears_on)
+    antra.jsonutil.put_value(mut root, "counts", antra.jsonutil.finish(move counts_obj))
+
+    let g_album: buf<std.json.Value> = antra.jsonutil.arr()
+    let g_ep: buf<std.json.Value> = antra.jsonutil.arr()
+    let g_single: buf<std.json.Value> = antra.jsonutil.arr()
+    let g_comp: buf<std.json.Value> = antra.jsonutil.arr()
+    let g_live: buf<std.json.Value> = antra.jsonutil.arr()
+    let g_appears: buf<std.json.Value> = antra.jsonutil.arr()
+    let all_items: buf<std.json.Value> = antra.jsonutil.arr()
+
+    for item in resp.items {
+        let encoded: std.json.Value = discography_release_value(item)
+        if item.release_type == "album" {
+            antra.jsonutil.push_value(mut g_album, encoded.clone())
+        } else if item.release_type == "ep" {
+            antra.jsonutil.push_value(mut g_ep, encoded.clone())
+        } else if item.release_type == "single" {
+            antra.jsonutil.push_value(mut g_single, encoded.clone())
+        } else if item.release_type == "compilation" {
+            antra.jsonutil.push_value(mut g_comp, encoded.clone())
+        } else if item.release_type == "live" {
+            antra.jsonutil.push_value(mut g_live, encoded.clone())
+        } else if item.release_type == "appears_on" {
+            antra.jsonutil.push_value(mut g_appears, encoded.clone())
+        }
+        antra.jsonutil.push_value(mut all_items, encoded)
+    }
+
+    let groups_obj: std.json.ObjectBuilder = antra.jsonutil.obj()
+    antra.jsonutil.put_value(mut groups_obj, "album", antra.jsonutil.list(move g_album))
+    antra.jsonutil.put_value(mut groups_obj, "ep", antra.jsonutil.list(move g_ep))
+    antra.jsonutil.put_value(mut groups_obj, "single", antra.jsonutil.list(move g_single))
+    antra.jsonutil.put_value(mut groups_obj, "compilation", antra.jsonutil.list(move g_comp))
+    antra.jsonutil.put_value(mut groups_obj, "live", antra.jsonutil.list(move g_live))
+    antra.jsonutil.put_value(mut groups_obj, "appears_on", antra.jsonutil.list(move g_appears))
+    antra.jsonutil.put_value(mut root, "groups", antra.jsonutil.finish(move groups_obj))
+    antra.jsonutil.put_value(mut root, "items", antra.jsonutil.list(move all_items))
+    antra.jsonutil.finish(move root)
+}
+
+// ── Discovery charts and genres ──────────────────────────────────────────────
+
+@derive(std.Eq)
+pub struct GenreFacet {
+    pub id: str
+    pub name: str
+}
+
+@derive(std.Eq)
+pub struct DiscoveryItem {
+    pub rank: i64
+    pub id: str
+    pub title: str
+    pub artist: str
+    pub album: Option<str>
+    pub genre: Option<str>
+    pub genre_id: Option<str>
+    pub release_date: Option<str>
+    pub url: str
+    pub artwork_url: Option<str>
+    pub source: str
+}
+
+@derive(std.Eq)
+pub struct DiscoveryResponse {
+    pub source: str
+    pub storefront: str
+    pub kind: str
+    pub genre_id: Option<str>
+    pub title: str
+    pub items: Vec<DiscoveryItem>
+    pub genres: Vec<GenreFacet>
+}
+
+@derive(std.Eq)
+pub struct GenresResponse {
+    pub source: str
+    pub storefront: str
+    pub genres: Vec<GenreFacet>
+}
+
+pub fn apple_music_genres() -> Vec<GenreFacet> {
+    let out: Vec<GenreFacet> = Vec.new()
+    out.push(GenreFacet { id: "14", name: "Pop" })
+    out.push(GenreFacet { id: "21", name: "Rock" })
+    out.push(GenreFacet { id: "18", name: "Hip-Hop/Rap" })
+    out.push(GenreFacet { id: "7", name: "Electronic" })
+    out.push(GenreFacet { id: "17", name: "Dance" })
+    out.push(GenreFacet { id: "15", name: "R&B/Soul" })
+    out.push(GenreFacet { id: "20", name: "Alternative" })
+    out.push(GenreFacet { id: "6", name: "Country" })
+    out.push(GenreFacet { id: "11", name: "Jazz" })
+    out.push(GenreFacet { id: "5", name: "Classical" })
+    out.push(GenreFacet { id: "10", name: "Singer/Songwriter" })
+    out.push(GenreFacet { id: "16", name: "Soundtrack" })
+    out.push(GenreFacet { id: "12", name: "Latin" })
+    out.push(GenreFacet { id: "24", name: "Reggae" })
+    out.push(GenreFacet { id: "2", name: "Blues" })
+    out.push(GenreFacet { id: "1153", name: "Metal" })
+    out.push(GenreFacet { id: "51", name: "K-Pop" })
+    out.push(GenreFacet { id: "19", name: "World" })
+    out.push(GenreFacet { id: "1289", name: "Folk" })
+    out.push(GenreFacet { id: "13", name: "New Age" })
+    out.push(GenreFacet { id: "8", name: "Holiday" })
+    out.push(GenreFacet { id: "4", name: "Children's Music" })
+    out.push(GenreFacet { id: "23", name: "Vocal" })
+    out.push(GenreFacet { id: "29", name: "Anime" })
+    out
+}
+
+priv fn fetch_spotify_genres(
+    storefront: str,
+    settings: antra.config.Settings,
+    cache: antra.catalog.SpotifyTokenCache,
+    now_ns: u64,
+) -> Option<GenresResponse> needs { antra.upstream.UpstreamHttp } fails { antra.errors.AppError } {
+    let creds: antra.catalog.SpotifyCredentials = match antra.catalog.spotify_credentials(settings) {
+        .Some(c) => c,
+        .None => return .None,
+    }
+    let token: str = match antra.catalog.fetch_spotify_token(creds, cache, now_ns)? {
+        .Some(t) => t,
+        .None => return .None,
+    }
+    let country: str = std.text.ascii_upper_str(storefront)
+    let url: str = "${antra.catalog.SPOTIFY_API_BASE_URL}/browse/categories?country=${country}&limit=50"
+    let (status, text): (u16, str) = fetch_json_status(url, token, "Spotify genres")?
+    if antra.catalog.spotify_fallback_status(status) {
+        if status == 401u16 {
+            antra.catalog.invalidate_spotify_token(cache, token)
+        }
+        return .None
+    }
+    if status < 200u16 || status >= 300u16 {
+        fail antra.errors.upstream_error("upstream Spotify genres failed with HTTP ${status}")
+    }
+    let parsed: std.json.Value = parse_json_object(text, "Spotify genres")?
+    let cats: std.json.Value = match antra.catalog.json_field(parsed, "categories") {
+        .Some(c) => c,
+        .None => fail antra.errors.upstream_error("upstream Spotify genres missing categories"),
+    }
+    let items: buf<std.json.Value> = match antra.catalog.json_list(cats, "items") {
+        .Some(l) => l,
+        .None => fail antra.errors.upstream_error("upstream Spotify genres missing items"),
+    }
+    let genres: Vec<GenreFacet> = Vec.new()
+    for i in 0..std.buf.len(items) {
+        let row: std.json.Value = items[i]
+        let id: str = (antra.catalog.json_string(row, "id") ?? "").trim().clone()
+        let name: str = (antra.catalog.json_string(row, "name") ?? "").trim().clone()
+        if id.len() > 0u64 && name.len() > 0u64 {
+            genres.push(GenreFacet { id, name })
+        }
+    }
+    .Some(GenresResponse { source: "spotify", storefront: storefront.clone(), genres })
+}
+
+pub fn fetch_discovery_genres(
+    source_raw: str,
+    storefront_raw: str,
+    settings: antra.config.Settings,
+    cache: antra.catalog.SpotifyTokenCache,
+    now_ns: u64,
+) -> GenresResponse needs { antra.upstream.UpstreamHttp } fails { antra.errors.AppError } {
+    let source: str = validate_discovery_source(source_raw, false)?
+    let storefront: str = normalize_storefront(storefront_raw)?
+    if source == "spotify" {
+        match fetch_spotify_genres(storefront, settings, cache, now_ns)? {
+            .Some(res) => return res,
+            .None => (),
+        }
+    }
+    GenresResponse { source: "apple", storefront, genres: apple_music_genres() }
+}
+
+priv fn decode_apple_rss_entry(entry: std.json.Value, rank: i64, kind: str) -> Option<DiscoveryItem> {
+    let title: str = match json_label_field(entry, "im:name") {
+        .Some(t) => t,
+        .None => return .None,
+    }
+    let artist: str = json_label_field(entry, "im:artist") ?? ""
+    let id: str = ""
+    let url: str = ""
+    match antra.catalog.json_field(entry, "id") {
+        .Some(id_obj) => {
+            url = antra.catalog.clean_itunes_url(antra.catalog.json_string(id_obj, "label") ?? "")
+            match antra.catalog.json_field(id_obj, "attributes") {
+                .Some(attrs) => {
+                    id = antra.catalog.json_string(attrs, "im:id") ?? ""
+                },
+                .None => (),
+            }
+        },
+        .None => (),
+    }
+    let album: Option<str> = if kind == "album" {
+        .Some(title.clone())
+    } else {
+        match antra.catalog.json_field(entry, "im:collection") {
+            .Some(col) => json_label_field(col, "im:name"),
+            .None => .None,
+        }
+    }
+    let genre: Option<str> = .None
+    let genre_id: Option<str> = .None
+    match antra.catalog.json_field(entry, "category") {
+        .Some(cat) => match antra.catalog.json_field(cat, "attributes") {
+            .Some(attrs) => {
+                genre = opt_nonempty(antra.catalog.json_string(attrs, "term"))
+                genre_id = opt_nonempty(antra.catalog.json_string(attrs, "im:id"))
+            },
+            .None => (),
+        },
+        .None => (),
+    }
+    let release_date: Option<str> = antra.catalog.normalize_release_date(
+        json_label_field(entry, "im:releaseDate"),
+    )
+    let artwork_url: Option<str> = match antra.catalog.json_list(entry, "im:image") {
+        .Some(imgs) => {
+            let best: str = ""
+            for j in 0..std.buf.len(imgs) {
+                let candidate: str = antra.catalog.json_string(imgs[j], "label") ?? ""
+                if candidate.trim().len() > 0u64 {
+                    best = candidate.trim().clone()
+                }
+            }
+            if best.len() == 0u64 {
+                .None
+            } else {
+                .Some(antra.catalog.upscale_itunes_artwork_size(best, "300"))
+            }
+        },
+        .None => .None,
+    }
+    .Some(DiscoveryItem {
+        rank,
+        id,
+        title,
+        artist,
+        album,
+        genre,
+        genre_id,
+        release_date,
+        url,
+        artwork_url,
+        source: "apple",
+    })
+}
+
+priv fn fetch_apple_discovery_feed(
+    storefront: str,
+    kind: str,
+    genre_id: Option<str>,
+    limit: u64,
+) -> DiscoveryResponse needs { antra.upstream.UpstreamHttp } fails { antra.errors.AppError } {
+    let endpoint: str = if kind == "album" { "topalbums" } else { "topsongs" }
+    let genre_seg: str = match genre_id {
+        .Some(gid) => "/genre=${gid}",
+        .None => "",
+    }
+    let url: str = "https://itunes.apple.com/${storefront}/rss/${endpoint}/limit=${limit}${genre_seg}/json"
+    let parsed: std.json.Value = fetch_json_ok(url, "discovery")?
+    let feed: std.json.Value = match antra.catalog.json_field(parsed, "feed") {
+        .Some(f) => if f.is_object() {
+            f
+        } else {
+            fail antra.errors.upstream_error("upstream discovery feed must be a JSON object")
+        },
+        .None => fail antra.errors.upstream_error("upstream discovery response is missing feed"),
+    }
+    let feed_title: str = json_label_field(feed, "title") ?? "Apple Music Charts"
+    let items: Vec<DiscoveryItem> = Vec.new()
+    match antra.catalog.json_field(feed, "entry") {
+        .Some(entry_val) => match entry_val {
+            .List { items: rows } => {
+                let rank: i64 = 1i64
+                for i in 0..std.buf.len(rows) {
+                    if items.len() < limit {
+                        match decode_apple_rss_entry(rows[i], rank, kind) {
+                            .Some(item) => {
+                                items.push(item)
+                                rank = rank + 1i64
+                            },
+                            .None => (),
+                        }
+                    }
+                }
+            },
+            .Object { .. } => {
+                match decode_apple_rss_entry(entry_val, 1i64, kind) {
+                    .Some(item) => items.push(item),
+                    .None => (),
+                }
+            },
+            _ => (),
+        },
+        .None => (),
+    }
+    DiscoveryResponse {
+        source: "apple",
+        storefront: storefront.clone(),
+        kind: kind.clone(),
+        genre_id: genre_id.clone(),
+        title: feed_title,
+        items,
+        genres: apple_music_genres(),
+    }
+}
+
+priv fn fetch_spotify_discovery_feed(
+    storefront: str,
+    kind: str,
+    genre_id: Option<str>,
+    limit: u64,
+    settings: antra.config.Settings,
+    cache: antra.catalog.SpotifyTokenCache,
+    now_ns: u64,
+) -> Option<DiscoveryResponse> needs { antra.upstream.UpstreamHttp } fails { antra.errors.AppError } {
+    let creds: antra.catalog.SpotifyCredentials = match antra.catalog.spotify_credentials(settings) {
+        .Some(c) => c,
+        .None => return .None,
+    }
+    let token: str = match antra.catalog.fetch_spotify_token(creds, cache, now_ns)? {
+        .Some(t) => t,
+        .None => return .None,
+    }
+    let country: str = std.text.ascii_upper_str(storefront)
+    let sp_limit: u64 = if limit > 50u64 { 50u64 } else { limit }
+    let url: str = "${antra.catalog.SPOTIFY_API_BASE_URL}/browse/new-releases?country=${country}&limit=${sp_limit}"
+    let (status, text): (u16, str) = fetch_json_status(url, token, "Spotify discovery")?
+    if antra.catalog.spotify_fallback_status(status) {
+        if status == 401u16 {
+            antra.catalog.invalidate_spotify_token(cache, token)
+        }
+        return .None
+    }
+    if status < 200u16 || status >= 300u16 {
+        fail antra.errors.upstream_error("upstream Spotify discovery failed with HTTP ${status}")
+    }
+    let parsed: std.json.Value = parse_json_object(text, "Spotify discovery")?
+    let albums: std.json.Value = match antra.catalog.json_field(parsed, "albums") {
+        .Some(a) => a,
+        .None => fail antra.errors.upstream_error("upstream Spotify discovery missing albums"),
+    }
+    let rows: buf<std.json.Value> = match antra.catalog.json_list(albums, "items") {
+        .Some(l) => l,
+        .None => fail antra.errors.upstream_error("upstream Spotify discovery missing items"),
+    }
+    let items: Vec<DiscoveryItem> = Vec.new()
+    let rank: i64 = 1i64
+    for i in 0..std.buf.len(rows) {
+        let row: std.json.Value = rows[i]
+        let title: str = (antra.catalog.json_string(row, "name") ?? "").trim().clone()
+        if title.len() > 0u64 && items.len() < limit {
+            let id: str = (antra.catalog.json_string(row, "id") ?? "").trim().clone()
+            items.push(DiscoveryItem {
+                rank,
+                id: id.clone(),
+                title: title.clone(),
+                artist: antra.catalog.spotify_artist_names(row),
+                album: .Some(title),
+                genre: .None,
+                genre_id: genre_id.clone(),
+                release_date: antra.catalog.normalize_release_date(
+                    antra.catalog.json_string(row, "release_date"),
+                ),
+                url: antra.catalog.spotify_external_url(row, "album", id),
+                artwork_url: antra.catalog.spotify_image(row),
+                source: "spotify",
+            })
+            rank = rank + 1i64
+        }
+    }
+    let _ = kind
+    .Some(DiscoveryResponse {
+        source: "spotify",
+        storefront: storefront.clone(),
+        kind: "album",
+        genre_id: genre_id.clone(),
+        title: "Spotify New Releases",
+        items,
+        genres: apple_music_genres(),
+    })
+}
+
+pub fn fetch_discovery_feed(
+    source_raw: str,
+    storefront_raw: str,
+    kind_raw: str,
+    genre_id_raw: Option<str>,
+    limit: u64,
+    settings: antra.config.Settings,
+    cache: antra.catalog.SpotifyTokenCache,
+    now_ns: u64,
+) -> DiscoveryResponse needs { antra.upstream.UpstreamHttp } fails { antra.errors.AppError } {
+    let source: str = validate_discovery_source(source_raw, false)?
+    let storefront: str = normalize_storefront(storefront_raw)?
+    let kind_low: str = std.text.ascii_lower_str(kind_raw.trim())
+    let kind: str = if kind_low.len() == 0u64 || kind_low == "song" || kind_low == "songs" {
+        "song"
+    } else if kind_low == "album" || kind_low == "albums" {
+        "album"
+    } else {
+        fail antra.errors.bad_request("kind must be song or album")
+    }
+    let genre_id: Option<str> = validate_genre_id(genre_id_raw)?
+    let clamped_limit: u64 = if limit == 0u64 {
+        25u64
+    } else if limit > MAX_DISCOVERY_LIMIT {
+        MAX_DISCOVERY_LIMIT
+    } else {
+        limit
+    }
+    if source == "spotify" {
+        match fetch_spotify_discovery_feed(storefront, kind, genre_id, clamped_limit, settings, cache, now_ns)? {
+            .Some(res) => return res,
+            .None => (),
+        }
+    }
+    fetch_apple_discovery_feed(storefront, kind, genre_id, clamped_limit)?
+}
+
+priv fn genres_json_list(genres: Vec<GenreFacet>) -> std.json.Value {
+    let items: buf<std.json.Value> = antra.jsonutil.arr()
+    for g in genres {
+        let o: std.json.ObjectBuilder = antra.jsonutil.obj()
+        antra.jsonutil.put_str(mut o, "id", g.id)
+        antra.jsonutil.put_str(mut o, "name", g.name)
+        antra.jsonutil.push_value(mut items, antra.jsonutil.finish(move o))
+    }
+    antra.jsonutil.list(move items)
+}
+
+pub fn genres_response_value(resp: GenresResponse) -> std.json.Value {
+    let root: std.json.ObjectBuilder = antra.jsonutil.obj()
+    antra.jsonutil.put_str(mut root, "source", resp.source)
+    antra.jsonutil.put_str(mut root, "storefront", resp.storefront)
+    antra.jsonutil.put_i64(mut root, "count", resp.genres.len().to_i64())
+    antra.jsonutil.put_value(mut root, "genres", genres_json_list(resp.genres))
+    antra.jsonutil.finish(move root)
+}
+
+pub fn discovery_response_value(resp: DiscoveryResponse) -> std.json.Value {
+    let root: std.json.ObjectBuilder = antra.jsonutil.obj()
+    antra.jsonutil.put_str(mut root, "source", resp.source)
+    antra.jsonutil.put_str(mut root, "storefront", resp.storefront)
+    antra.jsonutil.put_str(mut root, "kind", resp.kind)
+    put_opt_str(mut root, "genre_id", resp.genre_id)
+    antra.jsonutil.put_str(mut root, "title", resp.title)
+    antra.jsonutil.put_i64(mut root, "count", resp.items.len().to_i64())
+    let items: buf<std.json.Value> = antra.jsonutil.arr()
+    for item in resp.items {
+        let o: std.json.ObjectBuilder = antra.jsonutil.obj()
+        antra.jsonutil.put_i64(mut o, "rank", item.rank)
+        antra.jsonutil.put_str(mut o, "id", item.id)
+        antra.jsonutil.put_str(mut o, "title", item.title)
+        antra.jsonutil.put_str(mut o, "artist", item.artist)
+        put_opt_str(mut o, "album", item.album)
+        put_opt_str(mut o, "genre", item.genre)
+        put_opt_str(mut o, "genre_id", item.genre_id)
+        put_opt_str(mut o, "release_date", item.release_date)
+        antra.jsonutil.put_str(mut o, "url", item.url)
+        put_opt_str(mut o, "artwork_url", item.artwork_url)
+        antra.jsonutil.put_str(mut o, "source", item.source)
+        antra.jsonutil.push_value(mut items, antra.jsonutil.finish(move o))
+    }
+    antra.jsonutil.put_value(mut root, "items", antra.jsonutil.list(move items))
+    antra.jsonutil.put_value(mut root, "genres", genres_json_list(resp.genres))
+    antra.jsonutil.finish(move root)
+}
+
+// ── Regional album availability ──────────────────────────────────────────────
+
+@derive(std.Eq)
+pub struct MarketAvailability {
+    pub market: str
+    pub available: bool
+    pub confirmed_track_count: i64
+    pub expected_track_count: i64
+    pub release_date: Option<str>
+    pub label: Option<str>
+    pub upc: Option<str>
+}
+
+@derive(std.Eq)
+pub struct AvailabilityResponse {
+    pub url: str
+    pub source: str
+    pub album_id: str
+    pub title: str
+    pub artist: str
+    pub label: Option<str>
+    pub upc: Option<str>
+    pub release_date: Option<str>
+    pub expected_track_count: i64
+    pub markets: Vec<MarketAvailability>
+}
+
+pub fn default_availability_markets() -> Vec<str> {
+    let out: Vec<str> = Vec.new()
+    out.push("us")
+    out.push("gb")
+    out.push("jp")
+    out.push("de")
+    out.push("fr")
+    out.push("ca")
+    out.push("au")
+    out.push("in")
+    out
+}
+
+pub fn parse_markets_param(raw: Option<str>) -> Vec<str> fails { antra.errors.AppError } {
+    let text: str = match raw {
+        .None => return default_availability_markets(),
+        .Some(v) => v.trim().clone(),
+    }
+    if text.len() == 0u64 {
+        return default_availability_markets()
+    }
+    let out: Vec<str> = Vec.new()
+    for part in text.split(",") {
+        let code: str = part.trim().clone()
+        if code.len() == 0u64 {
+            continue
+        }
+        if !antra.catalog.is_two_letter_storefront(code) {
+            fail antra.errors.bad_request("markets must be comma-separated 2-letter country codes")
+        }
+        let lower: str = std.text.ascii_lower_str(code)
+        let seen: bool = false
+        for existing in out {
+            if existing == lower {
+                seen = true
+            }
+        }
+        if !seen {
+            out.push(lower)
+        }
+    }
+    if out.len() == 0u64 {
+        return default_availability_markets()
+    }
+    if out.len() > MAX_AVAILABILITY_MARKETS {
+        fail antra.errors.bad_request("markets accepts at most 20 country codes")
+    }
+    out
+}
+
+priv fn fetch_apple_availability(
+    raw_url: str,
+    id: str,
+    markets: Vec<str>,
+) -> AvailabilityResponse needs { antra.upstream.UpstreamHttp } fails { antra.errors.AppError } {
+    let title: str = ""
+    let artist: str = ""
+    let label: Option<str> = .None
+    let upc: Option<str> = .None
+    let release_date: Option<str> = .None
+    let expected_tracks: i64 = 0i64
+    let probes: Vec<MarketAvailability> = Vec.new()
+    for market in markets {
+        let url: str = "${antra.catalog.ITUNES_LOOKUP_URL}?id=${id}&entity=song&country=${market}"
+        let parsed: std.json.Value = fetch_json_ok(url, "availability")?
+        let rows: buf<std.json.Value> = match antra.catalog.json_list(parsed, "results") {
+            .Some(r) => r,
+            .None => fail antra.errors.upstream_error("upstream availability response is missing results"),
+        }
+        if std.buf.len(rows) == 0u64 {
+            probes.push(MarketAvailability {
+                market: market.clone(),
+                available: false,
+                confirmed_track_count: 0i64,
+                expected_track_count: expected_tracks,
+                release_date: .None,
+                label: .None,
+                upc: .None,
+            })
+            continue
+        }
+        let confirmed: i64 = 0i64
+        let m_expected: i64 = 0i64
+        let m_label: Option<str> = .None
+        let m_upc: Option<str> = .None
+        let m_date: Option<str> = .None
+        for i in 0..std.buf.len(rows) {
+            let row: std.json.Value = rows[i]
+            let wrapper: str = std.text.ascii_lower_str(antra.catalog.json_string(row, "wrapperType") ?? "")
+            let kind: str = std.text.ascii_lower_str(antra.catalog.json_string(row, "kind") ?? "")
+            if wrapper == "collection" || (i == 0u64 && wrapper != "track") {
+                if title.len() == 0u64 {
+                    title = (antra.catalog.json_string(row, "collectionName") ?? "").trim().clone()
+                }
+                if artist.len() == 0u64 {
+                    artist = (antra.catalog.json_string(row, "artistName") ?? "").trim().clone()
+                }
+                m_label = opt_nonempty(antra.catalog.json_string(row, "copyright"))
+                m_upc = opt_nonempty(antra.catalog.json_string(row, "collectionUpc"))
+                if m_upc is .None {
+                    m_upc = opt_nonempty(antra.catalog.json_string(row, "upc"))
+                }
+                m_date = antra.catalog.normalize_release_date(antra.catalog.json_string(row, "releaseDate"))
+                m_expected = antra.catalog.json_i64(row, "trackCount") ?? 0i64
+                if label is .None && m_label is .Some(_) {
+                    label = m_label.clone()
+                }
+                if upc is .None && m_upc is .Some(_) {
+                    upc = m_upc.clone()
+                }
+                if release_date is .None && m_date is .Some(_) {
+                    release_date = m_date.clone()
+                }
+                if m_expected > expected_tracks {
+                    expected_tracks = m_expected
+                }
+            } else if wrapper == "track" || kind == "song" {
+                confirmed = confirmed + 1i64
+                if title.len() == 0u64 {
+                    title = (antra.catalog.json_string(row, "collectionName") ?? (antra.catalog.json_string(row, "trackName") ?? "")).trim().clone()
+                }
+                if artist.len() == 0u64 {
+                    artist = (antra.catalog.json_string(row, "artistName") ?? "").trim().clone()
+                }
+                if m_date is .None {
+                    m_date = antra.catalog.normalize_release_date(antra.catalog.json_string(row, "releaseDate"))
+                }
+            }
+        }
+        probes.push(MarketAvailability {
+            market: market.clone(),
+            available: true,
+            confirmed_track_count: confirmed,
+            expected_track_count: m_expected,
+            release_date: m_date,
+            label: m_label,
+            upc: m_upc,
+        })
+    }
+    AvailabilityResponse {
+        url: raw_url.clone(),
+        source: "apple",
+        album_id: id.clone(),
+        title,
+        artist,
+        label,
+        upc,
+        release_date,
+        expected_track_count: expected_tracks,
+        markets: probes,
+    }
+}
+
+priv fn list_contains_ci(haystack: Vec<str>, needle: str) -> bool {
+    let low: str = std.text.ascii_lower_str(needle)
+    for item in haystack {
+        if item == low {
+            return true
+        }
+    }
+    false
+}
+
+priv fn fetch_spotify_availability(
+    raw_url: str,
+    id: str,
+    is_track: bool,
+    explicit_markets: Option<Vec<str>>,
+    settings: antra.config.Settings,
+    cache: antra.catalog.SpotifyTokenCache,
+    now_ns: u64,
+) -> AvailabilityResponse needs { antra.upstream.UpstreamHttp } fails { antra.errors.AppError } {
+    let creds: antra.catalog.SpotifyCredentials = match antra.catalog.spotify_credentials(settings) {
+        .Some(c) => c,
+        .None => fail antra.errors.feature_unavailable("Spotify credentials are not configured"),
+    }
+    let token: str = match antra.catalog.fetch_spotify_token(creds, cache, now_ns)? {
+        .Some(t) => t,
+        .None => fail antra.errors.upstream_error("upstream Spotify authentication failed"),
+    }
+    let album_id: str = id.clone()
+    if is_track {
+        let t_url: str = "${antra.catalog.SPOTIFY_API_BASE_URL}/tracks/${id}"
+        let (ts, ttext): (u16, str) = fetch_json_status(t_url, token, "Spotify track")?
+        if ts < 200u16 || ts >= 300u16 {
+            fail antra.errors.upstream_error("upstream Spotify track failed with HTTP ${ts}")
+        }
+        let tp: std.json.Value = parse_json_object(ttext, "Spotify track")?
+        let alb: std.json.Value = match antra.catalog.json_field(tp, "album") {
+            .Some(a) => a,
+            .None => fail antra.errors.upstream_error("upstream Spotify track missing album"),
+        }
+        album_id = (antra.catalog.json_string(alb, "id") ?? "").trim().clone()
+        if album_id.len() == 0u64 {
+            fail antra.errors.upstream_error("upstream Spotify track missing album id")
+        }
+    }
+    let a_url: str = "${antra.catalog.SPOTIFY_API_BASE_URL}/albums/${album_id}"
+    let (status, text): (u16, str) = fetch_json_status(a_url, token, "Spotify availability")?
+    if status == 401u16 {
+        antra.catalog.invalidate_spotify_token(cache, token)
+    }
+    if status < 200u16 || status >= 300u16 {
+        fail antra.errors.upstream_error("upstream Spotify availability failed with HTTP ${status}")
+    }
+    let parsed: std.json.Value = parse_json_object(text, "Spotify availability")?
+    let title: str = (antra.catalog.json_string(parsed, "name") ?? "").trim().clone()
+    let artist: str = antra.catalog.spotify_artist_names(parsed)
+    let label: Option<str> = opt_nonempty(antra.catalog.json_string(parsed, "label"))
+    let upc: Option<str> = match antra.catalog.json_field(parsed, "external_ids") {
+        .Some(ext) => opt_nonempty(antra.catalog.json_string(ext, "upc")),
+        .None => .None,
+    }
+    let release_date: Option<str> = antra.catalog.normalize_release_date(
+        antra.catalog.json_string(parsed, "release_date"),
+    )
+    let expected_tracks: i64 = antra.catalog.json_i64(parsed, "total_tracks") ?? 0i64
+    let available_list: Vec<str> = Vec.new()
+    match antra.catalog.json_list(parsed, "available_markets") {
+        .Some(ms) => {
+            for i in 0..std.buf.len(ms) {
+                match ms[i].as_str() {
+                    .Some(code) => {
+                        let low: str = std.text.ascii_lower_str(code.trim())
+                        if low.len() == 2u64 && !list_contains_ci(available_list, low) {
+                            available_list.push(low)
+                        }
+                    },
+                    .None => (),
+                }
+            }
+        },
+        .None => (),
+    }
+    let targets: Vec<str> = match explicit_markets {
+        .Some(m) => m,
+        .None => {
+            if available_list.len() > 0u64 {
+                let capped: Vec<str> = Vec.new()
+                let cap: u64 = if available_list.len() > MAX_STOREFRONT_MARKETS_RETURNED {
+                    MAX_STOREFRONT_MARKETS_RETURNED
+                } else {
+                    available_list.len()
+                }
+                for i in 0..cap {
+                    capped.push(available_list[i].clone())
+                }
+                capped
+            } else {
+                default_availability_markets()
+            }
+        },
+    }
+    let probes: Vec<MarketAvailability> = Vec.new()
+    for m in targets {
+        let is_avail: bool = list_contains_ci(available_list, m)
+        probes.push(MarketAvailability {
+            market: m.clone(),
+            available: is_avail,
+            confirmed_track_count: if is_avail { expected_tracks } else { 0i64 },
+            expected_track_count: expected_tracks,
+            release_date: release_date.clone(),
+            label: label.clone(),
+            upc: upc.clone(),
+        })
+    }
+    AvailabilityResponse {
+        url: raw_url.clone(),
+        source: "spotify",
+        album_id,
+        title,
+        artist,
+        label,
+        upc,
+        release_date,
+        expected_track_count: expected_tracks,
+        markets: probes,
+    }
+}
+
+priv fn fetch_deezer_availability(
+    raw_url: str,
+    id: str,
+    is_track: bool,
+    markets: Vec<str>,
+) -> AvailabilityResponse needs { antra.upstream.UpstreamHttp } fails { antra.errors.AppError } {
+    let album_id: str = id.clone()
+    if is_track {
+        let t_parsed: std.json.Value = fetch_json_ok("${antra.catalog.DEEZER_API_BASE_URL}/track/${id}", "Deezer track")?
+        let alb: std.json.Value = match antra.catalog.json_field(t_parsed, "album") {
+            .Some(a) => a,
+            .None => fail antra.errors.upstream_error("upstream Deezer track missing album"),
+        }
+        album_id = json_id_string(alb, "id")
+        if album_id.len() == 0u64 {
+            fail antra.errors.upstream_error("upstream Deezer track missing album id")
+        }
+    }
+    let parsed: std.json.Value = fetch_json_ok("${antra.catalog.DEEZER_API_BASE_URL}/album/${album_id}", "Deezer availability")?
+    let title: str = (antra.catalog.json_string(parsed, "title") ?? "").trim().clone()
+    let artist: str = match antra.catalog.json_field(parsed, "artist") {
+        .Some(a) => (antra.catalog.json_string(a, "name") ?? "").trim().clone(),
+        .None => "",
+    }
+    let label: Option<str> = opt_nonempty(antra.catalog.json_string(parsed, "label"))
+    let upc: Option<str> = opt_nonempty(antra.catalog.json_string(parsed, "upc"))
+    let release_date: Option<str> = antra.catalog.normalize_release_date(
+        antra.catalog.json_string(parsed, "release_date"),
+    )
+    let expected_tracks: i64 = antra.catalog.json_i64(parsed, "nb_tracks") ?? 0i64
+    let is_avail: bool = antra.catalog.json_bool(parsed, "available") ?? false
+    let probes: Vec<MarketAvailability> = Vec.new()
+    for m in markets {
+        probes.push(MarketAvailability {
+            market: m.clone(),
+            available: is_avail,
+            confirmed_track_count: if is_avail { expected_tracks } else { 0i64 },
+            expected_track_count: expected_tracks,
+            release_date: release_date.clone(),
+            label: label.clone(),
+            upc: upc.clone(),
+        })
+    }
+    AvailabilityResponse {
+        url: raw_url.clone(),
+        source: "deezer",
+        album_id,
+        title,
+        artist,
+        label,
+        upc,
+        release_date,
+        expected_track_count: expected_tracks,
+        markets: probes,
+    }
+}
+
+pub fn fetch_availability(
+    raw_url: str,
+    markets_raw: Option<str>,
+    settings: antra.config.Settings,
+    cache: antra.catalog.SpotifyTokenCache,
+    now_ns: u64,
+) -> AvailabilityResponse needs { antra.upstream.UpstreamHttp } fails { antra.errors.AppError } {
+    let trimmed: str = raw_url.trim().clone()
+    if trimmed.len() == 0u64 {
+        fail antra.errors.bad_request("url is required")
+    }
+    let explicit_markets: Option<Vec<str>> = match markets_raw {
+        .Some(v) => if v.trim().len() > 0u64 { .Some(parse_markets_param(.Some(v.clone()))?) } else { .None },
+        .None => .None,
+    }
+    let markets: Vec<str> = match explicit_markets {
+        .Some(m) => m.clone(),
+        .None => default_availability_markets(),
+    }
+    let target: antra.catalog.MetadataTarget = antra.catalog.parse_metadata_url(trimmed)?
+    match target {
+        .AppleAlbum { storefront: _, id } => fetch_apple_availability(trimmed, id, markets)?,
+        .AppleSong { storefront: _, id } => fetch_apple_availability(trimmed, id, markets)?,
+        .SpotifyAlbum { id } => fetch_spotify_availability(trimmed, id, false, explicit_markets, settings, cache, now_ns)?,
+        .SpotifyTrack { id } => fetch_spotify_availability(trimmed, id, true, explicit_markets, settings, cache, now_ns)?,
+        .DeezerAlbum { id } => fetch_deezer_availability(trimmed, id, false, markets)?,
+        .DeezerTrack { id } => fetch_deezer_availability(trimmed, id, true, markets)?,
+        .AmazonItem { canonical_url, .. }
+        | .TidalItem { canonical_url, .. }
+        | .QobuzItem { canonical_url, .. }
+        | .YouTubeMusicItem { canonical_url, .. }
+        | .OdesliLink { canonical_url } => {
+            let odesli: std.json.Value = fetch_odesli_links(canonical_url)?
+            match odesli_platform_url(odesli, "appleMusic") {
+                .Some(apple_url) => {
+                    let parsed_a: Result<antra.catalog.MetadataTarget, antra.errors.AppError> = try {
+                        .Ok(antra.catalog.parse_metadata_url(apple_url)?)
+                    } catch {
+                        _ => .Err(antra.errors.bad_request("invalid")),
+                    }
+                    match parsed_a {
+                        .Ok(antra.catalog.MetadataTarget.AppleAlbum { storefront: _, id }) => return fetch_apple_availability(trimmed, id, markets)?,
+                        .Ok(antra.catalog.MetadataTarget.AppleSong { storefront: _, id }) => return fetch_apple_availability(trimmed, id, markets)?,
+                        _ => (),
+                    }
+                },
+                .None => (),
+            }
+            match odesli_platform_url(odesli, "spotify") {
+                .Some(sp_url) => {
+                    let parsed_s: Result<antra.catalog.MetadataTarget, antra.errors.AppError> = try {
+                        .Ok(antra.catalog.parse_metadata_url(sp_url)?)
+                    } catch {
+                        _ => .Err(antra.errors.bad_request("invalid")),
+                    }
+                    match parsed_s {
+                        .Ok(antra.catalog.MetadataTarget.SpotifyAlbum { id }) => return fetch_spotify_availability(trimmed, id, false, explicit_markets, settings, cache, now_ns)?,
+                        .Ok(antra.catalog.MetadataTarget.SpotifyTrack { id }) => return fetch_spotify_availability(trimmed, id, true, explicit_markets, settings, cache, now_ns)?,
+                        _ => (),
+                    }
+                },
+                .None => (),
+            }
+            match odesli_platform_url(odesli, "deezer") {
+                .Some(dz_url) => {
+                    let parsed_d: Result<antra.catalog.MetadataTarget, antra.errors.AppError> = try {
+                        .Ok(antra.catalog.parse_metadata_url(dz_url)?)
+                    } catch {
+                        _ => .Err(antra.errors.bad_request("invalid")),
+                    }
+                    match parsed_d {
+                        .Ok(antra.catalog.MetadataTarget.DeezerAlbum { id }) => return fetch_deezer_availability(trimmed, id, false, markets)?,
+                        .Ok(antra.catalog.MetadataTarget.DeezerTrack { id }) => return fetch_deezer_availability(trimmed, id, true, markets)?,
+                        _ => (),
+                    }
+                },
+                .None => (),
+            }
+            fail antra.errors.not_found("no supported album link found for availability lookup")
+        },
+        _ => fail antra.errors.bad_request("availability lookup supports album or track URLs"),
+    }
+}
+
+pub fn availability_response_value(resp: AvailabilityResponse) -> std.json.Value {
+    let root: std.json.ObjectBuilder = antra.jsonutil.obj()
+    antra.jsonutil.put_str(mut root, "url", resp.url)
+    antra.jsonutil.put_str(mut root, "source", resp.source)
+    antra.jsonutil.put_str(mut root, "album_id", resp.album_id)
+    antra.jsonutil.put_str(mut root, "title", resp.title)
+    antra.jsonutil.put_str(mut root, "artist", resp.artist)
+    put_opt_str(mut root, "label", resp.label)
+    put_opt_str(mut root, "upc", resp.upc)
+    put_opt_str(mut root, "release_date", resp.release_date)
+    antra.jsonutil.put_i64(mut root, "expected_track_count", resp.expected_track_count)
+
+    let available_markets: buf<std.json.Value> = antra.jsonutil.arr()
+    let unavailable_markets: buf<std.json.Value> = antra.jsonutil.arr()
+    let markets_json: buf<std.json.Value> = antra.jsonutil.arr()
+    let available_count: i64 = 0i64
+    for m in resp.markets {
+        if m.available {
+            available_count = available_count + 1i64
+            antra.jsonutil.push_str(mut available_markets, m.market)
+        } else {
+            antra.jsonutil.push_str(mut unavailable_markets, m.market)
+        }
+        let mo: std.json.ObjectBuilder = antra.jsonutil.obj()
+        antra.jsonutil.put_str(mut mo, "market", m.market)
+        antra.jsonutil.put_bool(mut mo, "available", m.available)
+        antra.jsonutil.put_i64(mut mo, "confirmed_track_count", m.confirmed_track_count)
+        antra.jsonutil.put_i64(mut mo, "expected_track_count", m.expected_track_count)
+        put_opt_str(mut mo, "release_date", m.release_date)
+        put_opt_str(mut mo, "label", m.label)
+        put_opt_str(mut mo, "upc", m.upc)
+        antra.jsonutil.push_value(mut markets_json, antra.jsonutil.finish(move mo))
+    }
+    antra.jsonutil.put_i64(mut root, "market_count", resp.markets.len().to_i64())
+    antra.jsonutil.put_i64(mut root, "available_count", available_count)
+    antra.jsonutil.put_value(mut root, "available_markets", antra.jsonutil.list(move available_markets))
+    antra.jsonutil.put_value(mut root, "unavailable_markets", antra.jsonutil.list(move unavailable_markets))
+    antra.jsonutil.put_value(mut root, "markets", antra.jsonutil.list(move markets_json))
+    antra.jsonutil.finish(move root)
+}
+
+// ── Artwork proxy and 24h bounded cache ──────────────────────────────────────
+
+pub struct ArtworkEntry {
+    pub key: str
+    pub content_type: str
+    pub bytes: Vec<u8>
+    pub source_url: str
+    pub stored_at_ns: u64
+    pub expires_at_ns: u64
+}
+
+priv struct ArtworkCacheState {
+    entries: Vec<ArtworkEntry> = Vec.new()
+    total_bytes: u64 = 0u64
+    max_entries: u64 = DEFAULT_ARTWORK_CACHE_MAX_ENTRIES
+    ttl_seconds: u64 = DEFAULT_ARTWORK_CACHE_TTL_SECONDS
+}
+
+pub struct ArtworkCache {
+    state: std.sync.Shared<std.sync.Mutex<ArtworkCacheState>>
+}
+
+pub struct ArtworkFetchResult {
+    pub content_type: str
+    pub bytes: Vec<u8>
+    pub source_url: str
+    pub cache_status: str
+}
+
+pub fn new_artwork_cache(max_entries: u64, ttl_seconds: u64) -> ArtworkCache {
+    ArtworkCache {
+        state: std.sync.Shared.new_mutex<ArtworkCacheState>(ArtworkCacheState {
+            entries: Vec.new(),
+            total_bytes: 0u64,
+            max_entries,
+            ttl_seconds,
+        }),
+    }
+}
+
+pub fn release_artwork_cache(move cache: ArtworkCache) {
+    std.sync.Shared.release_mutex(move cache.state)
+}
+
+pub fn configure_artwork_cache(cache: ArtworkCache, max_entries: u64, ttl_seconds: u64) {
+    let _: () = std.sync.Shared.with_mutex<ArtworkCacheState, ()>(
+        cache.state,
+        |mut st: ArtworkCacheState| -> () {
+            st.max_entries = max_entries
+            st.ttl_seconds = ttl_seconds
+        },
+    )
+}
+
+priv fn prune_expired_artwork(mut st: ArtworkCacheState, now_ns: u64) {
+    let kept: Vec<ArtworkEntry> = Vec.new()
+    let total: u64 = 0u64
+    for entry in st.entries {
+        if entry.expires_at_ns > now_ns {
+            total = total + entry.bytes.len()
+            kept.push(ArtworkEntry {
+                key: entry.key.clone(),
+                content_type: entry.content_type.clone(),
+                bytes: entry.bytes.clone(),
+                source_url: entry.source_url.clone(),
+                stored_at_ns: entry.stored_at_ns,
+                expires_at_ns: entry.expires_at_ns,
+            })
+        }
+    }
+    st.entries = kept
+    st.total_bytes = total
+}
+
+pub fn artwork_cache_get(cache: ArtworkCache, key: str, now_ns: u64) -> Option<ArtworkEntry> {
+    std.sync.Shared.with_mutex<ArtworkCacheState, Option<ArtworkEntry>>(
+        cache.state,
+        |mut st: ArtworkCacheState| -> Option<ArtworkEntry> {
+            if st.ttl_seconds == 0u64 || st.max_entries == 0u64 {
+                return .None
+            }
+            prune_expired_artwork(mut st, now_ns)
+            for entry in st.entries {
+                if entry.key == key && entry.expires_at_ns > now_ns {
+                    return .Some(ArtworkEntry {
+                        key: entry.key.clone(),
+                        content_type: entry.content_type.clone(),
+                        bytes: entry.bytes.clone(),
+                        source_url: entry.source_url.clone(),
+                        stored_at_ns: entry.stored_at_ns,
+                        expires_at_ns: entry.expires_at_ns,
+                    })
+                }
+            }
+            .None
+        },
+    )
+}
+
+pub fn artwork_cache_put(
+    cache: ArtworkCache,
+    key: str,
+    content_type: str,
+    bytes: Vec<u8>,
+    source_url: str,
+    now_ns: u64,
+) {
+    let size: u64 = bytes.len()
+    if size == 0u64 || size > MAX_ARTWORK_CACHE_ENTRY_BYTES {
+        return
+    }
+    let _: () = std.sync.Shared.with_mutex<ArtworkCacheState, ()>(
+        cache.state,
+        |mut st: ArtworkCacheState| -> () {
+            if st.ttl_seconds == 0u64 || st.max_entries == 0u64 {
+                return
+            }
+            prune_expired_artwork(mut st, now_ns)
+            let dedup: Vec<ArtworkEntry> = Vec.new()
+            let total: u64 = 0u64
+            for existing in st.entries {
+                if existing.key != key {
+                    total = total + existing.bytes.len()
+                    dedup.push(ArtworkEntry {
+                        key: existing.key.clone(),
+                        content_type: existing.content_type.clone(),
+                        bytes: existing.bytes.clone(),
+                        source_url: existing.source_url.clone(),
+                        stored_at_ns: existing.stored_at_ns,
+                        expires_at_ns: existing.expires_at_ns,
+                    })
+                }
+            }
+            st.entries = dedup
+            st.total_bytes = total
+            while st.entries.len() > 0u64
+                && (st.entries.len() >= st.max_entries || st.total_bytes + size > MAX_ARTWORK_CACHE_TOTAL_BYTES) {
+                let oldest_size: u64 = st.entries[0u64].bytes.len()
+                let rest: Vec<ArtworkEntry> = Vec.new()
+                for i in 1..st.entries.len() {
+                    rest.push(st.entries[i].clone())
+                }
+                st.entries = rest
+                if st.total_bytes >= oldest_size {
+                    st.total_bytes = st.total_bytes - oldest_size
+                } else {
+                    st.total_bytes = 0u64
+                }
+            }
+            if st.total_bytes + size > MAX_ARTWORK_CACHE_TOTAL_BYTES {
+                return
+            }
+            let expires_at_ns: u64 = now_ns + st.ttl_seconds * 1_000_000_000u64
+            st.entries.push(ArtworkEntry {
+                key: key.clone(),
+                content_type: content_type.clone(),
+                bytes: bytes.clone(),
+                source_url: source_url.clone(),
+                stored_at_ns: now_ns,
+                expires_at_ns,
+            })
+            st.total_bytes = st.total_bytes + size
+        },
+    )
+}
+
+pub fn artwork_cache_len(cache: ArtworkCache) -> u64 {
+    std.sync.Shared.with_mutex<ArtworkCacheState, u64>(
+        cache.state,
+        |mut st: ArtworkCacheState| -> u64 { st.entries.len() },
+    )
+}
+
+pub fn parse_artwork_size(raw: Option<str>) -> Option<i64> fails { antra.errors.AppError } {
+    match raw {
+        .None => .None,
+        .Some(v) => {
+            let value: i64 = try {
+                std.text.parse_i64(v.trim())?
+            } catch {
+                _ => fail antra.errors.bad_request("size must be an integer between 16 and 3000"),
+            }
+            if value < MIN_ARTWORK_SIZE || value > MAX_ARTWORK_SIZE {
+                fail antra.errors.bad_request("size must be an integer between 16 and 3000")
+            }
+            .Some(value)
+        },
+    }
+}
+
+pub fn validate_and_normalize_artwork_url(
+    raw_url: str,
+    allowed_hosts: Vec<str>,
+) -> (str, str) fails { antra.errors.AppError } {
+    let trimmed: str = raw_url.trim().clone()
+    if trimmed.len() == 0u64 {
+        fail antra.errors.bad_request("url is required")
+    }
+    if trimmed.len() > MAX_ARTWORK_URL_BYTES {
+        fail antra.errors.unsafe_request("artwork url is too long")
+    }
+    for i in 0..trimmed.len() {
+        let b: u8 = trimmed.byte(i)
+        if b <= 32u8 || b == 127u8 {
+            fail antra.errors.unsafe_request("artwork url contains invalid characters")
+        }
+    }
+    if trimmed.contains("\\") {
+        fail antra.errors.unsafe_request("artwork url must not contain backslashes")
+    }
+    let sep: u64 = trimmed.find("://") ?? trimmed.len()
+    if sep == 0u64 || sep + 3u64 >= trimmed.len() {
+        fail antra.errors.unsafe_request("artwork url must be http(s)")
+    }
+    let scheme: str = std.text.ascii_lower_str(trimmed[0..sep].clone())
+    if scheme != "http" && scheme != "https" {
+        fail antra.errors.unsafe_request("artwork url must be http(s)")
+    }
+    let rest: str = trimmed[sep + 3u64..].clone()
+    if rest.contains("#") {
+        fail antra.errors.unsafe_request("artwork url must not contain fragments")
+    }
+    let end: u64 = rest.len()
+    let i: u64 = 0u64
+    let scanning: bool = true
+    while i < rest.len() && scanning {
+        let b: u8 = rest.byte(i)
+        if b == 47u8 || b == 63u8 {
+            end = i
+            scanning = false
+        } else {
+            i = i + 1u64
+        }
+    }
+    let authority: str = rest[0..end].clone()
+    let tail: str = rest[end..].clone()
+    if authority.len() == 0u64 {
+        fail antra.errors.unsafe_request("artwork url host is missing")
+    }
+    if authority.contains("@") {
+        fail antra.errors.unsafe_request("artwork url must not contain userinfo")
+    }
+    let host: str = ""
+    let port_text: str = ""
+    let has_port: bool = false
+    if authority.starts_with("[") {
+        let close: u64 = authority.find("]") ?? authority.len()
+        if close == authority.len() || close <= 1u64 {
+            fail antra.errors.unsafe_request("artwork url host is invalid")
+        }
+        host = std.text.ascii_lower_str(authority[1..close].clone())
+        let after: str = authority[close + 1u64..].clone()
+        if after.len() > 0u64 {
+            if !after.starts_with(":") {
+                fail antra.errors.unsafe_request("artwork url host is invalid")
+            }
+            has_port = true
+            port_text = after[1..].clone()
+        }
+    } else {
+        let colon: u64 = authority.find(":") ?? authority.len()
+        host = std.text.ascii_lower_str(authority[0..colon].clone())
+        if colon < authority.len() {
+            has_port = true
+            port_text = authority[colon + 1u64..].clone()
+        }
+    }
+    if has_port {
+        if (scheme == "https" && port_text != "443") || (scheme == "http" && port_text != "80" && port_text != "443") {
+            fail antra.errors.unsafe_request("artwork url port is not allowed")
+        }
+    }
+    if http.parse_ip(host) is .Some(_) {
+        if http.is_private(host) {
+            fail antra.errors.unsafe_request("artwork host '${host}' is not allowlisted")
+        }
+    }
+    if !host_matches_allowlist(host, allowed_hosts) {
+        fail antra.errors.unsafe_request("artwork host '${host}' is not allowlisted")
+    }
+    let normalized_tail: str = if tail.len() == 0u64 {
+        "/"
+    } else if tail.starts_with("?") {
+        "/${tail}"
+    } else {
+        tail
+    }
+    ("https://${host}${normalized_tail}", host)
+}
+
+priv fn is_mzstatic_host(host: str) -> bool {
+    let h: str = std.text.ascii_lower_str(host)
+    h == "mzstatic.com" || h.ends_with(".mzstatic.com")
+}
+
+priv fn rewrite_apple_dim_segment(segment: str, size_text: str) -> str {
+    let dot_pos: u64 = segment.len()
+    for i in 0..segment.len() {
+        if segment.byte(i) == 46u8 {
+            dot_pos = i
+        }
+    }
+    if dot_pos == 0u64 || dot_pos + 1u64 >= segment.len() {
+        return segment.clone()
+    }
+    let ext: str = std.text.ascii_lower_str(segment[dot_pos + 1u64..].clone())
+    if ext != "jpg" && ext != "jpeg" && ext != "png" && ext != "webp" {
+        return segment.clone()
+    }
+    let stem: str = segment[0..dot_pos].clone()
+    let suffix: str = ""
+    if stem.ends_with("bb") || stem.ends_with("cc") || stem.ends_with("sr") || stem.ends_with("bf") {
+        suffix = stem[stem.len() - 2u64..].clone()
+        stem = stem[0..stem.len() - 2u64].clone()
+    }
+    let x_pos: u64 = stem.find("x") ?? stem.len()
+    if x_pos == stem.len() {
+        return segment.clone()
+    }
+    let left: str = stem[0..x_pos].clone()
+    let right: str = stem[x_pos + 1u64..].clone()
+    if !antra.catalog.all_digits(left) || !antra.catalog.all_digits(right) {
+        return segment.clone()
+    }
+    "${size_text}x${size_text}${suffix}.${ext}"
+}
+
+pub fn rewrite_artwork_url_for_size(url: str, host: str, size: Option<i64>) -> str {
+    if !is_mzstatic_host(host) {
+        return url.clone()
+    }
+    let size_text: str = match size {
+        .Some(s) => std.text.show(s),
+        .None => return url.clone(),
+    }
+    let q_pos: u64 = url.find("?") ?? url.len()
+    let base: str = url[0..q_pos].clone()
+    let query: str = url[q_pos..].clone()
+    let replaced: str = base.replace("{w}", size_text).replace("{h}", size_text)
+    if replaced != base {
+        return "${replaced}${query}"
+    }
+    let last_slash: u64 = 0u64
+    let seen_slash: bool = false
+    for i in 0..base.len() {
+        if base.byte(i) == 47u8 {
+            last_slash = i
+            seen_slash = true
+        }
+    }
+    if !seen_slash || last_slash + 1u64 >= base.len() {
+        return url.clone()
+    }
+    let prefix: str = base[0..last_slash + 1u64].clone()
+    let segment: str = base[last_slash + 1u64..].clone()
+    let rewritten_seg: str = rewrite_apple_dim_segment(segment, size_text)
+    "${prefix}${rewritten_seg}${query}"
+}
+
+pub fn normalize_image_content_type(raw: str) -> Option<str> {
+    let semi: u64 = raw.find(";") ?? raw.len()
+    let media: str = std.text.ascii_lower_str(raw[0..semi].trim())
+    if media == "image/jpeg" || media == "image/png" || media == "image/webp"
+        || media == "image/gif" || media == "image/avif" {
+        .Some(media)
+    } else if media == "image/jpg" {
+        .Some("image/jpeg")
+    } else {
+        .None
+    }
+}
+
+pub fn verify_image_magic_bytes(content_type: str, bytes: Vec<u8>) -> bool {
+    let n: u64 = bytes.len()
+    if content_type == "image/jpeg" {
+        return n >= 3u64 && bytes[0u64] == 255u8 && bytes[1u64] == 216u8 && bytes[2u64] == 255u8
+    }
+    if content_type == "image/png" {
+        return n >= 8u64
+            && bytes[0u64] == 137u8
+            && bytes[1u64] == 80u8
+            && bytes[2u64] == 78u8
+            && bytes[3u64] == 71u8
+            && bytes[4u64] == 13u8
+            && bytes[5u64] == 10u8
+            && bytes[6u64] == 26u8
+            && bytes[7u64] == 10u8
+    }
+    if content_type == "image/gif" {
+        return n >= 6u64
+            && bytes[0u64] == 71u8
+            && bytes[1u64] == 73u8
+            && bytes[2u64] == 70u8
+            && bytes[3u64] == 56u8
+            && (bytes[4u64] == 55u8 || bytes[4u64] == 57u8)
+            && bytes[5u64] == 97u8
+    }
+    if content_type == "image/webp" {
+        return n >= 12u64
+            && bytes[0u64] == 82u8
+            && bytes[1u64] == 73u8
+            && bytes[2u64] == 70u8
+            && bytes[3u64] == 70u8
+            && bytes[8u64] == 87u8
+            && bytes[9u64] == 69u8
+            && bytes[10u64] == 66u8
+            && bytes[11u64] == 80u8
+    }
+    if content_type == "image/avif" {
+        return n >= 12u64
+            && bytes[4u64] == 102u8
+            && bytes[5u64] == 116u8
+            && bytes[6u64] == 121u8
+            && bytes[7u64] == 112u8
+    }
+    false
+}
+
+pub fn fetch_artwork_proxy(
+    raw_url: str,
+    size_raw: Option<str>,
+    settings: antra.config.Settings,
+    cache: ArtworkCache,
+    now_ns: u64,
+) -> ArtworkFetchResult needs { antra.upstream.UpstreamHttp } fails { antra.errors.AppError } {
+    let trimmed: str = raw_url.trim().clone()
+    if trimmed.len() == 0u64 {
+        fail antra.errors.bad_request("url is required")
+    }
+    let size: Option<i64> = parse_artwork_size(size_raw)?
+    let (https_url, host): (str, str) = validate_and_normalize_artwork_url(trimmed, settings.artwork_hosts)?
+    let target_url: str = rewrite_artwork_url_for_size(https_url, host, size)
+
+    let max_entries: u64 = if settings.artwork_cache_max_entries > 0i64 {
+        settings.artwork_cache_max_entries.to_u64()
+    } else {
+        DEFAULT_ARTWORK_CACHE_MAX_ENTRIES
+    }
+    let ttl_seconds: u64 = if settings.artwork_cache_ttl_seconds >= 0i64 {
+        settings.artwork_cache_ttl_seconds.to_u64()
+    } else {
+        DEFAULT_ARTWORK_CACHE_TTL_SECONDS
+    }
+    configure_artwork_cache(cache, max_entries, ttl_seconds)
+
+    match artwork_cache_get(cache, target_url, now_ns) {
+        .Some(entry) => return ArtworkFetchResult {
+            content_type: entry.content_type,
+            bytes: entry.bytes,
+            source_url: entry.source_url,
+            cache_status: "HIT",
+        },
+        .None => (),
+    }
+
+    let max_bytes: u64 = if settings.max_artwork_bytes > 0i64 {
+        settings.max_artwork_bytes.to_u64()
+    } else {
+        8_388_608u64
+    }
+    let timeout_seconds: u64 = if settings.artwork_timeout_seconds > 0i64 {
+        settings.artwork_timeout_seconds.to_u64()
+    } else {
+        DEFAULT_ARTWORK_TIMEOUT_SECONDS
+    }
+    let req: antra.upstream.UpstreamRequest = antra.upstream.UpstreamRequest.get(target_url)
+        .with_header("Accept", "image/avif,image/webp,image/png,image/jpeg,image/gif,*/*;q=0.5")
+    let resp: antra.upstream.UpstreamResponse = antra.upstream.UpstreamHttp.send_artwork(
+        req,
+        settings.artwork_hosts,
+        max_bytes,
+        timeout_seconds,
+    )?
+    if resp.status < 200u16 || resp.status >= 300u16 {
+        fail antra.errors.upstream_error("upstream artwork request failed with HTTP ${resp.status}")
+    }
+    if resp.body.len() == 0u64 {
+        fail antra.errors.upstream_error("upstream artwork response was empty")
+    }
+    if resp.body.len() > max_bytes {
+        fail antra.errors.upstream_error("artwork response exceeded size limit")
+    }
+    let raw_ct: str = resp.header("Content-Type") ?? ""
+    let media_type: str = match normalize_image_content_type(raw_ct) {
+        .Some(ct) => ct,
+        .None => fail antra.errors.upstream_error("upstream artwork was not a supported image"),
+    }
+    if !verify_image_magic_bytes(media_type, resp.body) {
+        fail antra.errors.upstream_error("upstream artwork bytes did not match image content type")
+    }
+    artwork_cache_put(cache, target_url, media_type, resp.body, target_url, now_ns)
+    ArtworkFetchResult {
+        content_type: media_type,
+        bytes: resp.body,
+        source_url: target_url,
+        cache_status: "MISS",
+    }
+}
+
+// ── P70 unit & stub tests ────────────────────────────────────────────────────
+
+priv fn p70_test_settings() -> antra.config.Settings {
+    let hosts: Vec<str> = Vec.new()
+    hosts.push("mzstatic.com")
+    hosts.push("scdn.co")
+    hosts.push("dzcdn.net")
+    antra.config.Settings {
+        engine_path: "/tmp/antra",
+        library_root: "/tmp/lib",
+        allow_writes: false,
+        cors_origins: Vec.new(),
+        rate_limit_per_minute: 120i64,
+        max_artwork_bytes: 8388608i64,
+        request_timeout_seconds: 60i64,
+        upstream_hosts: Vec.new(),
+        upstream_timeout_seconds: 20i64,
+        upstream_max_response_bytes: 8388608i64,
+        upstream_max_redirects: 3i64,
+        opencode_base_url: "",
+        opencode_model: "",
+        opencode_server_username: "opencode",
+        opencode_server_password: "",
+        opencode_timeout_seconds: 90i64,
+        ollama_base_url: "",
+        ollama_api_key: "",
+        ollama_model: "",
+        ollama_timeout_seconds: 120i64,
+        artwork_hosts: hosts,
+        artwork_cache_ttl_seconds: 86400i64,
+        artwork_cache_max_entries: 256i64,
+        artwork_timeout_seconds: 15i64,
+        spotify_client_id: "",
+        spotify_client_secret: "",
+        spotify_market: "US",
+        spotify_sp_dc: "",
+        musicbrainz_user_agent: "Antra/1.0.0",
+        metadata_max_pages: 20i64,
+        metadata_max_tracks: 2000i64,
+        isrc_cache_max_entries: 1024i64,
+        tidal_mirror_url: "",
+        qobuz_mirror_url: "",
+        deezer_mirror_url: "",
+        apple_mirror_url: "",
+        mirror_api_key: "",
+        amazon_mirror_url: "",
+        jiosaavn_mirror_url: "",
+        soulseek_url: "",
+        ytdlp_url: "",
+        hifi_pool_url: "",
+        qobuz_url: "",
+        tidal_url: "",
+        download_max_bytes: 134217728i64,
+        download_retries: 2i64,
+        download_timeout_seconds: 120i64,
+        download_format: "source",
+        download_save_to_library: false,
+        download_strict_24: false,
+        download_verify_fingerprint: false,
+        download_preview_fingerprint: "",
+        download_ffmpeg_path: "ffmpeg",
+        download_fpcalc_path: "fpcalc",
+        stash_enabled: true,
+        stash_max_entries: 16i64,
+        stash_max_bytes: 536870912i64,
+        sidecars: Vec.new(),
+        post_download_hook: "",
+        post_download_hook_args: "",
+        post_download_hook_timeout_seconds: 30i64,
+        library_organize: false,
+        library_single_template: "{artist} - {title}",
+        library_album_template: "{track} - {title}",
+        library_folder_template: "Albums/{album_artist}/{album} ({year})",
+        library_disc_mode: "prefix",
+        library_track_padding: 2i64,
+        library_illegal_char_mode: "replace",
+        library_whitespace_mode: "collapse",
+        library_flat: false,
+        library_conflict_mode: "rename",
+        library_dedup_mode: "smart",
+        library_playlist_folder: "Playlists",
+    }
+}
+
+priv fn stub_json(status: u16, body: str) needs { antra.upstream.UpstreamStubCtrl } {
+    let h: http.ClientHeaders = http.ClientHeaders.new()
+    h.set("Content-Type", "application/json") ?? ()
+    antra.upstream.UpstreamStubCtrl.respond(status, h, std.bytes.of_str(body))
+}
+
+priv fn stub_bytes(status: u16, content_type: str, body: Vec<u8>) needs { antra.upstream.UpstreamStubCtrl } {
+    let h: http.ClientHeaders = http.ClientHeaders.new()
+    if content_type.len() > 0u64 {
+        h.set("Content-Type", content_type) ?? ()
+    }
+    antra.upstream.UpstreamStubCtrl.respond(status, h, body)
+}
+
+priv fn sample_jpeg() -> Vec<u8> {
+    let out: Vec<u8> = Vec.new()
+    out.push(255u8)
+    out.push(216u8)
+    out.push(255u8)
+    out.push(224u8)
+    out.push(0u8)
+    out.push(16u8)
+    out
+}
+
+priv fn sample_png() -> Vec<u8> {
+    let out: Vec<u8> = Vec.new()
+    out.push(137u8)
+    out.push(80u8)
+    out.push(78u8)
+    out.push(71u8)
+    out.push(13u8)
+    out.push(10u8)
+    out.push(26u8)
+    out.push(10u8)
+    out.push(0u8)
+    out
+}
+
+test "p70 classify_release_type groups albums eps singles compilations live and appears_on" {
+    assert classify_release_type("A Night At The Opera", "Queen", 12i64, "", "Album") == "album"
+    assert classify_release_type("Midnight - EP", "Artist", 5i64, "", "Album") == "ep"
+    assert classify_release_type("Spark", "Artist", 4i64, "single", "single") == "ep"
+    assert classify_release_type("Spark - Single", "Artist", 1i64, "", "Album") == "single"
+    assert classify_release_type("Spark", "Artist", 2i64, "", "Album") == "single"
+    assert classify_release_type("Wembley (Live 1986)", "Queen", 18i64, "", "Album") == "live"
+    assert classify_release_type("Hits", "Various Artists", 20i64, "", "Album") == "compilation"
+    assert classify_release_type("Guest Spot", "Other", 10i64, "appears_on", "album") == "appears_on"
+}
+
+test "p70 apple discography groups dedupes sorts and pages releases" {
+    provide { antra.upstream.StubUpstreamHttp } {
+        let fixture: str = "{\"resultCount\":5,\"results\":[{\"wrapperType\":\"artist\",\"artistId\":3296287,\"artistName\":\"Queen\",\"artistLinkUrl\":\"https://music.apple.com/us/artist/queen/3296287?uo=4\"},{\"wrapperType\":\"collection\",\"collectionId\":1,\"collectionName\":\"News of the World\",\"artistName\":\"Queen\",\"collectionType\":\"Album\",\"trackCount\":11,\"releaseDate\":\"1977-10-28T07:00:00Z\",\"collectionExplicitness\":\"notExplicit\",\"primaryGenreName\":\"Rock\",\"collectionViewUrl\":\"https://music.apple.com/us/album/notw/1?uo=4\",\"artworkUrl100\":\"https://is1-ssl.mzstatic.com/image/1/100x100bb.jpg\"},{\"wrapperType\":\"collection\",\"collectionId\":2,\"collectionName\":\"News of the World\",\"artistName\":\"Queen\",\"collectionType\":\"Album\",\"trackCount\":10,\"releaseDate\":\"1977-10-28T07:00:00Z\",\"primaryGenreName\":\"Rock\"},{\"wrapperType\":\"collection\",\"collectionId\":3,\"collectionName\":\"Live Killers (Live)\",\"artistName\":\"Queen\",\"collectionType\":\"Album\",\"trackCount\":22,\"releaseDate\":\"1979-06-22T07:00:00Z\",\"primaryGenreName\":\"Rock\"},{\"wrapperType\":\"collection\",\"collectionId\":4,\"collectionName\":\"Bohemian Rhapsody - Single\",\"artistName\":\"Queen\",\"collectionType\":\"Album\",\"trackCount\":1,\"releaseDate\":\"1975-10-31T07:00:00Z\",\"primaryGenreName\":\"Rock\"}]}"
+        stub_json(200u16, fixture)
+        let cache: antra.catalog.SpotifyTokenCache = antra.catalog.new_spotify_token_cache()
+        defer antra.catalog.release_spotify_token_cache(move cache)
+        let res: DiscographyResponse = fetch_discography(
+            DiscographyQuery {
+                artist_url: .Some("https://music.apple.com/us/artist/queen/3296287"),
+                artist_name: .None,
+                source: "apple",
+                storefront: "us",
+                release_type: "all",
+                limit: 2u64,
+                offset: 0u64,
+            },
+            p70_test_settings(),
+            cache,
+            1_000_000_000u64,
+        )?
+        assert res.source == "apple"
+        assert res.artist.name == "Queen"
+        assert res.total_count == 3i64
+        assert res.counts.album == 1i64
+        assert res.counts.live == 1i64
+        assert res.counts.single == 1i64
+        assert res.has_more
+        assert res.next_offset == .Some(2i64)
+        assert res.items.len() == 2u64
+        assert res.items[0u64].title == "Live Killers (Live)"
+        assert res.items[1u64].title == "News of the World"
+        assert res.items[1u64].track_count == 11i64
+    }
+}
+
+test "p70 spotify discography falls back to sp_dc Partner GraphQL when OAuth is absent" {
+    provide { antra.upstream.StubUpstreamHttp } {
+        stub_json(200u16, "{\"accessToken\":\"WEBTOK\",\"accessTokenExpirationTimestampMs\":9000000}")
+        stub_json(200u16, "{\"data\":{\"artistUnion\":{\"profile\":{\"name\":\"Daft Punk\"},\"discography\":{\"albums\":{\"items\":[{\"releases\":{\"items\":[{\"id\":\"alb1\",\"name\":\"Discovery\",\"type\":\"ALBUM\",\"date\":{\"year\":2001},\"tracks\":{\"totalCount\":14},\"coverArt\":{\"sources\":[{\"url\":\"https://i.scdn.co/dp.jpg\",\"width\":640}]}}]}}]},\"singles\":{\"items\":[{\"releases\":{\"items\":[{\"id\":\"s1\",\"name\":\"One More Time\",\"type\":\"SINGLE\",\"date\":{\"year\":2000},\"tracks\":{\"totalCount\":1}}]}}]},\"compilations\":{\"items\":[]}}}}}")
+        let settings: antra.config.Settings = p70_test_settings()
+        settings.spotify_sp_dc = "SP_DC_SECRET_999"
+        let cache: antra.catalog.SpotifyTokenCache = antra.catalog.new_spotify_token_cache()
+        defer antra.catalog.release_spotify_token_cache(move cache)
+        let res: DiscographyResponse = fetch_discography(
+            DiscographyQuery {
+                artist_url: .Some("https://open.spotify.com/artist/4tZwfgrHOc3mvqYlEYSvVi"),
+                artist_name: .None,
+                source: "spotify",
+                storefront: "us",
+                release_type: "all",
+                limit: 10u64,
+                offset: 0u64,
+            },
+            settings,
+            cache,
+            1_000_000_000u64,
+        )?
+        assert res.source == "spotify"
+        assert res.artist.name == "Daft Punk"
+        assert res.total_count == 2i64
+        assert res.counts.album == 1i64
+        assert res.counts.single == 1i64
+        let encoded: str = antra.jsonutil.encode(discography_response_value(res))
+        assert !encoded.contains("SP_DC_SECRET_999")
+    }
+}
+
+test "p70 discovery feed and genres handle single entry and Spotify fallback" {
+    provide { antra.upstream.StubUpstreamHttp } {
+        stub_json(200u16, "{\"feed\":{\"title\":{\"label\":\"Top Songs\"},\"entry\":{\"im:name\":{\"label\":\"Track One\"},\"im:artist\":{\"label\":\"Artist One\"},\"im:collection\":{\"im:name\":{\"label\":\"Album One\"}},\"category\":{\"attributes\":{\"im:id\":\"14\",\"term\":\"Pop\"}},\"im:releaseDate\":{\"label\":\"2026-01-01T00:00:00-08:00\"},\"id\":{\"label\":\"https://music.apple.com/us/song/t/1?uo=4\",\"attributes\":{\"im:id\":\"1\"}},\"im:image\":[{\"label\":\"https://is1-ssl.mzstatic.com/image/t/55x55bb.jpg\"},{\"label\":\"https://is1-ssl.mzstatic.com/image/t/170x170bb.jpg\"}]}}}")
+        let cache: antra.catalog.SpotifyTokenCache = antra.catalog.new_spotify_token_cache()
+        defer antra.catalog.release_spotify_token_cache(move cache)
+        let feed: DiscoveryResponse = fetch_discovery_feed(
+            "spotify",
+            "us",
+            "song",
+            .Some("14"),
+            10u64,
+            p70_test_settings(),
+            cache,
+            1_000_000_000u64,
+        )?
+        assert feed.source == "apple"
+        assert feed.items.len() == 1u64
+        assert feed.items[0u64].title == "Track One"
+        assert feed.items[0u64].artwork_url == .Some("https://is1-ssl.mzstatic.com/image/t/300x300bb.jpg")
+        assert feed.genres.len() == 24u64
+
+        let genres: GenresResponse = fetch_discovery_genres("spotify", "gb", p70_test_settings(), cache, 1_000_000_000u64)?
+        assert genres.source == "apple"
+        assert genres.storefront == "gb"
+        assert genres.genres.len() == 24u64
+    }
+}
+
+test "p70 apple availability counts markets label upc and confirmed tracks" {
+    provide { antra.upstream.StubUpstreamHttp } {
+        stub_json(200u16, "{\"resultCount\":3,\"results\":[{\"wrapperType\":\"collection\",\"collectionId\":1440818890,\"collectionName\":\"A Night At The Opera\",\"artistName\":\"Queen\",\"copyright\":\"Hollywood Records\",\"upc\":\"00050087314569\",\"releaseDate\":\"1975-11-21T08:00:00Z\",\"trackCount\":2},{\"wrapperType\":\"track\",\"kind\":\"song\",\"trackId\":1},{\"wrapperType\":\"track\",\"kind\":\"song\",\"trackId\":2}]}")
+        stub_json(200u16, "{\"resultCount\":0,\"results\":[]}")
+        let cache: antra.catalog.SpotifyTokenCache = antra.catalog.new_spotify_token_cache()
+        defer antra.catalog.release_spotify_token_cache(move cache)
+        let res: AvailabilityResponse = fetch_availability(
+            "https://music.apple.com/us/album/a-night-at-the-opera/1440818890",
+            .Some("us,jp"),
+            p70_test_settings(),
+            cache,
+            1_000_000_000u64,
+        )?
+        assert res.source == "apple"
+        assert res.label == .Some("Hollywood Records")
+        assert res.upc == .Some("00050087314569")
+        assert res.markets.len() == 2u64
+        assert res.markets[0u64].available
+        assert res.markets[0u64].confirmed_track_count == 2i64
+        assert !res.markets[1u64].available
+        assert res.markets[1u64].confirmed_track_count == 0i64
+        let json: str = antra.jsonutil.encode(availability_response_value(res))
+        assert json.contains("\"market_count\":2,\"available_count\":1")
+        assert json.contains("\"available_markets\":[\"us\"],\"unavailable_markets\":[\"jp\"]")
+    }
+}
+
+test "p70 artwork proxy rewrites Apple sizes caches for 24h and rejects unsafe or invalid responses" {
+    provide { antra.upstream.StubUpstreamHttp } {
+        let jpeg: Vec<u8> = sample_jpeg()
+        let png: Vec<u8> = sample_png()
+        stub_bytes(200u16, "image/jpeg; charset=binary", jpeg)
+        let cache: ArtworkCache = new_artwork_cache(4u64, 86400u64)
+        defer release_artwork_cache(move cache)
+        let settings: antra.config.Settings = p70_test_settings()
+
+        let miss: ArtworkFetchResult = fetch_artwork_proxy(
+            "https://is1-ssl.mzstatic.com/image/thumb/a/100x100bb.jpg",
+            .Some("600"),
+            settings,
+            cache,
+            1_000_000_000u64,
+        )?
+        assert miss.cache_status == "MISS"
+        assert miss.content_type == "image/jpeg"
+        assert miss.source_url == "https://is1-ssl.mzstatic.com/image/thumb/a/600x600bb.jpg"
+        assert miss.bytes == jpeg
+
+        let hit: ArtworkFetchResult = fetch_artwork_proxy(
+            "https://is1-ssl.mzstatic.com/image/thumb/a/100x100bb.jpg",
+            .Some("600"),
+            settings,
+            cache,
+            86_400_000_000_000u64,
+        )?
+        assert hit.cache_status == "HIT"
+        assert hit.bytes == jpeg
+        assert antra.upstream.UpstreamStubCtrl.call_count() == 1u64
+
+        // After 24h TTL expires, fetches fresh PNG bytes.
+        stub_bytes(200u16, "image/png", png)
+        let after_ttl: ArtworkFetchResult = fetch_artwork_proxy(
+            "https://is1-ssl.mzstatic.com/image/thumb/a/100x100bb.jpg",
+            .Some("600"),
+            settings,
+            cache,
+            86_402_000_000_000u64,
+        )?
+        assert after_ttl.cache_status == "MISS"
+        assert after_ttl.content_type == "image/png"
+        assert after_ttl.bytes == png
+
+        // Rejects non-image content type.
+        stub_bytes(200u16, "text/html", std.bytes.of_str("<html>no</html>"))
+        let bad_ct: Result<ArtworkFetchResult, antra.errors.AppError> = try {
+            .Ok(fetch_artwork_proxy("https://i.scdn.co/html.jpg", .None, settings, cache, 2_000_000_000u64)?)
+        } catch {
+            err => .Err(err),
+        }
+        match bad_ct {
+            .Ok(_) => assert false,
+            .Err(err) => {
+                assert err.status == 502u16
+                assert err.code == "upstream_error"
+            },
+        }
+
+        // Rejects spoofed image content type with wrong magic bytes.
+        stub_bytes(200u16, "image/png", std.bytes.of_str("not-actually-png"))
+        let bad_magic: Result<ArtworkFetchResult, antra.errors.AppError> = try {
+            .Ok(fetch_artwork_proxy("https://i.scdn.co/spoof.png", .None, settings, cache, 2_000_000_000u64)?)
+        } catch {
+            err => .Err(err),
+        }
+        match bad_magic {
+            .Ok(_) => assert false,
+            .Err(err) => {
+                assert err.status == 502u16
+                assert err.code == "upstream_error"
+            },
+        }
+
+        // Rejects oversized response.
+        let small: antra.config.Settings = p70_test_settings()
+        small.max_artwork_bytes = 4i64
+        stub_bytes(200u16, "image/jpeg", jpeg)
+        let too_big: Result<ArtworkFetchResult, antra.errors.AppError> = try {
+            .Ok(fetch_artwork_proxy("https://i.scdn.co/big.jpg", .None, small, cache, 2_000_000_000u64)?)
+        } catch {
+            err => .Err(err),
+        }
+        match too_big {
+            .Ok(_) => assert false,
+            .Err(err) => {
+                assert err.status == 502u16
+                assert err.code == "upstream_error"
+            },
+        }
+
+        // Template URL rewrite on Apple CDN only.
+        assert rewrite_artwork_url_for_size(
+            "https://is1-ssl.mzstatic.com/image/thumb/a/{w}x{h}bb.jpg",
+            "is1-ssl.mzstatic.com",
+            .Some(1200i64),
+        ) == "https://is1-ssl.mzstatic.com/image/thumb/a/1200x1200bb.jpg"
+        assert rewrite_artwork_url_for_size(
+            "https://i.scdn.co/image/100x100bb.jpg",
+            "i.scdn.co",
+            .Some(1200i64),
+        ) == "https://i.scdn.co/image/100x100bb.jpg"
+    }
+}
