@@ -1077,7 +1077,10 @@ priv fn search_apple_live(
 ) -> SearchReply needs { antra.upstream.UpstreamHttp } {
     let isrc_reply: Option<SearchReply> = match track.isrc {
         .Some(raw) => {
-            let clean: str = raw.trim().clone()
+            let clean: str = match antra.catalog.normalize_isrc(raw) {
+                .Some(value) => value,
+                .None => "",
+            }
             if clean.len() == 0u64 {
                 .None
             } else {
@@ -1181,7 +1184,10 @@ priv fn search_qobuz_live(
 ) -> SearchReply needs { antra.upstream.UpstreamHttp } {
     let isrc_reply: Option<SearchReply> = match track.isrc {
         .Some(raw) => {
-            let clean: str = raw.trim().clone()
+            let clean: str = match antra.catalog.normalize_isrc(raw) {
+                .Some(value) => value,
+                .None => "",
+            }
             if clean.len() == 0u64 {
                 .None
             } else {
@@ -1352,7 +1358,10 @@ priv fn search_tidal_live(
 ) -> SearchReply needs { antra.upstream.UpstreamHttp } {
     let isrc_reply: Option<SearchReply> = match track.isrc {
         .Some(raw) => {
-            let clean: str = raw.trim().clone()
+            let clean: str = match antra.catalog.normalize_isrc(raw) {
+                .Some(value) => value,
+                .None => "",
+            }
             if clean.len() == 0u64 {
                 .None
             } else {
@@ -1612,7 +1621,10 @@ priv fn search_generic_mirror(
 ) -> SearchReply needs { antra.upstream.UpstreamHttp } {
     let isrc_reply: Option<SearchReply> = match track.isrc {
         .Some(raw) => {
-            let clean: str = raw.trim().clone()
+            let clean: str = match antra.catalog.normalize_isrc(raw) {
+                .Some(value) => value,
+                .None => "",
+            }
             if clean.len() == 0u64 {
                 .None
             } else {
@@ -2404,5 +2416,35 @@ test "expanded adapters resolve, prefer quality/explicit, enforce strict_24, and
             .Some(m) => assert m.result.stream_id == "right16",
             .None => assert false,
         }
+    }
+}
+
+test "p68c resolver canonicalizes valid ISRCs and skips unsafe values" {
+    provide { std.sys.Env.Test, antra.upstream.StubUpstreamHttp } {
+        std.sys.Env.Test.set("ANTRA_API_UPSTREAM_HOSTS", "qobuz.example")
+        let hosts: Vec<str> = Vec.new()
+        hosts.push("qobuz.example")
+        let cfg: antra.upstream.UpstreamConfig = antra.upstream.UpstreamConfig {
+            allowed_hosts: hosts,
+            timeout_seconds: 5u64,
+            max_response_bytes: 65536u64,
+            max_redirects: 0u64,
+        }
+        let dirty: antra.catalog.TrackMetadata = p63_track()
+        dirty.isrc = .Some(" gb-um7-1029604 ")
+        p64_stub_json(200u16, "{\"track_id\":\"q1\",\"title\":\"Bohemian Rhapsody\",\"artist\":\"Queen\",\"duration\":355,\"quality\":\"LOSSLESS\",\"bitDepth\":16,\"sampleRate\":44100}")
+        let hit: SearchReply = search_qobuz_live(dirty, "https://qobuz.example", cfg, "")
+        match hit {
+            .Found { result } => assert result.isrc_match,
+            _ => assert false,
+        }
+        assert antra.upstream.UpstreamStubCtrl.call_at(0u64).url
+            == "https://qobuz.example/api/search/isrc/GBUM71029604"
+
+        let unsafe: antra.catalog.TrackMetadata = p63_track()
+        unsafe.isrc = .Some("../../admin")
+        p64_stub_json(200u16, "{\"items\":[]}")
+        let _: SearchReply = search_qobuz_live(unsafe, "https://qobuz.example", cfg, "")
+        assert !antra.upstream.UpstreamStubCtrl.call_at(1u64).url.contains("/isrc/")
     }
 }

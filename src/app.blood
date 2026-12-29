@@ -1319,6 +1319,7 @@ priv fn handle_track_metadata(
     req: http.Request,
     settings: antra.config.Settings,
     spotify_cache: antra.catalog.SpotifyTokenCache,
+    isrc_cache: antra.catalog.IsrcCache,
     request_id: str,
 ) -> http.Response needs { antra.upstream.UpstreamHttp, std.sys.Clock } {
     let url: str = try {
@@ -1330,9 +1331,24 @@ priv fn handle_track_metadata(
     } catch {
         error => return error_response_with_id(error, request_id),
     }
+    let fetch_lyrics: bool = try {
+        parse_optional_bool_query(req, "fetch_lyrics", false)?
+    } catch {
+        error => return error_response_with_id(error, request_id),
+    }
+    let enrich_album_data: bool = try {
+        parse_optional_bool_query(req, "enrich_album_data", false)?
+    } catch {
+        error => return error_response_with_id(error, request_id),
+    }
+    let opts: antra.catalog.MetadataOptions = antra.catalog.MetadataOptions {
+        fetch_lyrics,
+        enrich_album_data,
+    }
     let now_ns: u64 = std.sys.Clock.now()
     let resolved: antra.catalog.MetadataResponse = try {
-        antra.catalog.resolve_metadata(url, settings, spotify_cache, now_ns)?
+        antra.catalog.resolve_metadata_with_options(
+            url, settings, spotify_cache, isrc_cache, now_ns, opts)?
     } catch {
         error => return error_response_with_id(error, request_id),
     }
@@ -1622,10 +1638,24 @@ priv fn safe_range_header(raw: str) -> Option<str> {
     .Some(value)
 }
 
+priv fn track_has_lyrics(track: antra.catalog.MetadataTrack) -> bool {
+    track.lyrics_plain is .Some(_) || track.lyrics_synced is .Some(_)
+}
+
+priv fn track_was_enriched(track: antra.catalog.MetadataTrack) -> bool {
+    track.isrc is .Some(_)
+        || track.genres.len() > 0u64
+        || track.total_tracks is .Some(_)
+        || track.total_discs is .Some(_)
+        || track.label is .Some(_)
+        || track.barcode is .Some(_)
+}
+
 priv fn handle_track_download(
     req: http.Request,
     settings: antra.config.Settings,
     spotify_cache: antra.catalog.SpotifyTokenCache,
+    isrc_cache: antra.catalog.IsrcCache,
     request_id: str,
 ) -> http.Response needs { antra.upstream.UpstreamHttp, std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Process } {
     try {
@@ -1647,6 +1677,20 @@ priv fn handle_track_download(
     } catch {
         error => return error_response_with_id(error, request_id),
     }
+    let fetch_lyrics: bool = try {
+        parse_optional_bool_query(req, "fetch_lyrics", false)?
+    } catch {
+        error => return error_response_with_id(error, request_id),
+    }
+    let enrich_album_data: bool = try {
+        parse_optional_bool_query(req, "enrich_album_data", false)?
+    } catch {
+        error => return error_response_with_id(error, request_id),
+    }
+    let meta_opts: antra.catalog.MetadataOptions = antra.catalog.MetadataOptions {
+        fetch_lyrics,
+        enrich_album_data,
+    }
     let stream: bool = try {
         parse_optional_bool_query(req, "stream", false)?
     } catch {
@@ -1662,7 +1706,8 @@ priv fn handle_track_download(
         }
         let now_ns: u64 = std.sys.Clock.now()
         let resolved: antra.catalog.MetadataResponse = try {
-            antra.catalog.resolve_metadata(url, settings, spotify_cache, now_ns)?
+            antra.catalog.resolve_metadata_with_options(
+                url, settings, spotify_cache, isrc_cache, now_ns, meta_opts)?
         } catch {
             error => return error_response_with_id(error, request_id),
         }
@@ -1672,7 +1717,8 @@ priv fn handle_track_download(
                 request_id,
             )
         }
-        let track: antra.catalog.TrackMetadata = download_track_metadata(url, resolved.tracks[0u64])
+        let meta_track: antra.catalog.MetadataTrack = resolved.tracks[0u64].clone()
+        let track: antra.catalog.TrackMetadata = download_track_metadata(url, meta_track)
         let now_s: u64 = now_ns / 1_000_000_000u64
         let outcome: antra.download.DownloadOutcome = try {
             antra.download.run_pipeline(settings, track, raw_format, now_s, .None)?
@@ -1691,6 +1737,12 @@ priv fn handle_track_download(
             .with_header("X-Antra-Attempts", std.text.show(outcome.attempts))
             .with_header("X-Antra-Tagged", if outcome.tagged { "true" } else { "false" })
             .with_header("X-Antra-Tag-Failures", std.text.show(outcome.tag_failures.len()))
+        if enrich_album_data {
+            response = response.with_header("X-Antra-Enriched", if track_was_enriched(meta_track) { "true" } else { "false" })
+        }
+        if fetch_lyrics {
+            response = response.with_header("X-Antra-Lyrics", if track_has_lyrics(meta_track) { "found" } else { "none" })
+        }
         if outcome.sidecars.len() > 0u64 {
             response = response.with_header("X-Antra-Sidecars", std.text.show(outcome.sidecars.len()))
         }
@@ -1721,7 +1773,8 @@ priv fn handle_track_download(
     }
     let now_ns: u64 = std.sys.Clock.now()
     let resolved: antra.catalog.MetadataResponse = try {
-        antra.catalog.resolve_metadata(url, settings, spotify_cache, now_ns)?
+        antra.catalog.resolve_metadata_with_options(
+            url, settings, spotify_cache, isrc_cache, now_ns, meta_opts)?
     } catch {
         error => return error_response_with_id(error, request_id),
     }
@@ -1731,7 +1784,8 @@ priv fn handle_track_download(
             request_id,
         )
     }
-    let track: antra.catalog.TrackMetadata = download_track_metadata(url, resolved.tracks[0u64])
+    let stream_meta_track: antra.catalog.MetadataTrack = resolved.tracks[0u64].clone()
+    let track: antra.catalog.TrackMetadata = download_track_metadata(url, stream_meta_track)
     let adapters: Vec<antra.resolver.SourceAdapter> = download_relay_adapters(settings, raw_format)
     let now_s: u64 = now_ns / 1_000_000_000u64
     let matched_opt: Option<antra.resolver.ResolvedMatch> = resolve_download_live(
@@ -1821,6 +1875,12 @@ priv fn handle_track_download(
         "Content-Disposition",
         "inline; filename=\"${target.filename}\"",
     )
+    if enrich_album_data {
+        response = response.with_header("X-Antra-Enriched", if track_was_enriched(stream_meta_track) { "true" } else { "false" })
+    }
+    if fetch_lyrics {
+        response = response.with_header("X-Antra-Lyrics", if track_has_lyrics(stream_meta_track) { "found" } else { "none" })
+    }
     response
 }
 
@@ -1965,6 +2025,8 @@ layer AntraApp: http.App needs { std.sys.Env, std.sys.Clock, std.sys.Fs, std.sys
     defer antra.jobs.release_manager(move jobs)
     let spotify_cache: antra.catalog.SpotifyTokenCache = antra.catalog.new_spotify_token_cache()
     defer antra.catalog.release_spotify_token_cache(move spotify_cache)
+    let isrc_cache: antra.catalog.IsrcCache = antra.catalog.new_isrc_cache(1024u64)
+    defer antra.catalog.release_isrc_cache(move isrc_cache)
 
     fn routes(mut b: http.RouterBuilder) fails { http.RouteConflict } {
         b.add(.Get, "/", 1u32)?
@@ -2060,9 +2122,9 @@ layer AntraApp: http.App needs { std.sys.Env, std.sys.Clock, std.sys.Fs, std.sys
             23u32 => handle_artists_search(req, settings, spotify_cache, request_id),
             24u32 => feature_unavailable_response(request_id, "discography"),
             25u32 | 26u32 => feature_unavailable_response(request_id, "discovery"),
-            27u32 => handle_track_metadata(req, settings, spotify_cache, request_id),
+            27u32 => handle_track_metadata(req, settings, spotify_cache, isrc_cache, request_id),
             28u32 => handle_artwork(req, settings, request_id),
-            29u32 => handle_track_download(req, settings, spotify_cache, request_id),
+            29u32 => handle_track_download(req, settings, spotify_cache, isrc_cache, request_id),
             30u32 => handle_availability(req, request_id),
             31u32 => handle_suggest_get(req, request_id),
             32u32 => handle_suggest_post(req, request_id),
@@ -4303,5 +4365,49 @@ test "opt-in live configured-mirror download smoke is skipped unless ANTRA_LIVE_
                 }
             }
         }
+    }
+}
+
+test "p68c metadata and download routes apply fetch_lyrics and enrich_album_data flags" {
+    provide { std.sys.Env.Test, std.sys.Clock.Fixed, std.sys.MemFs, std.sys.Process.Test, antra.upstream.StubUpstreamHttp, AntraApp } {
+        std.sys.Env.Test.set("ANTRA_ENGINE_PATH", "/missing-engine")
+        std.sys.Env.Test.set("ANTRA_API_RATE_LIMIT", "500")
+        std.sys.Env.Test.set("ANTRA_API_UPSTREAM_HOSTS", "itunes.apple.com,api.deezer.com,musicbrainz.org,lrclib.net,lrc.red,lyricsplus.binimum.org,lyricsplus.prjktla.my.id,mirror.example")
+        std.sys.Env.Test.set("APPLE_MIRROR_URL", "https://mirror.example")
+        std.sys.Env.Test.set("QOBUZ_MIRROR_URL", "")
+        std.sys.Env.Test.set("TIDAL_MIRROR_URL", "")
+
+        // /api/v1/track/metadata with enrich_album_data=true & fetch_lyrics=true
+        stub_upstream_json(200u16, "{\"resultCount\":1,\"results\":[{\"wrapperType\":\"track\",\"kind\":\"song\",\"trackId\":42,\"trackName\":\"Bohemian Rhapsody\",\"artistName\":\"Queen\",\"collectionName\":\"A Night At The Opera\",\"trackTimeMillis\":355000,\"trackNumber\":11,\"discNumber\":1,\"releaseDate\":\"1975-10-31T12:00:00Z\"}]}")
+        stub_upstream_json(200u16, "{\"data\":[{\"title\":\"Bohemian Rhapsody\",\"duration\":355,\"isrc\":\"GBUM71029604\",\"artist\":{\"name\":\"Queen\"},\"album\":{\"id\":777}}]}")
+        stub_upstream_json(200u16, "{\"genres\":{\"data\":[{\"name\":\"Classic Rock\"}]}}")
+        stub_upstream_json(200u16, "{\"plainLyrics\":\"Is this the real life\",\"syncedLyrics\":\"[00:01.00]Is this the real life\\n[00:05.00]Is this just fantasy\\n[00:10.00]Caught in a landslide\"}")
+        let meta_resp: http.Response = app_call(
+            .Get,
+            "/api/v1/track/metadata?url=https%3A%2F%2Fmusic.apple.com%2Fus%2Fsong%2Fbohemian-rhapsody%2F42&enrich_album_data=true&fetch_lyrics=true",
+            "X-Request-ID: p68c-meta-flags\r\n",
+        )
+        assert meta_resp.status == 200u16
+        let meta_body: str = response_text(meta_resp)
+        assert meta_body.contains("\"isrc\":\"GBUM71029604\"")
+        assert meta_body.contains("\"genres\":[\"Classic Rock\"]")
+        assert meta_body.contains("\"lyrics_plain\":\"Is this the real life\"")
+        assert meta_body.contains("Caught in a landslide")
+
+        // /api/v1/track/download (stream=true) with enrich_album_data=true & fetch_lyrics=true
+        stub_upstream_json(200u16, "{\"resultCount\":1,\"results\":[{\"wrapperType\":\"track\",\"kind\":\"song\",\"trackId\":42,\"trackName\":\"Bohemian Rhapsody\",\"artistName\":\"Queen\",\"collectionName\":\"A Night At The Opera\",\"trackTimeMillis\":355000,\"trackNumber\":11,\"discNumber\":1,\"releaseDate\":\"1975-10-31T12:00:00Z\",\"primaryGenreName\":\"Rock\"}]}")
+        stub_upstream_json(200u16, "{\"plainLyrics\":\"Is this the real life\",\"syncedLyrics\":\"[00:01.00]Is this the real life\\n[00:05.00]Is this just fantasy\\n[00:10.00]Caught in a landslide\"}")
+        stub_upstream_json(200u16, "{\"track_id\":\"42\",\"title\":\"Bohemian Rhapsody\",\"artist\":\"Queen\",\"album\":\"A Night At The Opera\",\"duration\":355,\"quality\":\"LOSSLESS\",\"bitDepth\":16,\"sampleRate\":44100}")
+        let stream_headers: http.ClientHeaders = http.ClientHeaders.new()
+        stream_headers.set("Content-Type", "audio/mp4") ?? ()
+        antra.upstream.UpstreamStubCtrl.respond(200u16, stream_headers, std.bytes.of_str("ftypM4A "))
+        let dl_resp: http.Response = app_call(
+            .Get,
+            "/api/v1/track/download?url=https%3A%2F%2Fmusic.apple.com%2Fus%2Fsong%2Fbohemian-rhapsody%2F42&stream=true&enrich_album_data=true&fetch_lyrics=true",
+            "X-Request-ID: p68c-dl-flags\r\n",
+        )
+        assert dl_resp.status == 200u16
+        assert dl_resp.header("X-Antra-Enriched") == .Some("true")
+        assert dl_resp.header("X-Antra-Lyrics") == .Some("found")
     }
 }

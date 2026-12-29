@@ -688,7 +688,7 @@ of scope; only backend capabilities usable through the HTTP API, CLI, and librar
   - Verify: unit and route tests for stash backup/rollback on injected write failure, exact sidecar
     bytes and confinement, and hook argv expansion/rejection/timeout safety.
 
-- [ ] P68c: Metadata enrichment (broader URL extraction, paging, ISRC/genre/disc-total, query flags).
+- [x] P68c: Metadata enrichment (broader URL extraction, paging, ISRC/genre/disc-total, query flags).
   - Scope: extend `src/catalog.blood`, `src/config.blood`, and `src/app.blood` with broader URL
     extraction (Apple playlists, Amazon, Tidal, Qobuz, Deezer, YouTube Music, SoundCloud, Odesli,
     MusicBrainz, Spotify `sp_dc` Partner GraphQL / web-page fallback), large playlist/album
