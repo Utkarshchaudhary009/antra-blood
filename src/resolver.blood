@@ -25,6 +25,16 @@ pub struct SourceResult {
     pub quality_kbps: Option<i64> = .None
     pub isrc_match: bool = false
     pub similarity_score: f64 = 0.0
+    pub explicit: bool = false
+}
+
+@derive(Copy)
+pub struct AdapterReliability {
+    pub attempts: u64 = 0u64
+    pub successes: u64 = 0u64
+    pub failures: u64 = 0u64
+    pub rate_limited: u64 = 0u64
+    pub bytes: u64 = 0u64
 }
 
 pub struct ResolvedMatch {
@@ -36,6 +46,7 @@ pub struct ResolvedMatch {
 pub struct ResolverState {
     pub cooldown_until: std.Map<str, u64>
     pub tier_rotation: std.Map<str, u64>
+    pub stats: std.Map<str, AdapterReliability>
 }
 
 pub enum SearchReply {
@@ -52,7 +63,42 @@ pub fn new_state() -> ResolverState {
     ResolverState {
         cooldown_until: std.Map.new<str, u64>(),
         tier_rotation: std.Map.new<str, u64>(),
+        stats: std.Map.new<str, AdapterReliability>(),
     }
+}
+
+pub fn record_stat(mut state: ResolverState, source: str, outcome: str, bytes: u64) {
+    let prev: AdapterReliability = match std.Map.lookup_str(state.stats, source) {
+        .Some(value) => value,
+        .None => AdapterReliability {},
+    }
+    let next: AdapterReliability = AdapterReliability {
+        attempts: prev.attempts + 1u64,
+        successes: if outcome == "success" { prev.successes + 1u64 } else { prev.successes },
+        failures: if outcome != "success" && outcome != "rate_limited" { prev.failures + 1u64 } else { prev.failures },
+        rate_limited: if outcome == "rate_limited" { prev.rate_limited + 1u64 } else { prev.rate_limited },
+        bytes: prev.bytes + bytes,
+    }
+    let _prev: u64 = std.Map.put(mut state.stats, source.clone(), move next)
+}
+
+pub fn reliability_json(state: ResolverState) -> std.json.Value {
+    let o: std.json.ObjectBuilder = antra.jsonutil.obj()
+    for adapter in default_source_adapters() {
+        match std.Map.lookup_str(state.stats, adapter.name) {
+            .Some(st) => {
+                let row: std.json.ObjectBuilder = antra.jsonutil.obj()
+                antra.jsonutil.put_u64(mut row, "attempts", st.attempts)
+                antra.jsonutil.put_u64(mut row, "successes", st.successes)
+                antra.jsonutil.put_u64(mut row, "failures", st.failures)
+                antra.jsonutil.put_u64(mut row, "rate_limited", st.rate_limited)
+                antra.jsonutil.put_u64(mut row, "bytes", st.bytes)
+                antra.jsonutil.put_value(mut o, adapter.name, antra.jsonutil.finish(move row))
+            },
+            .None => (),
+        }
+    }
+    antra.jsonutil.finish(move o)
 }
 
 pub fn source_adapter(name: str, priority: i64) -> SourceAdapter {
@@ -290,11 +336,32 @@ priv fn accepts_immediately(
     result.similarity_score >= LOSSY_ACCEPT_THRESHOLD
 }
 
+priv fn quality_better(candidate: SourceResult, current: SourceResult) -> bool {
+    if candidate.is_lossless != current.is_lossless {
+        return candidate.is_lossless
+    }
+    let cb: i64 = candidate.bit_depth ?? 0i64
+    let cur_b: i64 = current.bit_depth ?? 0i64
+    if cb != cur_b {
+        return cb > cur_b
+    }
+    let cs: i64 = candidate.sample_rate_hz ?? 0i64
+    let cur_s: i64 = current.sample_rate_hz ?? 0i64
+    if cs != cur_s {
+        return cs > cur_s
+    }
+    if candidate.explicit != current.explicit {
+        return candidate.explicit
+    }
+    candidate.similarity_score > current.similarity_score
+}
+
 priv fn candidate_better(
     candidate: SourceResult,
     adapter: SourceAdapter,
     current: SourceResult,
     current_adapter: SourceAdapter,
+    raw_format: str,
 ) -> bool {
     if candidate.similarity_score != current.similarity_score {
         return candidate.similarity_score > current.similarity_score
@@ -302,7 +369,31 @@ priv fn candidate_better(
     if candidate.isrc_match != current.isrc_match {
         return candidate.isrc_match
     }
-    effective_priority(adapter, "source") < effective_priority(current_adapter, "source")
+    if quality_better(candidate, current) {
+        return true
+    }
+    if quality_better(current, candidate) {
+        return false
+    }
+    if candidate.explicit != current.explicit {
+        return candidate.explicit
+    }
+    effective_priority(adapter, raw_format) < effective_priority(current_adapter, raw_format)
+}
+
+pub fn matches_strict_24(result: SourceResult, raw_format: str, strict_24: bool) -> bool {
+    let fmt: str = format_key(raw_format)
+    let want_24: bool = strict_24 || fmt == "lossless-24" || fmt == "alac-24"
+    if !want_24 {
+        return true
+    }
+    if !result.is_lossless {
+        return false
+    }
+    match result.bit_depth {
+        .Some(bd) => bd >= 24i64,
+        .None => false,
+    }
 }
 
 pub fn resolve_track(
@@ -311,6 +402,17 @@ pub fn resolve_track(
     mut state: ResolverState,
     now_s: u64,
     raw_format: str,
+) -> Option<ResolvedMatch> needs { SourceSearch } {
+    resolve_track_mode(track, adapters, mut state, now_s, raw_format, false)
+}
+
+pub fn resolve_track_mode(
+    track: antra.catalog.TrackMetadata,
+    adapters: Vec<SourceAdapter>,
+    mut state: ResolverState,
+    now_s: u64,
+    raw_format: str,
+    strict_24: bool,
 ) -> Option<ResolvedMatch> needs { SourceSearch } {
     let order: Vec<SourceAdapter> = build_resolve_order(adapters, mut state, now_s, raw_format)
     let lossless_only: bool = is_lossless_only_format(raw_format)
@@ -321,23 +423,33 @@ pub fn resolve_track(
         match SourceSearch.search(adapter, track) {
             .RateLimited => {
                 mark_rate_limited(mut state, adapter.name, now_s)
+                record_stat(mut state, adapter.name, "rate_limited", 0u64)
             },
-            .Empty => (),
+            .Empty => {
+                record_stat(mut state, adapter.name, "empty", 0u64)
+            },
             .Found { result } => {
                 if !passes_identity_gate(track, result) {
+                    record_stat(mut state, adapter.name, "rejected", 0u64)
                     continue
                 }
                 if lossless_only && !result.is_lossless {
+                    record_stat(mut state, adapter.name, "rejected", 0u64)
+                    continue
+                }
+                if !matches_strict_24(result, raw_format, strict_24) {
+                    record_stat(mut state, adapter.name, "rejected", 0u64)
                     continue
                 }
                 if accepts_immediately(track, adapter, result, raw_format) {
+                    record_stat(mut state, adapter.name, "success", 0u64)
                     return .Some(ResolvedMatch {
                         adapter: adapter.clone(),
                         result: result.clone(),
                         track: track.clone(),
                     })
                 }
-                if !had_best || candidate_better(result, adapter, best_result, best_adapter) {
+                if !had_best || candidate_better(result, adapter, best_result, best_adapter, raw_format) {
                     best_result = result.clone()
                     best_adapter = adapter.clone()
                     had_best = true
@@ -354,6 +466,7 @@ pub fn resolve_track(
     if !best_result.isrc_match && best_result.similarity_score < FALLBACK_FLOOR {
         return .None
     }
+    record_stat(mut state, best_adapter.name, "success", 0u64)
     .Some(ResolvedMatch {
         adapter: best_adapter,
         result: best_result,
@@ -392,10 +505,36 @@ pub fn mirror_base(settings: antra.config.Settings, source: str) -> str {
         settings.qobuz_mirror_url.clone()
     } else if source == "tidal_mirror" {
         settings.tidal_mirror_url.clone()
+    } else if source == "deezer_mirror" {
+        settings.deezer_mirror_url.clone()
+    } else if source == "amazon" {
+        settings.amazon_mirror_url.clone()
+    } else if source == "jiosaavn" {
+        settings.jiosaavn_mirror_url.clone()
+    } else if source == "soulseek" {
+        settings.soulseek_url.clone()
+    } else if source == "youtube" {
+        settings.ytdlp_url.clone()
+    } else if source == "hifi" {
+        settings.hifi_pool_url.clone()
+    } else if source == "qobuz" {
+        settings.qobuz_url.clone()
+    } else if source == "tidal" {
+        settings.tidal_url.clone()
     } else {
         ""
     }
     trim_trailing_slashes(raw.trim())
+}
+
+pub fn configured_adapters(settings: antra.config.Settings) -> Vec<SourceAdapter> {
+    let out: Vec<SourceAdapter> = Vec.new()
+    for adapter in default_source_adapters() {
+        if mirror_base(settings, adapter.name).len() > 0u64 {
+            out.push(adapter.clone())
+        }
+    }
+    out
 }
 
 priv fn trim_trailing_slashes(raw: str) -> str {
@@ -471,9 +610,12 @@ pub fn validate_mirror_settings(
     settings: antra.config.Settings,
 ) -> bool fails { antra.errors.AppError } {
     let cfg: antra.upstream.UpstreamConfig = antra.upstream.UpstreamConfig.from_settings(settings)
-    let _: str = validate_mirror_base(cfg, "apple", settings.apple_mirror_url)?
-    let _: str = validate_mirror_base(cfg, "qobuz", settings.qobuz_mirror_url)?
-    let _: str = validate_mirror_base(cfg, "tidal", settings.tidal_mirror_url)?
+    for adapter in default_source_adapters() {
+        let base: str = mirror_base(settings, adapter.name)
+        if base.len() > 0u64 {
+            let _: str = validate_mirror_base(cfg, adapter.name, base)?
+        }
+    }
     true
 }
 
@@ -557,6 +699,86 @@ pub fn build_stream_target(
         "${validated_base}/api/stream/${encoded_id}?${query}"
     } else {
         "${validated_base}/api/stream/${encoded_id}"
+    }
+    let safe_url: str = antra.upstream.validate_url(cfg, url)?
+    .Some(StreamTarget {
+        url: safe_url,
+        headers: mirror_headers(api_key),
+        media_type,
+        filename,
+        source: adapter.name.clone(),
+        stream_id,
+    })
+}
+
+pub fn build_download_target(
+    track: antra.catalog.TrackMetadata,
+    adapter: SourceAdapter,
+    result: SourceResult,
+    raw_format: str,
+    base_url: str,
+    api_key: str,
+    cfg: antra.upstream.UpstreamConfig,
+    strict_24: bool,
+) -> Option<StreamTarget> fails { antra.errors.AppError } {
+    if !matches_strict_24(result, raw_format, strict_24) {
+        return .None
+    }
+    let stream_id: str = result.stream_id.trim().clone()
+    if stream_id.len() == 0u64 {
+        return .None
+    }
+    let base: str = trim_trailing_slashes(base_url.trim())
+    if base.len() == 0u64 {
+        return .None
+    }
+    let validated_base: str = validate_mirror_base(cfg, adapter.name, base)?
+    let fmt: str = format_key(raw_format)
+    let query: str = ""
+    if adapter.name == "apple" {
+        if fmt == "m4a" || fmt == "aac" {
+            append_stream_param(mut query, "format", "aac")
+        }
+        append_stream_param(mut query, "progressive", "1")
+    } else if adapter.name == "qobuz_mirror" || adapter.name == "qobuz" {
+        if strict_24 || fmt == "lossless-24" || fmt == "alac-24" {
+            append_stream_param(mut query, "strict_24", "1")
+        }
+    } else if adapter.name == "tidal_mirror" || adapter.name == "tidal" {
+        if strict_24 || fmt == "lossless-24" || fmt == "alac-24" {
+            append_stream_param(mut query, "strict_24", "1")
+        } else if fmt == "lossless-16" || fmt == "alac-16" {
+            append_stream_param(mut query, "prefer_16", "1")
+        } else if fmt == "aac" || fmt == "m4a" {
+            append_stream_param(mut query, "prefer_aac", "1")
+        }
+    } else if fmt != "source" {
+        append_stream_param(mut query, "format", mirror_encode(fmt))
+    }
+    let media_type: str = ""
+    let ext: str = ""
+    let res_fmt: str = std.text.lower(result.audio_format.trim())
+    if fmt == "mp3" || (fmt == "source" && res_fmt == "mp3") {
+        media_type = "audio/mpeg"
+        ext = ".mp3"
+    } else if fmt == "alac" || fmt == "alac-16" || fmt == "alac-24" || fmt == "m4a" || fmt == "aac"
+        || (fmt == "source" && (res_fmt == "alac" || res_fmt == "aac" || res_fmt == "m4a")) {
+        media_type = "audio/mp4"
+        ext = ".m4a"
+    } else {
+        media_type = "audio/flac"
+        ext = ".flac"
+    }
+    let title: str = if track.title.trim().len() > 0u64 {
+        track.title.trim().clone()
+    } else {
+        result.title.trim().clone()
+    }
+    let filename: str = safe_stream_filename(title, ext)
+    let url: str = if query.len() > 0u64 {
+        "${validated_base}/api/stream/${mirror_encode(stream_id)}?${query}"
+    } else {
+        "${validated_base}/api/stream/${mirror_encode(stream_id)}"
     }
     let safe_url: str = antra.upstream.validate_url(cfg, url)?
     .Some(StreamTarget {
@@ -1157,7 +1379,7 @@ priv fn search_tidal_live(
                                         duration,
                                         mirror_field_i64(item, "bitDepth"),
                                         mirror_field_i64(item, "sampleRate"),
-                                        mirror_field_str(item, "quality"),
+                                        tidal_item_quality(item),
                                         1.0,
                                         true,
                                     )
@@ -1275,13 +1497,214 @@ priv fn search_tidal_live(
     }
 }
 
+priv fn mirror_field_bool(root: std.json.Value, key: str) -> bool {
+    match mirror_json_field(root, key) {
+        .Some(value) => match value.as_bool() {
+            .Some(flag) => flag,
+            .None => match value.as_str() {
+                .Some(text) => {
+                    let low: str = std.text.ascii_lower_str(text.trim())
+                    low == "1" || low == "true" || low == "yes"
+                },
+                .None => false,
+            },
+        },
+        .None => false,
+    }
+}
+
+priv fn generic_quality_format(source: str, quality: str) -> (str, bool) {
+    let blob: str = std.text.ascii_upper_str(quality.trim())
+    // Check explicit lossy markers first so contradictory pairs like ("aac", true) cannot occur.
+    if blob.contains("AAC") || blob.contains("M4A") {
+        return ("aac", false)
+    }
+    if blob.contains("MP3") {
+        return ("mp3", false)
+    }
+    if blob.contains("OGG") || blob.contains("OPUS") {
+        return ("aac", false)
+    }
+    let lossless: bool = blob.contains("FLAC") || blob.contains("LOSSLESS")
+        || blob.contains("ALAC") || blob.contains("HI_RES") || blob.contains("HIRES")
+        || (blob.len() == 0u64 && (source == "qobuz" || source == "tidal" || source == "hifi" || source == "soulseek"))
+    let fmt: str = if source == "youtube" {
+        "aac"
+    } else if source == "jiosaavn" {
+        "mp3"
+    } else if lossless {
+        "flac"
+    } else {
+        "aac"
+    }
+    (fmt, lossless)
+}
+
+priv fn generic_search_item(
+    source: str,
+    track: antra.catalog.TrackMetadata,
+    item: std.json.Value,
+    isrc_match: bool,
+) -> Option<SourceResult> {
+    let id: str = mirror_field_id(item, "track_id")
+    if id.len() == 0u64 {
+        return .None
+    }
+    let cand_title: str = mirror_field_str(item, "title")
+    let cand_artist: str = mirror_field_str(item, "artist")
+    let duration: Option<i64> = mirror_duration_ms(item)
+    if severe_duration_mismatch(track.duration_ms, duration) {
+        return .None
+    }
+    let score: f64 = if isrc_match {
+        1.0
+    } else if cand_title.len() == 0u64 && cand_artist.len() == 0u64 {
+        0.0
+    } else {
+        let s: f64 = antra.catalog.score_similarity(
+            track.title, track.artists, cand_title, cand_artist)
+        match track.duration_ms {
+            .Some(expected_ms) => match duration {
+                .Some(actual_ms) => {
+                    if expected_ms > 0i64 && actual_ms > 0i64 {
+                        let delta: f64 = std.f64.abs(
+                            expected_ms.to_f64() / 1000.0 - actual_ms.to_f64() / 1000.0)
+                        if delta > 5.0 { s = s * 0.8 }
+                    }
+                },
+                .None => (),
+            },
+            .None => (),
+        }
+        s
+    }
+    let quality: str = mirror_field_str(item, "quality")
+    let pair: (str, bool) = generic_quality_format(source, quality)
+    let bit_depth: Option<i64> = mirror_field_i64(item, "bitDepth")
+    let sample_rate: Option<i64> = mirror_field_i64(item, "sampleRate")
+    let result: SourceResult = mirror_result(
+        source,
+        track,
+        id,
+        cand_title,
+        cand_artist,
+        mirror_field_str(item, "album"),
+        duration,
+        bit_depth,
+        sample_rate,
+        quality,
+        score,
+        isrc_match,
+    )
+    result.audio_format = pair.0
+    result.is_lossless = pair.1
+    result.quality_kbps = if pair.1 { .None } else { .Some(256i64) }
+    result.explicit = mirror_field_bool(item, "explicit")
+    .Some(result)
+}
+
+priv fn search_generic_mirror(
+    source: str,
+    track: antra.catalog.TrackMetadata,
+    base: str,
+    cfg: antra.upstream.UpstreamConfig,
+    api_key: str,
+) -> SearchReply needs { antra.upstream.UpstreamHttp } {
+    let isrc_reply: Option<SearchReply> = match track.isrc {
+        .Some(raw) => {
+            let clean: str = raw.trim().clone()
+            if clean.len() == 0u64 {
+                .None
+            } else {
+                let url: str = "${base}/api/search/isrc/${mirror_encode(clean)}"
+                match mirror_http_get(cfg, url, api_key) {
+                    .Some(resp) => match mirror_status_reply(resp) {
+                        .Some(reply) => .Some(reply),
+                        .None => match mirror_parse_json(resp) {
+                            .Some(item) => match generic_search_item(source, track, item, true) {
+                                .Some(result) => .Some(SearchReply.Found { result }),
+                                .None => .Some(SearchReply.Empty),
+                            },
+                            .None => .Some(SearchReply.Empty),
+                        },
+                    },
+                    .None => .Some(SearchReply.Empty),
+                }
+            }
+        },
+        .None => .None,
+    }
+    match isrc_reply {
+        .Some(reply) => match reply {
+            SearchReply.Found { result } => return SearchReply.Found { result },
+            SearchReply.RateLimited => return SearchReply.RateLimited,
+            SearchReply.Empty => (),
+        },
+        .None => (),
+    }
+    let clean_title: str = antra.catalog.strip_collab(track.title)
+    let title: str = if clean_title.trim().len() > 0u64 { clean_title.trim().clone() } else { track.title.trim().clone() }
+    let artist: str = mirror_primary_artist(track)
+    let url: str = "${base}/api/search?title=${mirror_encode(title)}&artist=${mirror_encode(artist)}&limit=5"
+    let resp: antra.upstream.UpstreamResponse = match mirror_http_get(cfg, url, api_key) {
+        .Some(value) => value,
+        .None => return SearchReply.Empty,
+    }
+    match mirror_status_reply(resp) {
+        .Some(reply) => return reply,
+        .None => (),
+    }
+    let parsed: std.json.Value = match mirror_parse_json(resp) {
+        .Some(value) => value,
+        .None => return SearchReply.Empty,
+    }
+    let items: buf<std.json.Value> = match mirror_json_field(parsed, "results") {
+        .Some(value) => match value {
+            .List { items } => items.clone(),
+            _ => std.buf.new<std.json.Value>(),
+        },
+        .None => std.buf.new<std.json.Value>(),
+    }
+    let best: Option<SourceResult> = .None
+    for i in 0..std.buf.len(items) {
+        match generic_search_item(source, track, items[i].clone(), false) {
+            .Some(candidate) => {
+                if candidate.similarity_score < FALLBACK_FLOOR {
+                    continue
+                }
+                let use_it: bool = match best {
+                    .Some(current) => {
+                        if candidate.similarity_score != current.similarity_score {
+                            candidate.similarity_score > current.similarity_score
+                        } else {
+                            quality_better(candidate, current)
+                        }
+                    },
+                    .None => true,
+                }
+                if use_it {
+                    best = .Some(candidate)
+                }
+            },
+            .None => (),
+        }
+    }
+    match best {
+        .Some(result) => {
+            if result.similarity_score < FALLBACK_FLOOR {
+                SearchReply.Empty
+            } else {
+                SearchReply.Found { result }
+            }
+        },
+        .None => SearchReply.Empty,
+    }
+}
+
 priv fn live_search(
     adapter: SourceAdapter,
     track: antra.catalog.TrackMetadata,
 ) -> SearchReply needs { std.sys.Env, antra.upstream.UpstreamHttp } {
-    if adapter.name != "apple" && adapter.name != "qobuz_mirror" && adapter.name != "tidal_mirror" {
-        return SearchReply.Empty
-    }
     let settings: antra.config.Settings = antra.config.load()
     let cfg: antra.upstream.UpstreamConfig = antra.upstream.UpstreamConfig.from_settings(settings)
     let raw_base: str = mirror_base(settings, adapter.name)
@@ -1301,8 +1724,10 @@ priv fn live_search(
         search_apple_live(track, base, cfg, settings.mirror_api_key)
     } else if adapter.name == "qobuz_mirror" {
         search_qobuz_live(track, base, cfg, settings.mirror_api_key)
-    } else {
+    } else if adapter.name == "tidal_mirror" {
         search_tidal_live(track, base, cfg, settings.mirror_api_key)
+    } else {
+        search_generic_mirror(adapter.name, track, base, cfg, settings.mirror_api_key)
     }
 }
 
@@ -1905,5 +2330,79 @@ test "live mirror search resolves Apple, Qobuz, and Tidal responses" {
             _ => assert false,
         }
         assert !can_stream_source("deezer_mirror", "source")
+    }
+}
+
+test "expanded adapters resolve, prefer quality/explicit, enforce strict_24, and record reliability stats" {
+    provide { std.sys.Env.Test, antra.upstream.StubUpstreamHttp } {
+        std.sys.Env.Test.set("ANTRA_API_UPSTREAM_HOSTS", "amazon.example,qobuz.example,slskd.example")
+        std.sys.Env.Test.set("ANTRA_AMAZON_MIRROR_URL", "https://amazon.example")
+        std.sys.Env.Test.set("ANTRA_QOBUZ_URL", "https://qobuz.example")
+        std.sys.Env.Test.set("ANTRA_SOULSEEK_URL", "https://slskd.example")
+        let s: antra.config.Settings = antra.config.load()
+        assert validate_mirror_settings(s)?
+        let configured: Vec<SourceAdapter> = configured_adapters(s)
+        assert configured.len() == 3u64
+
+        let artists: Vec<str> = Vec.new()
+        artists.push("Kavinsky")
+        let track: antra.catalog.TrackMetadata = antra.catalog.TrackMetadata {
+            title: "Night Call",
+            artists,
+            artist_string: "Kavinsky",
+            album: "OutRun",
+            duration_ms: .Some(258000i64),
+            artwork_url: .None,
+            isrc: .None,
+            source: "apple",
+            url: "https://music.apple.com/us/song/test/1",
+            match_score: 1.0,
+        }
+        p64_stub_json(200u16, "{\"results\":[{\"track_id\":\"a16\",\"title\":\"Night Call\",\"artist\":\"Kavinsky\",\"duration\":258,\"quality\":\"LOSSLESS\",\"bitDepth\":16,\"sampleRate\":44100,\"explicit\":false},{\"track_id\":\"a24\",\"title\":\"Night Call\",\"artist\":\"Kavinsky\",\"duration\":258,\"quality\":\"HI_RES\",\"bitDepth\":24,\"sampleRate\":96000,\"explicit\":true}]}")
+        let matched: Option<ResolvedMatch> = provide { LiveSourceSearch } {
+            let st: ResolverState = new_state()
+            let picked: Option<ResolvedMatch> = resolve_track_mode(
+                track,
+                configured,
+                mut st,
+                100u64,
+                "lossless-24",
+                true,
+            )
+            let stats_text: str = antra.jsonutil.encode(reliability_json(st))
+            assert stats_text.contains("\"amazon\":{\"attempts\":1,\"successes\":1")
+            picked
+        }
+        match matched {
+            .Some(m) => {
+                assert m.adapter.name == "amazon"
+                assert m.result.stream_id == "a24"
+                assert m.result.bit_depth == .Some(24i64)
+                assert m.result.explicit
+                let cfg: antra.upstream.UpstreamConfig = antra.upstream.UpstreamConfig.from_settings(s)
+                let target: Option<StreamTarget> = build_download_target(
+                    track, m.adapter, m.result, "lossless-24", "https://amazon.example", "", cfg, true)?
+                assert target is .Some
+                let low_res: SourceResult = m.result.clone()
+                low_res.bit_depth = .Some(16i64)
+                let refused: Option<StreamTarget> = build_download_target(
+                    track, source_adapter("qobuz", 10i64), low_res, "lossless-24", "https://qobuz.example", "", cfg, true)?
+                assert refused is .None
+            },
+            .None => assert false,
+        }
+        assert generic_quality_format("soulseek", "AAC 256") == ("aac", false)
+        assert generic_quality_format("qobuz", "MP3 320") == ("mp3", false)
+        assert generic_quality_format("qobuz", "FLAC") == ("flac", true)
+
+        p64_stub_json(200u16, "{\"results\":[{\"track_id\":\"wrong24\",\"title\":\"Totally Different Song\",\"artist\":\"Other Band\",\"duration\":258,\"quality\":\"HI_RES\",\"bitDepth\":24,\"sampleRate\":96000},{\"track_id\":\"right16\",\"title\":\"Night Call\",\"artist\":\"Kavinsky\",\"duration\":258,\"quality\":\"LOSSLESS\",\"bitDepth\":16,\"sampleRate\":44100}]}")
+        let right: Option<ResolvedMatch> = provide { LiveSourceSearch } {
+            let st2: ResolverState = new_state()
+            resolve_track_mode(track, configured, mut st2, 100u64, "flac", false)
+        }
+        match right {
+            .Some(m) => assert m.result.stream_id == "right16",
+            .None => assert false,
+        }
     }
 }

@@ -629,7 +629,7 @@ of scope; only backend capabilities usable through the HTTP API, CLI, and librar
   if a phase would exceed ~300 changed lines or ~1 hour, split it into sub-phases (e.g. P67a,
   P67b) **before** implementation while keeping these six capability areas intact.
 
-- [ ] P67: Download engine and source adapters (working end-to-end non-streaming pipeline).
+- [x] P67: Download engine and source adapters (working end-to-end non-streaming pipeline).
   - Scope: extend `src/resolver.blood` and add `src/download.blood` implementing
     resolve → download → validate → transcode → tag → organize with retries, bounded disk/memory,
     atomic writes, cross-source fallback, and per-adapter reliability stats. Expand env-gated

@@ -1133,10 +1133,7 @@ priv fn validate_artwork_size_query(req: http.Request) -> bool fails { antra.err
 }
 
 priv fn download_format_supported(raw: str) -> bool {
-    let value: str = raw.trim()
-    value == "source" || value == "flac" || value == "alac" || value == "m4a" || value == "aac"
-        || value == "mp3" || value == "lossless-16" || value == "lossless-24"
-        || value == "alac-16" || value == "alac-24"
+    antra.download.is_supported_format(raw)
 }
 
 priv fn has_http_url_scheme(url: str) -> bool {
@@ -1630,7 +1627,7 @@ priv fn handle_track_download(
     settings: antra.config.Settings,
     spotify_cache: antra.catalog.SpotifyTokenCache,
     request_id: str,
-) -> http.Response needs { antra.upstream.UpstreamHttp, std.sys.Clock, std.sys.Env } {
+) -> http.Response needs { antra.upstream.UpstreamHttp, std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Process } {
     try {
         let _: bool = validate_track_download_query(req)?
         let _: bool = antra.resolver.validate_mirror_settings(settings)?
@@ -1645,7 +1642,7 @@ priv fn handle_track_download(
     let raw_format: str = try {
         match query_param(req.query(), "format")? {
             .Some(raw) => raw.trim().clone(),
-            .None => "source",
+            .None => settings.download_format.clone(),
         }
     } catch {
         error => return error_response_with_id(error, request_id),
@@ -1656,11 +1653,47 @@ priv fn handle_track_download(
         error => return error_response_with_id(error, request_id),
     }
     if !stream {
-        return error_response_with_id(
-            antra.errors.feature_unavailable(
-                "non-streaming downloads require local ffmpeg transcoding/tagging, which is not ported to the Blood-native engine; use stream=true for direct mirror relay"),
-            request_id,
-        )
+        if antra.resolver.configured_adapters(settings).len() == 0u64 {
+            return error_response_with_id(
+                antra.errors.feature_unavailable(
+                    "no download source is configured; set APPLE_MIRROR_URL, QOBUZ_MIRROR_URL, TIDAL_MIRROR_URL, or an expanded source URL and allowlist its host"),
+                request_id,
+            )
+        }
+        let now_ns: u64 = std.sys.Clock.now()
+        let resolved: antra.catalog.MetadataResponse = try {
+            antra.catalog.resolve_metadata(url, settings, spotify_cache, now_ns)?
+        } catch {
+            error => return error_response_with_id(error, request_id),
+        }
+        if resolved.tracks.len() == 0u64 {
+            return error_response_with_id(
+                antra.errors.upstream_error("no tracks resolved from metadata URL"),
+                request_id,
+            )
+        }
+        let track: antra.catalog.TrackMetadata = download_track_metadata(url, resolved.tracks[0u64])
+        let now_s: u64 = now_ns / 1_000_000_000u64
+        let outcome: antra.download.DownloadOutcome = try {
+            antra.download.run_pipeline(settings, track, raw_format, now_s, .None)?
+        } catch {
+            error => return error_response_with_id(error, request_id),
+        }
+        let body_len: u64 = outcome.bytes.len()
+        let response: http.Response = http.Response.bytes(200u16, outcome.bytes)
+            .with_header("Content-Type", outcome.media_type)
+            .with_header("Content-Length", std.text.show(body_len))
+            .with_header("Content-Disposition", "attachment; filename=\"${outcome.filename}\"")
+            .with_header("X-Antra-Source", outcome.source)
+            .with_header("X-Antra-Format", outcome.format)
+            .with_header("X-Antra-Container", outcome.info.container)
+            .with_header("X-Antra-Lossless", if outcome.info.is_lossless { "true" } else { "false" })
+            .with_header("X-Antra-Attempts", std.text.show(outcome.attempts))
+            .with_header("X-Antra-Tagged", if outcome.tagged { "true" } else { "false" })
+        if outcome.library_path.len() > 0u64 {
+            response = response.with_header("X-Antra-Saved", "true")
+        }
+        return response
     }
     if !download_format_relayable(raw_format) {
         return error_response_with_id(
@@ -1884,7 +1917,7 @@ priv fn handle_job_events(jobs: antra.jobs.JobManager, id: str, request_id: str)
     }
 }
 
-layer AntraApp: http.App needs { std.sys.Env, std.sys.Clock, std.sys.Fs, antra.upstream.UpstreamHttp } {
+layer AntraApp: http.App needs { std.sys.Env, std.sys.Clock, std.sys.Fs, std.sys.Process, antra.upstream.UpstreamHttp } {
     let limiter: std.sync.Shared<std.sync.Mutex<RateLimiter>> =
         std.sync.Shared.new_mutex<RateLimiter>(rate_limiter_new(120i64))
     let jobs: antra.jobs.JobManager = antra.jobs.manager_from_env()
@@ -2043,7 +2076,7 @@ const P64_APPLE_UNSAFE_SEARCH_FIXTURE: str = "{\"track_id\":6781024437,\"title\"
 const P64_QOBUZ_ISRC_FIXTURE: str = "{\"track_id\":\"q-9\",\"title\":\"Bohemian Rhapsody\",\"artist\":\"Queen\",\"album\":\"A Night At The Opera\",\"duration_ms\":355155,\"bitDepth\":24,\"sampleRate\":96000}"
 
 test "download stream relay forwards safe headers and strips caller cookies for 200 and 206" {
-    provide { std.sys.Env.Test, std.sys.Clock.Fixed, std.sys.MemFs, antra.upstream.StubUpstreamHttp, AntraApp } {
+    provide { std.sys.Env.Test, std.sys.Clock.Fixed, std.sys.MemFs, std.sys.Process.Test, antra.upstream.StubUpstreamHttp, AntraApp } {
         std.sys.Env.Test.set("ANTRA_ENGINE_PATH", "/missing-engine")
         std.sys.Env.Test.set("ANTRA_API_RATE_LIMIT", "500")
         std.sys.Env.Test.set("ANTRA_API_UPSTREAM_HOSTS", "itunes.apple.com,mirror.example")
@@ -2122,7 +2155,7 @@ test "download stream relay forwards safe headers and strips caller cookies for 
 }
 
 test "download rejects unsafe mirror configuration before any upstream call" {
-    provide { std.sys.Env.Test, std.sys.Clock.Fixed, std.sys.MemFs, antra.upstream.StubUpstreamHttp, AntraApp } {
+    provide { std.sys.Env.Test, std.sys.Clock.Fixed, std.sys.MemFs, std.sys.Process.Test, antra.upstream.StubUpstreamHttp, AntraApp } {
         std.sys.Env.Test.set("ANTRA_ENGINE_PATH", "/missing-engine")
         std.sys.Env.Test.set("ANTRA_API_RATE_LIMIT", "500")
         std.sys.Env.Test.set("ANTRA_API_UPSTREAM_HOSTS", "itunes.apple.com,mirror.example")
@@ -2151,7 +2184,7 @@ test "download rejects unsafe mirror configuration before any upstream call" {
 }
 
 test "download returns truthful 503 for non-streaming, non-relayable formats, and missing mirrors" {
-    provide { std.sys.Env.Test, std.sys.Clock.Fixed, std.sys.MemFs, antra.upstream.StubUpstreamHttp, AntraApp } {
+    provide { std.sys.Env.Test, std.sys.Clock.Fixed, std.sys.MemFs, std.sys.Process.Test, antra.upstream.StubUpstreamHttp, AntraApp } {
         std.sys.Env.Test.set("ANTRA_ENGINE_PATH", "/missing-engine")
         std.sys.Env.Test.set("ANTRA_API_RATE_LIMIT", "500")
         std.sys.Env.Test.set("APPLE_MIRROR_URL", "")
@@ -2164,7 +2197,7 @@ test "download returns truthful 503 for non-streaming, non-relayable formats, an
         )
         assert off.status == 503u16
         assert_error_headers(off, "p64-off")
-        assert response_text(off).contains("non-streaming downloads require local ffmpeg transcoding/tagging")
+        assert response_text(off).contains("no download source is configured")
         assert response_text(off).contains("\"code\":\"feature_unavailable\"")
 
         let mp3: http.Response = app_call(
@@ -2196,7 +2229,7 @@ test "download returns truthful 503 for non-streaming, non-relayable formats, an
 }
 
 test "download returns 503 for resolved non-relayable source format and 502 when mirrors fail" {
-    provide { std.sys.Env.Test, std.sys.Clock.Fixed, std.sys.MemFs, antra.upstream.StubUpstreamHttp, AntraApp } {
+    provide { std.sys.Env.Test, std.sys.Clock.Fixed, std.sys.MemFs, std.sys.Process.Test, antra.upstream.StubUpstreamHttp, AntraApp } {
         std.sys.Env.Test.set("ANTRA_ENGINE_PATH", "/missing-engine")
         std.sys.Env.Test.set("ANTRA_API_RATE_LIMIT", "500")
         std.sys.Env.Test.set("ANTRA_API_UPSTREAM_HOSTS", "itunes.apple.com,mirror.example")
@@ -2262,7 +2295,7 @@ priv fn assert_error_headers(resp: http.Response, request_id: str) {
 }
 
 test "router dispatch centralizes 404 and 405 envelopes with metadata" {
-    provide { std.sys.Env.Test, std.sys.Clock.Fixed, std.sys.MemFs, antra.upstream.StubUpstreamHttp, AntraApp } {
+    provide { std.sys.Env.Test, std.sys.Clock.Fixed, std.sys.MemFs, std.sys.Process.Test, antra.upstream.StubUpstreamHttp, AntraApp } {
     std.sys.Env.Test.set("ANTRA_ENGINE_PATH", "/missing-engine")
     let ok: http.Response = app_call(.Get, "/", "X-Request-ID: r-ok\r\n")
     assert ok.status == 200u16
@@ -2287,7 +2320,7 @@ test "router dispatch centralizes 404 and 405 envelopes with metadata" {
 }
 
 test "router keeps trailing slashes strict and handles HEAD and OPTIONS" {
-    provide { std.sys.Env.Test, std.sys.Clock.Fixed, std.sys.MemFs, antra.upstream.StubUpstreamHttp, AntraApp } {
+    provide { std.sys.Env.Test, std.sys.Clock.Fixed, std.sys.MemFs, std.sys.Process.Test, antra.upstream.StubUpstreamHttp, AntraApp } {
     std.sys.Env.Test.set("ANTRA_ENGINE_PATH", "/missing-engine")
     let slash: http.Response = app_call(.Get, "//", "X-Request-ID: r-slash\r\n")
     assert slash.status == 404u16
@@ -2316,7 +2349,7 @@ test "router keeps trailing slashes strict and handles HEAD and OPTIONS" {
 }
 
 test "router error paths always carry request ids and null details" {
-    provide { std.sys.Env.Test, std.sys.Clock.Fixed, std.sys.MemFs, antra.upstream.StubUpstreamHttp, AntraApp } {
+    provide { std.sys.Env.Test, std.sys.Clock.Fixed, std.sys.MemFs, std.sys.Process.Test, antra.upstream.StubUpstreamHttp, AntraApp } {
     std.sys.Env.Test.set("ANTRA_ENGINE_PATH", "/missing-engine")
     let bad: str = std.text.repeat("a", 129u64)
     let too_long: http.Response = app_call(.Get, "/missing", "X-Request-ID: ${bad}\r\n")
@@ -2336,7 +2369,7 @@ test "router error paths always carry request ids and null details" {
 }
 
 test "root route returns exact service discovery JSON and stays unrated" {
-    provide { std.sys.Env.Test, std.sys.Clock.Fixed, std.sys.MemFs, antra.upstream.StubUpstreamHttp, AntraApp } {
+    provide { std.sys.Env.Test, std.sys.Clock.Fixed, std.sys.MemFs, std.sys.Process.Test, antra.upstream.StubUpstreamHttp, AntraApp } {
         std.sys.Env.Test.set("ANTRA_API_RATE_LIMIT", "1")
         let first: http.Response = app_call(.Get, "/", "X-Request-ID: root-1\r\n")
         assert first.status == 200u16
@@ -2358,7 +2391,7 @@ test "root route returns exact service discovery JSON and stays unrated" {
 }
 
 test "health routes report degraded engine when path is missing and skip rate limits" {
-    provide { std.sys.Env.Test, std.sys.Clock.Fixed, std.sys.MemFs, antra.upstream.StubUpstreamHttp, AntraApp } {
+    provide { std.sys.Env.Test, std.sys.Clock.Fixed, std.sys.MemFs, std.sys.Process.Test, antra.upstream.StubUpstreamHttp, AntraApp } {
         std.sys.Env.Test.set("HOME", "/home/tester")
         std.sys.Env.Test.set("ANTRA_ENGINE_PATH", "/missing-engine")
         std.sys.Env.Test.set("ANTRA_API_RATE_LIMIT", "1")
@@ -2390,7 +2423,7 @@ test "health routes report degraded engine when path is missing and skip rate li
 }
 
 test "health routes report ok and partial native features when engine directory exists" {
-    provide { std.sys.Env.Test, std.sys.Clock.Fixed, std.sys.MemFs, antra.upstream.StubUpstreamHttp, AntraApp } {
+    provide { std.sys.Env.Test, std.sys.Clock.Fixed, std.sys.MemFs, std.sys.Process.Test, antra.upstream.StubUpstreamHttp, AntraApp } {
         std.sys.Env.Test.set("HOME", "/home/tester")
         std.sys.Env.Test.set("ANTRA_ENGINE_PATH", "/engine")
         std.sys.Env.Test.set("ANTRA_LIBRARY_ROOT", "/library")
@@ -2416,7 +2449,7 @@ test "health routes report ok and partial native features when engine directory 
 }
 
 test "system status returns exact shape for missing engine without rewriting path" {
-    provide { std.sys.Env.Test, std.sys.Clock.Fixed, std.sys.MemFs, antra.upstream.StubUpstreamHttp, AntraApp } {
+    provide { std.sys.Env.Test, std.sys.Clock.Fixed, std.sys.MemFs, std.sys.Process.Test, antra.upstream.StubUpstreamHttp, AntraApp } {
         std.sys.Env.Test.set("ANTRA_ENGINE_PATH", "/missing/../engine")
         let resp: http.Response = app_call(.Get, "/api/v1/system/status", "X-Request-ID: status-missing\r\n")
         assert resp.status == 200u16
@@ -2429,7 +2462,7 @@ test "system status returns exact shape for missing engine without rewriting pat
 }
 
 test "system status reports partial feature availability with real booleans" {
-    provide { std.sys.Env.Test, std.sys.Clock.Fixed, std.sys.MemFs, antra.upstream.StubUpstreamHttp, AntraApp } {
+    provide { std.sys.Env.Test, std.sys.Clock.Fixed, std.sys.MemFs, std.sys.Process.Test, antra.upstream.StubUpstreamHttp, AntraApp } {
         std.sys.Env.Test.set("ANTRA_ENGINE_PATH", "/engine")
         std.sys.Fs.make_dir_all("/engine")?
         let resp: http.Response = app_call(.Get, "/api/v1/system/status", "X-Request-ID: status-partial\r\n")
@@ -2443,7 +2476,7 @@ test "system status reports partial feature availability with real booleans" {
 }
 
 test "system status treats a non-directory engine path as all unavailable" {
-    provide { std.sys.Env.Test, std.sys.Clock.Fixed, std.sys.MemFs, antra.upstream.StubUpstreamHttp, AntraApp } {
+    provide { std.sys.Env.Test, std.sys.Clock.Fixed, std.sys.MemFs, std.sys.Process.Test, antra.upstream.StubUpstreamHttp, AntraApp } {
         std.sys.Env.Test.set("ANTRA_ENGINE_PATH", "/engine-file")
         std.sys.Fs.write("/engine-file", b"not a directory")?
         let resp: http.Response = app_call(.Get, "/api/v1/system/status", "X-Request-ID: status-file\r\n")
@@ -2455,7 +2488,7 @@ test "system status treats a non-directory engine path as all unavailable" {
 }
 
 test "system config returns exact non-secret snapshot and applies rate limits" {
-    provide { std.sys.Env.Test, std.sys.Clock.Fixed, std.sys.MemFs, antra.upstream.StubUpstreamHttp, AntraApp } {
+    provide { std.sys.Env.Test, std.sys.Clock.Fixed, std.sys.MemFs, std.sys.Process.Test, antra.upstream.StubUpstreamHttp, AntraApp } {
         std.sys.Env.Test.set("HOME", "/home/tester")
         std.sys.Env.Test.set("ANTRA_ENGINE_PATH", "/tmp/engine")
         std.sys.Env.Test.set("ANTRA_LIBRARY_ROOT", "~/Music")
@@ -2487,7 +2520,7 @@ test "system config returns exact non-secret snapshot and applies rate limits" {
 }
 
 test "system config includes configured opencode model and omits secrets" {
-    provide { std.sys.Env.Test, std.sys.Clock.Fixed, std.sys.MemFs, antra.upstream.StubUpstreamHttp, AntraApp } {
+    provide { std.sys.Env.Test, std.sys.Clock.Fixed, std.sys.MemFs, std.sys.Process.Test, antra.upstream.StubUpstreamHttp, AntraApp } {
         std.sys.Env.Test.set("HOME", "/home/tester")
         std.sys.Env.Test.set("ANTRA_ENGINE_PATH", "/tmp/engine")
         std.sys.Env.Test.set("ANTRA_LIBRARY_ROOT", "/srv/music")
@@ -2508,7 +2541,7 @@ test "system config includes configured opencode model and omits secrets" {
 }
 
 test "playlist formats route returns exact body with request id and limiter" {
-    provide { std.sys.Env.Test, std.sys.Clock.Fixed, std.sys.MemFs, antra.upstream.StubUpstreamHttp, AntraApp } {
+    provide { std.sys.Env.Test, std.sys.Clock.Fixed, std.sys.MemFs, std.sys.Process.Test, antra.upstream.StubUpstreamHttp, AntraApp } {
         std.sys.Env.Test.set("ANTRA_API_RATE_LIMIT", "1")
         let resp: http.Response = app_call(.Get, "/api/v1/playlists/formats", "X-Request-ID: fmt-1\r\n")
         assert resp.status == 200u16
@@ -2525,7 +2558,7 @@ test "playlist formats route returns exact body with request id and limiter" {
 }
 
 test "playlist export route returns exact downloads for all five formats" {
-    provide { std.sys.Env.Test, std.sys.Clock.Fixed, std.sys.MemFs, antra.upstream.StubUpstreamHttp, AntraApp } {
+    provide { std.sys.Env.Test, std.sys.Clock.Fixed, std.sys.MemFs, std.sys.Process.Test, antra.upstream.StubUpstreamHttp, AntraApp } {
         for format in ["csv", "m3u8", "xspf", "json", "txt"] {
             let body: str = "{\"tracks\":[{\"title\":\"Song\",\"artists\":[\"Artist\"],\"path\":\"/music/song.flac\"}],\"format\":\"${format}\"}"
             let resp: http.Response = export_call("exp-${format}", body)
@@ -2552,7 +2585,7 @@ test "playlist export route returns exact downloads for all five formats" {
 }
 
 test "playlist export route rejects invalid payloads with exact error envelopes" {
-    provide { std.sys.Env.Test, std.sys.Clock.Fixed, std.sys.MemFs, antra.upstream.StubUpstreamHttp, AntraApp } {
+    provide { std.sys.Env.Test, std.sys.Clock.Fixed, std.sys.MemFs, std.sys.Process.Test, antra.upstream.StubUpstreamHttp, AntraApp } {
         let resp: http.Response = export_call("exp-bad", "{not json")
         assert resp.status == 400u16
         assert_error_headers(resp, "exp-bad")
@@ -2565,7 +2598,7 @@ test "playlist export route rejects invalid payloads with exact error envelopes"
 }
 
 test "playlist export save_path requires writes enabled before touching files" {
-    provide { std.sys.Env.Test, std.sys.Clock.Fixed, std.sys.MemFs, antra.upstream.StubUpstreamHttp, AntraApp } {
+    provide { std.sys.Env.Test, std.sys.Clock.Fixed, std.sys.MemFs, std.sys.Process.Test, antra.upstream.StubUpstreamHttp, AntraApp } {
         std.sys.Env.Test.set("ANTRA_LIBRARY_ROOT", "/library")
         std.sys.Env.Test.set("ANTRA_ALLOW_WRITES", "0")
         std.sys.Fs.make_dir_all("/library")?
@@ -2579,7 +2612,7 @@ test "playlist export save_path requires writes enabled before touching files" {
 }
 
 test "playlist export save_path writes only inside library root" {
-    provide { std.sys.Env.Test, std.sys.Clock.Fixed, std.sys.MemFs, antra.upstream.StubUpstreamHttp, AntraApp } {
+    provide { std.sys.Env.Test, std.sys.Clock.Fixed, std.sys.MemFs, std.sys.Process.Test, antra.upstream.StubUpstreamHttp, AntraApp } {
         std.sys.Env.Test.set("ANTRA_LIBRARY_ROOT", "/library")
         std.sys.Env.Test.set("ANTRA_ALLOW_WRITES", "1")
         std.sys.Fs.make_dir_all("/library/sub")?
@@ -2606,7 +2639,7 @@ test "playlist export save_path writes only inside library root" {
 }
 
 test "playlist export failed write leaves no temporary file behind" {
-    provide { std.sys.Env.Test, std.sys.Clock.Fixed, std.sys.MemFs, antra.upstream.StubUpstreamHttp, AntraApp } {
+    provide { std.sys.Env.Test, std.sys.Clock.Fixed, std.sys.MemFs, std.sys.Process.Test, antra.upstream.StubUpstreamHttp, AntraApp } {
         std.sys.Env.Test.set("ANTRA_LIBRARY_ROOT", "/library")
         std.sys.Env.Test.set("ANTRA_ALLOW_WRITES", "1")
         std.sys.Fs.make_dir_all("/library/blocked.csv")?
@@ -2622,7 +2655,7 @@ test "playlist export failed write leaves no temporary file behind" {
 }
 
 test "playlist import route returns normalized JSON for multipart upload" {
-    provide { std.sys.Env.Test, std.sys.Clock.Fixed, std.sys.MemFs, antra.upstream.StubUpstreamHttp, AntraApp } {
+    provide { std.sys.Env.Test, std.sys.Clock.Fixed, std.sys.MemFs, std.sys.Process.Test, antra.upstream.StubUpstreamHttp, AntraApp } {
         let payload: str = "{\"name\":\"Mix\",\"extra\":true,\"tracks\":[{\"title\":\"Café 😀\",\"artists\":[\"Björk\"],\"album\":\"Album\",\"duration_ms\":1234,\"location\":\"ignored\"}]}"
         let resp: http.Response = import_call("imp-ok", "multipart/form-data; boundary=b", multipart_body(payload))
         assert resp.status == 200u16
@@ -2637,7 +2670,7 @@ test "playlist import route returns normalized JSON for multipart upload" {
 }
 
 test "playlist import route rejects malformed multipart requests with exact envelopes" {
-    provide { std.sys.Env.Test, std.sys.Clock.Fixed, std.sys.MemFs, antra.upstream.StubUpstreamHttp, AntraApp } {
+    provide { std.sys.Env.Test, std.sys.Clock.Fixed, std.sys.MemFs, std.sys.Process.Test, antra.upstream.StubUpstreamHttp, AntraApp } {
         let missing_type: http.Response = import_call("imp-ct", "application/json", "{}")
         assert missing_type.status == 400u16
         assert_error_headers(missing_type, "imp-ct")
@@ -2658,7 +2691,7 @@ test "playlist import route rejects malformed multipart requests with exact enve
 }
 
 test "playlist import route rejects invalid playlist payloads with exact envelopes" {
-    provide { std.sys.Env.Test, std.sys.Clock.Fixed, std.sys.MemFs, antra.upstream.StubUpstreamHttp, AntraApp } {
+    provide { std.sys.Env.Test, std.sys.Clock.Fixed, std.sys.MemFs, std.sys.Process.Test, antra.upstream.StubUpstreamHttp, AntraApp } {
         let non_json: http.Response = import_call("imp-json", "multipart/form-data; boundary=b", multipart_body("not json"))
         assert non_json.status == 400u16
         assert_error_headers(non_json, "imp-json")
@@ -2675,7 +2708,7 @@ test "playlist import route rejects invalid playlist payloads with exact envelop
 }
 
 test "jobs list route returns exact empty payload with request id and limiter" {
-    provide { std.sys.Env.Test, std.sys.Clock.Fixed, std.sys.MemFs, antra.upstream.StubUpstreamHttp, AntraApp } {
+    provide { std.sys.Env.Test, std.sys.Clock.Fixed, std.sys.MemFs, std.sys.Process.Test, antra.upstream.StubUpstreamHttp, AntraApp } {
         std.sys.Env.Test.set("ANTRA_ENGINE_PATH", "/missing-engine")
         std.sys.Env.Test.set("ANTRA_API_RATE_LIMIT", "1")
         let resp: http.Response = app_call(.Get, "/api/v1/jobs", "X-Request-ID: jobs-1\r\n")
@@ -2694,7 +2727,7 @@ test "jobs list route returns exact empty payload with request id and limiter" {
 }
 
 test "jobs list route serves configured persistent jobs in creation order" {
-    provide { std.sys.Env.Test, std.sys.Clock.Fixed, std.sys.MemFs, antra.upstream.StubUpstreamHttp, AntraApp } {
+    provide { std.sys.Env.Test, std.sys.Clock.Fixed, std.sys.MemFs, std.sys.Process.Test, antra.upstream.StubUpstreamHttp, AntraApp } {
         std.sys.Env.Test.set("ANTRA_ENGINE_PATH", "/missing-engine")
         std.sys.Env.Test.set("ANTRA_JOBS_DIR", "/routejobs")
         std.sys.Fs.make_dir_all("/routejobs")?
@@ -2731,7 +2764,7 @@ test "jobs list route serves configured persistent jobs in creation order" {
 }
 
 test "jobs get route returns existing terminal and queued jobs and envelopes misses and bad ids" {
-    provide { std.sys.Env.Test, std.sys.Clock.Fixed, std.sys.MemFs, antra.upstream.StubUpstreamHttp, AntraApp } {
+    provide { std.sys.Env.Test, std.sys.Clock.Fixed, std.sys.MemFs, std.sys.Process.Test, antra.upstream.StubUpstreamHttp, AntraApp } {
         std.sys.Env.Test.set("ANTRA_ENGINE_PATH", "/missing-engine")
         std.sys.Env.Test.set("ANTRA_JOBS_DIR", "/jobget")
         std.sys.Fs.make_dir_all("/jobget")?
@@ -2786,7 +2819,7 @@ test "jobs get route returns existing terminal and queued jobs and envelopes mis
 }
 
 test "job events route streams sse frames for a completed job and envelopes misses" {
-    provide { std.sys.Env.Test, std.sys.Clock.Fixed, std.sys.MemFs, antra.upstream.StubUpstreamHttp, AntraApp } {
+    provide { std.sys.Env.Test, std.sys.Clock.Fixed, std.sys.MemFs, std.sys.Process.Test, antra.upstream.StubUpstreamHttp, AntraApp } {
         std.sys.Env.Test.set("ANTRA_ENGINE_PATH", "/missing-engine")
         std.sys.Env.Test.set("ANTRA_JOBS_DIR", "/jobevents")
         std.sys.Env.Test.set("OPENCODE_SERVER_PASSWORD", "SENTINEL-EVENTS-SECRET")
@@ -2853,7 +2886,7 @@ test "job events route streams sse frames for a completed job and envelopes miss
 }
 
 test "duplicate albums route returns deterministic groups empty root and confinement errors" {
-    provide { std.sys.Env.Test, std.sys.Clock.Fixed, std.sys.MemFs, antra.upstream.StubUpstreamHttp, AntraApp } {
+    provide { std.sys.Env.Test, std.sys.Clock.Fixed, std.sys.MemFs, std.sys.Process.Test, antra.upstream.StubUpstreamHttp, AntraApp } {
         std.sys.Env.Test.set("HOME", "/home/tester")
         std.sys.Env.Test.set("ANTRA_ENGINE_PATH", "/missing-engine")
         std.sys.Env.Test.set("ANTRA_LIBRARY_ROOT", "/lib")
@@ -2908,7 +2941,7 @@ test "duplicate albums route returns deterministic groups empty root and confine
 }
 
 test "duplicate songs route returns deterministic groups empty root and confinement errors" {
-    provide { std.sys.Env.Test, std.sys.Clock.Fixed, std.sys.MemFs, antra.upstream.StubUpstreamHttp, AntraApp } {
+    provide { std.sys.Env.Test, std.sys.Clock.Fixed, std.sys.MemFs, std.sys.Process.Test, antra.upstream.StubUpstreamHttp, AntraApp } {
         std.sys.Env.Test.set("HOME", "/home/tester")
         std.sys.Env.Test.set("ANTRA_ENGINE_PATH", "/missing-engine")
         std.sys.Env.Test.set("ANTRA_LIBRARY_ROOT", "/lib")
@@ -2944,7 +2977,7 @@ test "duplicate songs route returns deterministic groups empty root and confinem
 }
 
 test "cleanup candidates route returns sorted candidates empty root and confinement errors" {
-    provide { std.sys.Env.Test, std.sys.Clock.Fixed, std.sys.MemFs, antra.upstream.StubUpstreamHttp, AntraApp } {
+    provide { std.sys.Env.Test, std.sys.Clock.Fixed, std.sys.MemFs, std.sys.Process.Test, antra.upstream.StubUpstreamHttp, AntraApp } {
         std.sys.Env.Test.set("HOME", "/home/tester")
         std.sys.Env.Test.set("ANTRA_ENGINE_PATH", "/missing-engine")
         std.sys.Env.Test.set("ANTRA_LIBRARY_ROOT", "/lib")
@@ -2979,7 +3012,7 @@ test "cleanup candidates route returns sorted candidates empty root and confinem
 }
 
 test "library write routes default dry_run gate writes execute jobs and reject bad roots before enqueue" {
-    provide { std.sys.Env.Test, std.sys.Clock.Fixed, std.sys.MemFs, antra.upstream.StubUpstreamHttp, AntraApp } {
+    provide { std.sys.Env.Test, std.sys.Clock.Fixed, std.sys.MemFs, std.sys.Process.Test, antra.upstream.StubUpstreamHttp, AntraApp } {
         std.sys.Env.Test.set("HOME", "/home/tester")
         std.sys.Env.Test.set("ANTRA_ENGINE_PATH", "/missing-engine")
         std.sys.Env.Test.set("ANTRA_LIBRARY_ROOT", "/wlib")
@@ -3046,7 +3079,7 @@ test "library write routes default dry_run gate writes execute jobs and reject b
 }
 
 test "file inspect route returns exact summary and rejects invalid requests" {
-    provide { std.sys.Env.Test, std.sys.Clock.Fixed, std.sys.MemFs, antra.upstream.StubUpstreamHttp, AntraApp } {
+    provide { std.sys.Env.Test, std.sys.Clock.Fixed, std.sys.MemFs, std.sys.Process.Test, antra.upstream.StubUpstreamHttp, AntraApp } {
         std.sys.Env.Test.set("HOME", "/home/tester")
         std.sys.Env.Test.set("ANTRA_ENGINE_PATH", "/missing-engine")
         std.sys.Env.Test.set("ANTRA_LIBRARY_ROOT", "/lib")
@@ -3112,7 +3145,7 @@ priv struct FileBodyErrorCase {
 }
 
 test "unported analyze returns 503 and lyrics route fetches provider results" {
-    provide { std.sys.Env.Test, std.sys.Clock.Fixed, std.sys.MemFs, antra.upstream.StubUpstreamHttp, AntraApp } {
+    provide { std.sys.Env.Test, std.sys.Clock.Fixed, std.sys.MemFs, std.sys.Process.Test, antra.upstream.StubUpstreamHttp, AntraApp } {
         std.sys.Env.Test.set("HOME", "/home/tester")
         std.sys.Env.Test.set("ANTRA_ENGINE_PATH", "/missing-engine")
         std.sys.Env.Test.set("ANTRA_LIBRARY_ROOT", "/lib")
@@ -3163,7 +3196,7 @@ test "unported analyze returns 503 and lyrics route fetches provider results" {
 }
 
 test "tag stub validates requests and gates disabled writes before feature unavailability" {
-    provide { std.sys.Env.Test, std.sys.Clock.Fixed, std.sys.MemFs, antra.upstream.StubUpstreamHttp, AntraApp } {
+    provide { std.sys.Env.Test, std.sys.Clock.Fixed, std.sys.MemFs, std.sys.Process.Test, antra.upstream.StubUpstreamHttp, AntraApp } {
         std.sys.Env.Test.set("HOME", "/home/tester")
         std.sys.Env.Test.set("ANTRA_ENGINE_PATH", "/missing-engine")
         std.sys.Env.Test.set("ANTRA_LIBRARY_ROOT", "/lib")
@@ -3210,7 +3243,7 @@ priv struct CatalogRouteCase {
 }
 
 test "catalog routes return exact feature unavailable envelopes" {
-    provide { std.sys.Env.Test, std.sys.Clock.Fixed, std.sys.MemFs, antra.upstream.StubUpstreamHttp, AntraApp } {
+    provide { std.sys.Env.Test, std.sys.Clock.Fixed, std.sys.MemFs, std.sys.Process.Test, antra.upstream.StubUpstreamHttp, AntraApp } {
         std.sys.Env.Test.set("ANTRA_ENGINE_PATH", "/missing-engine")
         std.sys.Env.Test.set("ANTRA_API_RATE_LIMIT", "30")
         let reason: str = "feature is not yet ported to the Blood-native engine"
@@ -3239,7 +3272,7 @@ test "catalog routes return exact feature unavailable envelopes" {
 }
 
 test "catalog stubs respect rate limits and echo request ids" {
-    provide { std.sys.Env.Test, std.sys.Clock.Fixed, std.sys.MemFs, antra.upstream.StubUpstreamHttp, AntraApp } {
+    provide { std.sys.Env.Test, std.sys.Clock.Fixed, std.sys.MemFs, std.sys.Process.Test, antra.upstream.StubUpstreamHttp, AntraApp } {
         std.sys.Env.Test.set("ANTRA_ENGINE_PATH", "/missing-engine")
         std.sys.Env.Test.set("ANTRA_API_RATE_LIMIT", "1")
         stub_upstream_json(200u16, "{\"resultCount\":0,\"results\":[]}")
@@ -3304,7 +3337,7 @@ priv fn traversal_call(
 }
 
 test "library and file routes reject confinement escapes and null or empty roots without side effects" {
-    provide { std.sys.Env.Test, std.sys.Clock.Fixed, std.sys.MemFs, antra.upstream.StubUpstreamHttp, AntraApp } {
+    provide { std.sys.Env.Test, std.sys.Clock.Fixed, std.sys.MemFs, std.sys.Process.Test, antra.upstream.StubUpstreamHttp, AntraApp } {
         std.sys.Env.Test.set("HOME", "/home/tester")
         std.sys.Env.Test.set("ANTRA_ENGINE_PATH", "/missing-engine")
         std.sys.Env.Test.set("ANTRA_LIBRARY_ROOT", "/lib")
@@ -3386,7 +3419,7 @@ priv struct StubErrorCase {
 }
 
 test "metadata download and availability stubs validate inputs before feature unavailability" {
-    provide { std.sys.Env.Test, std.sys.Clock.Fixed, std.sys.MemFs, antra.upstream.StubUpstreamHttp, AntraApp } {
+    provide { std.sys.Env.Test, std.sys.Clock.Fixed, std.sys.MemFs, std.sys.Process.Test, antra.upstream.StubUpstreamHttp, AntraApp } {
         std.sys.Env.Test.set("ANTRA_ENGINE_PATH", "/missing-engine")
         std.sys.Env.Test.set("ANTRA_API_RATE_LIMIT", "100")
         std.sys.Env.Test.set("APPLE_MIRROR_URL", "")
@@ -3401,7 +3434,7 @@ test "metadata download and availability stubs validate inputs before feature un
         assert stream_off.status == 503u16
         assert_error_headers(stream_off, "p44-dl")
         let stream_off_body: str = response_text(stream_off)
-        assert stream_off_body == "{\"error\":{\"code\":\"feature_unavailable\",\"message\":\"non-streaming downloads require local ffmpeg transcoding/tagging, which is not ported to the Blood-native engine; use stream=true for direct mirror relay\",\"details\":null},\"request_id\":\"p44-dl\"}"
+        assert stream_off_body == "{\"error\":{\"code\":\"feature_unavailable\",\"message\":\"no download source is configured; set APPLE_MIRROR_URL, QOBUZ_MIRROR_URL, TIDAL_MIRROR_URL, or an expanded source URL and allowlist its host\",\"details\":null},\"request_id\":\"p44-dl\"}"
         assert !stream_off_body.contains("127.0.0.1")
 
         let no_mirror: http.Response = app_call(
@@ -3451,7 +3484,7 @@ test "metadata download and availability stubs validate inputs before feature un
 }
 
 test "artwork stub enforces scheme and host allowlist before feature unavailability" {
-    provide { std.sys.Env.Test, std.sys.Clock.Fixed, std.sys.MemFs, antra.upstream.StubUpstreamHttp, AntraApp } {
+    provide { std.sys.Env.Test, std.sys.Clock.Fixed, std.sys.MemFs, std.sys.Process.Test, antra.upstream.StubUpstreamHttp, AntraApp } {
         std.sys.Env.Test.set("ANTRA_ENGINE_PATH", "/missing-engine")
         std.sys.Env.Test.set("ANTRA_API_RATE_LIMIT", "100")
         let reason: str = "feature is not fully ported to the Blood-native engine"
@@ -3502,7 +3535,7 @@ test "artwork stub enforces scheme and host allowlist before feature unavailabil
 }
 
 test "suggest GET and POST stubs validate inputs before feature unavailability" {
-    provide { std.sys.Env.Test, std.sys.Clock.Fixed, std.sys.MemFs, antra.upstream.StubUpstreamHttp, AntraApp } {
+    provide { std.sys.Env.Test, std.sys.Clock.Fixed, std.sys.MemFs, std.sys.Process.Test, antra.upstream.StubUpstreamHttp, AntraApp } {
         std.sys.Env.Test.set("ANTRA_ENGINE_PATH", "/missing-engine")
         std.sys.Env.Test.set("ANTRA_API_RATE_LIMIT", "100")
         let reason: str = "feature is not fully ported to the Blood-native engine"
@@ -3599,7 +3632,7 @@ test "suggest GET and POST stubs validate inputs before feature unavailability" 
 }
 
 test "metadata and availability stubs respect rate limits and echo request ids" {
-    provide { std.sys.Env.Test, std.sys.Clock.Fixed, std.sys.MemFs, antra.upstream.StubUpstreamHttp, AntraApp } {
+    provide { std.sys.Env.Test, std.sys.Clock.Fixed, std.sys.MemFs, std.sys.Process.Test, antra.upstream.StubUpstreamHttp, AntraApp } {
         std.sys.Env.Test.set("ANTRA_ENGINE_PATH", "/missing-engine")
         std.sys.Env.Test.set("ANTRA_API_RATE_LIMIT", "1")
         std.sys.Env.Test.set("APPLE_MIRROR_URL", "")
@@ -3608,7 +3641,7 @@ test "metadata and availability stubs respect rate limits and echo request ids" 
         let first: http.Response = app_call(.Get, "/api/v1/track/download?url=https%3A%2F%2Fexample.com%2Ftrack", "X-Request-ID: p44-rl-1\r\n")
         assert first.status == 503u16
         assert_error_headers(first, "p44-rl-1")
-        assert response_text(first) == "{\"error\":{\"code\":\"feature_unavailable\",\"message\":\"non-streaming downloads require local ffmpeg transcoding/tagging, which is not ported to the Blood-native engine; use stream=true for direct mirror relay\",\"details\":null},\"request_id\":\"p44-rl-1\"}"
+        assert response_text(first) == "{\"error\":{\"code\":\"feature_unavailable\",\"message\":\"no download source is configured; set APPLE_MIRROR_URL, QOBUZ_MIRROR_URL, TIDAL_MIRROR_URL, or an expanded source URL and allowlist its host\",\"details\":null},\"request_id\":\"p44-rl-1\"}"
         let limited: http.Response = app_call(.Get, "/api/v1/availability?url=https%3A%2F%2Fexample.com%2Falbum", "X-Request-ID: p44-rl-2\r\n")
         assert limited.status == 429u16
         assert_error_headers(limited, "p44-rl-2")
@@ -3623,7 +3656,7 @@ const SPOTIFY_SONG_FIXTURE: str = "{\"tracks\":{\"items\":[{\"id\":\"track-lower
 const SPOTIFY_ARTIST_FIXTURE: str = "{\"artists\":{\"items\":[{\"id\":\"artist-qotsa\",\"name\":\"Queens of the Stone Age\",\"images\":[{\"url\":\"https://i.scdn.co/image/qotsa.jpg\"}]},{\"id\":\"artist-queen\",\"name\":\"Queen\",\"images\":[],\"external_urls\":{\"spotify\":\"https://open.spotify.com/artist/artist-queen\"}}]}}"
 
 test "search routes decode apple rows and report sources including spotify fallback" {
-    provide { std.sys.Env.Test, std.sys.Clock.Fixed, std.sys.MemFs, antra.upstream.StubUpstreamHttp, AntraApp } {
+    provide { std.sys.Env.Test, std.sys.Clock.Fixed, std.sys.MemFs, std.sys.Process.Test, antra.upstream.StubUpstreamHttp, AntraApp } {
         std.sys.Env.Test.set("ANTRA_ENGINE_PATH", "/missing-engine")
         std.sys.Env.Test.set("ANTRA_API_RATE_LIMIT", "500")
 
@@ -3676,7 +3709,7 @@ test "search routes decode apple rows and report sources including spotify fallb
 }
 
 test "search routes validate query kind source and limit bounds" {
-    provide { std.sys.Env.Test, std.sys.Clock.Fixed, std.sys.MemFs, antra.upstream.StubUpstreamHttp, AntraApp } {
+    provide { std.sys.Env.Test, std.sys.Clock.Fixed, std.sys.MemFs, std.sys.Process.Test, antra.upstream.StubUpstreamHttp, AntraApp } {
         std.sys.Env.Test.set("ANTRA_ENGINE_PATH", "/missing-engine")
         std.sys.Env.Test.set("ANTRA_API_RATE_LIMIT", "500")
         let cases: [CatalogRouteCase; 10] = [
@@ -3715,7 +3748,7 @@ test "search routes validate query kind source and limit bounds" {
 }
 
 test "search routes return empty results and map malformed upstream responses to 502" {
-    provide { std.sys.Env.Test, std.sys.Clock.Fixed, std.sys.MemFs, antra.upstream.StubUpstreamHttp, AntraApp } {
+    provide { std.sys.Env.Test, std.sys.Clock.Fixed, std.sys.MemFs, std.sys.Process.Test, antra.upstream.StubUpstreamHttp, AntraApp } {
         std.sys.Env.Test.set("ANTRA_ENGINE_PATH", "/missing-engine")
         std.sys.Env.Test.set("ANTRA_API_RATE_LIMIT", "500")
 
@@ -3750,7 +3783,7 @@ test "search routes return empty results and map malformed upstream responses to
 }
 
 test "search routes use spotify oauth when configured and keep secrets out of responses" {
-    provide { std.sys.Env.Test, std.sys.Clock.Fixed, std.sys.MemFs, antra.upstream.StubUpstreamHttp, AntraApp } {
+    provide { std.sys.Env.Test, std.sys.Clock.Fixed, std.sys.MemFs, std.sys.Process.Test, antra.upstream.StubUpstreamHttp, AntraApp } {
         std.sys.Env.Test.set("ANTRA_ENGINE_PATH", "/missing-engine")
         std.sys.Env.Test.set("ANTRA_API_RATE_LIMIT", "500")
         std.sys.Env.Test.set("SPOTIFY_CLIENT_ID", "SPOTIFY_ID_SENTINEL_p61a")
@@ -3820,7 +3853,7 @@ test "search routes use spotify oauth when configured and keep secrets out of re
 }
 
 test "search routes fall back to apple on spotify 401 and 429 with source apple" {
-    provide { std.sys.Env.Test, std.sys.Clock.Fixed, std.sys.MemFs, antra.upstream.StubUpstreamHttp, AntraApp } {
+    provide { std.sys.Env.Test, std.sys.Clock.Fixed, std.sys.MemFs, std.sys.Process.Test, antra.upstream.StubUpstreamHttp, AntraApp } {
         std.sys.Env.Test.set("ANTRA_ENGINE_PATH", "/missing-engine")
         std.sys.Env.Test.set("ANTRA_API_RATE_LIMIT", "500")
         std.sys.Env.Test.set("SPOTIFY_CLIENT_ID", "SPOTIFY_ID_SENTINEL_p61c")
@@ -3887,7 +3920,7 @@ priv fn route_inventory_call(c: RouteInventoryCase, request_id: str) -> http.Res
 }
 
 test "track metadata route resolves apple and spotify URLs and validates host and creds" {
-    provide { std.sys.Env.Test, std.sys.Clock.Fixed, std.sys.MemFs, antra.upstream.StubUpstreamHttp, AntraApp } {
+    provide { std.sys.Env.Test, std.sys.Clock.Fixed, std.sys.MemFs, std.sys.Process.Test, antra.upstream.StubUpstreamHttp, AntraApp } {
         std.sys.Env.Test.set("ANTRA_ENGINE_PATH", "/missing-engine")
         std.sys.Env.Test.set("ANTRA_API_RATE_LIMIT", "500")
         std.sys.Env.Test.set("SPOTIFY_CLIENT_ID", "")
@@ -3946,7 +3979,7 @@ test "track metadata route resolves apple and spotify URLs and validates host an
 }
 
 test "route inventory matches Antra contract with native, stub, 405, and omitted 404 classifications" {
-    provide { std.sys.Env.Test, std.sys.Clock.Fixed, std.sys.MemFs, antra.upstream.StubUpstreamHttp, AntraApp } {
+    provide { std.sys.Env.Test, std.sys.Clock.Fixed, std.sys.MemFs, std.sys.Process.Test, antra.upstream.StubUpstreamHttp, AntraApp } {
         let root: str = "/music-p45"
         std.sys.Fs.make_dir_all(root)?
         std.sys.Env.Test.set("ANTRA_ENGINE_PATH", "/missing-engine")
@@ -4068,6 +4101,97 @@ test "opt-in live Apple iTunes search smoke is skipped unless ANTRA_LIVE_SMOKE=1
                             assert body.contains("\"match_score\":")
                             assert body.contains("\"source\":\"apple\"")
                         }
+                    }
+                }
+            }
+        }
+    }
+}
+
+priv fn response_raw_bytes(resp: http.Response) -> Vec<u8> {
+    match resp.body {
+        .Text(s) => std.bytes.of_str(s),
+        .Bytes(b) => {
+            let out: Vec<u8> = Vec.new()
+            for i in 0..b.len() { out.push_byte(b[i]) }
+            out
+        },
+        .Empty | .SizedEmpty(_) => Vec.new(),
+    }
+}
+
+test "non-streaming track download runs full pipeline and returns tagged real audio bytes" {
+    provide { std.sys.Env.Test, std.sys.Clock.Fixed, std.sys.MemFs, std.sys.Process.Test, antra.upstream.StubUpstreamHttp, AntraApp } {
+        std.sys.Fs.make_dir_all("/tmp")?
+        std.sys.Env.Test.set("ANTRA_ENGINE_PATH", "/missing-engine")
+        std.sys.Env.Test.set("ANTRA_API_RATE_LIMIT", "500")
+        std.sys.Env.Test.set("ANTRA_API_UPSTREAM_HOSTS", "itunes.apple.com,qobuz.example,tidal.example")
+        std.sys.Env.Test.set("APPLE_MIRROR_URL", "")
+        std.sys.Env.Test.set("QOBUZ_MIRROR_URL", "https://qobuz.example")
+        std.sys.Env.Test.set("TIDAL_MIRROR_URL", "https://tidal.example")
+        std.sys.Env.Test.set("ANTRA_MIRROR_API_KEY", "SECRET_HTTP_P67")
+        std.sys.Env.Test.set("ANTRA_DOWNLOAD_RETRIES", "1")
+        let flac24: Vec<u8> = antra.download.synthetic_flac(96000u64, 24u64, 96000u64 * 355u64)
+        stub_upstream_json(200u16, P64_METADATA_FIXTURE)
+        stub_upstream_json(429u16, "{}")
+        stub_upstream_json(200u16, "{\"track_id\":\"t-42\",\"title\":\"Bohemian Rhapsody\",\"artist\":\"Queen\",\"duration\":355,\"bitDepth\":24,\"sampleRate\":96000,\"audioQuality\":\"HI_RES\",\"mediaMetadata\":{\"tags\":[\"HIRES_LOSSLESS\"]}}")
+        antra.upstream.UpstreamStubCtrl.respond(200u16, http.ClientHeaders.new(), flac24)
+
+        let resp: http.Response = app_call(
+            .Get,
+            "/api/v1/track/download?url=${P64_APPLE_SONG_URL}&format=lossless-24",
+            "X-Request-ID: p67-dl-ok\r\n",
+        )
+        assert resp.status == 200u16
+        assert resp.header(REQUEST_ID_HEADER) == .Some("p67-dl-ok")
+        assert resp.header("Content-Type") == .Some("audio/flac")
+        assert resp.header("Content-Disposition") == .Some("attachment; filename=\"Bohemian Rhapsody.flac\"")
+        assert resp.header("X-Antra-Source") == .Some("tidal_mirror")
+        assert resp.header("X-Antra-Container") == .Some("flac")
+        assert resp.header("X-Antra-Lossless") == .Some("true")
+        assert resp.header("X-Antra-Tagged") == .Some("true")
+        assert resp.header("X-Antra-Attempts") == .Some("2")
+        let body: Vec<u8> = response_raw_bytes(resp)
+        assert body.len() > flac24.len()
+        assert antra.download.probe_audio(body.view_of()) is .Some
+        assert !(resp.header("X-Antra-Source") ?? "").contains("SECRET_HTTP_P67")
+    }
+}
+
+test "opt-in live configured-mirror download smoke is skipped unless ANTRA_LIVE_DOWNLOAD_SMOKE=1" {
+    provide { std.sys.Host } {
+        let enabled: bool = match std.sys.Env.var("ANTRA_LIVE_DOWNLOAD_SMOKE") {
+            .Some(value) => {
+                let trimmed: str = value.trim()
+                trimmed == "1" || trimmed == "true"
+            },
+            .None => false,
+        }
+        if !enabled {
+            return
+        }
+        let track_url: str = match std.sys.Env.var("ANTRA_LIVE_DOWNLOAD_URL") {
+            .Some(v) => v.trim().clone(),
+            .None => return,
+        }
+        let settings: antra.config.Settings = antra.config.load()
+        if antra.resolver.configured_adapters(settings).len() == 0u64 {
+            return
+        }
+        let upstream_cfg: antra.upstream.UpstreamConfig = antra.download.download_upstream_config(settings)
+        provide { http.DnsLookup, http.ClientFetch(http.ClientFetchConfig.default()) } {
+            provide { antra.upstream.PublicHostLookup } {
+                provide { antra.upstream.LiveUpstreamHttp(upstream_cfg) } {
+                    provide { AntraApp } {
+                        let enc: str = ""
+                        std.url.encode_component(mut enc, track_url)
+                        let resp: http.Response = app_call(
+                            .Get,
+                            "/api/v1/track/download?url=${enc}&format=source",
+                            "X-Request-ID: p67-live-dl\r\n",
+                        )
+                        assert resp.status == 200u16
+                        assert antra.download.probe_audio(response_raw_bytes(resp).view_of()) is .Some
                     }
                 }
             }

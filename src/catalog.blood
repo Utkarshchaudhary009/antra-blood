@@ -2165,6 +2165,23 @@ priv fn test_settings() -> antra.config.Settings {
         deezer_mirror_url: "",
         apple_mirror_url: "",
         mirror_api_key: "",
+        amazon_mirror_url: "",
+        jiosaavn_mirror_url: "",
+        soulseek_url: "",
+        ytdlp_url: "",
+        hifi_pool_url: "",
+        qobuz_url: "",
+        tidal_url: "",
+        download_max_bytes: 134217728i64,
+        download_retries: 2i64,
+        download_timeout_seconds: 120i64,
+        download_format: "source",
+        download_save_to_library: false,
+        download_strict_24: false,
+        download_verify_fingerprint: false,
+        download_preview_fingerprint: "",
+        download_ffmpeg_path: "ffmpeg",
+        download_fpcalc_path: "fpcalc",
     }
 }
 
