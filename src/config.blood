@@ -49,6 +49,13 @@ pub struct Settings {
     pub download_preview_fingerprint: str
     pub download_ffmpeg_path: str
     pub download_fpcalc_path: str
+    pub stash_enabled: bool
+    pub stash_max_entries: i64
+    pub stash_max_bytes: i64
+    pub sidecars: Vec<str>
+    pub post_download_hook: str
+    pub post_download_hook_args: str
+    pub post_download_hook_timeout_seconds: i64
 }
 
 priv fn env_bool(name: str, fallback: bool) -> bool needs { std.sys.Env } {
@@ -243,6 +250,13 @@ pub fn load() -> Settings needs { std.sys.Env } {
         download_preview_fingerprint: env_trimmed("ANTRA_DOWNLOAD_PREVIEW_FINGERPRINT", ""),
         download_ffmpeg_path: env_trimmed_or("ANTRA_DOWNLOAD_FFMPEG", "ffmpeg"),
         download_fpcalc_path: env_trimmed_or("ANTRA_DOWNLOAD_FPCALC", "fpcalc"),
+        stash_enabled: env_bool("ANTRA_STASH_ENABLED", true),
+        stash_max_entries: env_positive_int("ANTRA_STASH_MAX_ENTRIES", 16i64),
+        stash_max_bytes: env_positive_int("ANTRA_STASH_MAX_BYTES", 536870912i64),
+        sidecars: env_list("ANTRA_SIDECARS", Vec.new()),
+        post_download_hook: env_trimmed("ANTRA_POST_DOWNLOAD_HOOK", ""),
+        post_download_hook_args: env_trimmed("ANTRA_POST_DOWNLOAD_HOOK_ARGS", ""),
+        post_download_hook_timeout_seconds: env_positive_int("ANTRA_POST_DOWNLOAD_HOOK_TIMEOUT_SECONDS", 30i64),
     }
 }
 
@@ -603,5 +617,51 @@ test "download engine and expanded source env config stay secret-free in snapsho
         assert !snap.contains("amazon.example")
         assert !snap.contains("slskd.example")
         assert !snap.contains("1,2,3")
+    }
+}
+
+test "p68b stash sidecar and hook env settings parse safely and stay out of snapshot" {
+    provide { std.sys.Env.Test } {
+        let d: Settings = load()
+        assert d.stash_enabled
+        assert d.stash_max_entries == 16i64
+        assert d.stash_max_bytes == 536870912i64
+        assert d.sidecars.len() == 0u64
+        assert d.post_download_hook.len() == 0u64
+        assert d.post_download_hook_args.len() == 0u64
+        assert d.post_download_hook_timeout_seconds == 30i64
+
+        std.sys.Env.Test.set("ANTRA_STASH_ENABLED", "0")
+        std.sys.Env.Test.set("ANTRA_STASH_MAX_ENTRIES", "8")
+        std.sys.Env.Test.set("ANTRA_STASH_MAX_BYTES", "1048576")
+        std.sys.Env.Test.set("ANTRA_SIDECARS", " lrc , json , cover ")
+        std.sys.Env.Test.set("ANTRA_POST_DOWNLOAD_HOOK", " /opt/hooks/antra-notify ")
+        std.sys.Env.Test.set("ANTRA_POST_DOWNLOAD_HOOK_ARGS", " [\"{path}\",\"{title}\"] ")
+        std.sys.Env.Test.set("ANTRA_POST_DOWNLOAD_HOOK_TIMEOUT_SECONDS", "15")
+        let s: Settings = load()
+        assert !s.stash_enabled
+        assert s.stash_max_entries == 8i64
+        assert s.stash_max_bytes == 1048576i64
+        assert s.sidecars.len() == 3u64
+        assert s.sidecars[0u64] == "lrc"
+        assert s.sidecars[1u64] == "json"
+        assert s.sidecars[2u64] == "cover"
+        assert s.post_download_hook == "/opt/hooks/antra-notify"
+        assert s.post_download_hook_args == "[\"{path}\",\"{title}\"]"
+        assert s.post_download_hook_timeout_seconds == 15i64
+
+        std.sys.Env.Test.set("ANTRA_STASH_MAX_ENTRIES", "-3")
+        std.sys.Env.Test.set("ANTRA_STASH_MAX_BYTES", "0")
+        std.sys.Env.Test.set("ANTRA_POST_DOWNLOAD_HOOK_TIMEOUT_SECONDS", "bad")
+        let fb: Settings = load()
+        assert fb.stash_max_entries == 16i64
+        assert fb.stash_max_bytes == 536870912i64
+        assert fb.post_download_hook_timeout_seconds == 30i64
+
+        let snap: str = snapshot_json(s)
+        assert !snap.contains("antra-notify")
+        assert !snap.contains("post_download_hook")
+        assert !snap.contains("stash")
+        assert !snap.contains("sidecars")
     }
 }

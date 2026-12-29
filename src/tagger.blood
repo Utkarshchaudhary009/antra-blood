@@ -9,6 +9,17 @@ pub const MAX_FLAC_BLOCKS: u64 = 1024u64
 pub const MAX_ID3_SYNCSAFE: u64 = 268_435_455u64
 pub const MAX_MP4_DEPTH: u64 = 12u64
 pub const PROVENANCE_VALUE: str = "antra-blood/1.0.0"
+pub const STASH_DIR_NAME: str = ".antra-stash"
+pub const MAX_STASH_ENTRIES: u64 = 16u64
+pub const MAX_STASH_ENTRIES_CAP: u64 = 256u64
+pub const MAX_STASH_TOTAL_BYTES: u64 = 536_870_912u64
+pub const MAX_STASH_TOTAL_BYTES_CAP: u64 = 2_147_483_648u64
+pub const MAX_SIDECAR_TEXT_BYTES: u64 = 262_144u64
+pub const MAX_HOOK_EXEC_BYTES: u64 = 1024u64
+pub const MAX_HOOK_ARGS: u64 = 32u64
+pub const MAX_HOOK_ARG_BYTES: u64 = 4096u64
+pub const DEFAULT_HOOK_TIMEOUT_SECONDS: i64 = 30i64
+pub const MAX_HOOK_TIMEOUT_SECONDS: i64 = 300i64
 
 pub struct TagData {
     pub title: str
@@ -75,10 +86,221 @@ pub struct TagResult {
     pub bytes_written: u64
 }
 
+@derive(Copy)
+pub struct StashPolicy {
+    pub enabled: bool
+    pub keep_backup: bool
+    pub max_entries: u64
+    pub max_total_bytes: u64
+    pub max_file_bytes: u64
+}
+
+pub struct StashBackup {
+    pub backup_path: str
+    pub original_path: str
+    pub size_bytes: u64
+    pub mode: u32
+}
+
+@derive(Copy)
+pub struct StashCleanupResult {
+    pub removed_count: u64
+    pub freed_bytes: u64
+    pub remaining_count: u64
+    pub remaining_bytes: u64
+}
+
+pub struct SidecarOptions {
+    pub write_lrc: bool
+    pub write_txt: bool
+    pub write_cue: bool
+    pub write_nfo: bool
+    pub write_json: bool
+    pub write_cover: bool
+    pub write_m3u: bool
+    pub cover_name: str
+    pub max_text_bytes: u64
+    pub max_cover_bytes: u64
+}
+
+pub struct SidecarResult {
+    pub written: Vec<str>
+    pub skipped: Vec<str>
+    pub failures: Vec<str>
+    pub bytes_written: u64
+}
+
+pub struct TagFileOutcome {
+    pub tag: TagResult
+    pub backup_path: str
+    pub restored: bool
+    pub sidecars: SidecarResult
+}
+
+pub struct HookConfig {
+    pub program: str
+    pub arg_templates: Vec<str>
+    pub timeout_seconds: i64
+}
+
+pub struct HookContext {
+    pub path: str
+    pub filename: str
+    pub title: str
+    pub artist: str
+    pub album: str
+    pub source: str
+    pub format: str
+    pub container: str
+    pub isrc: str
+    pub date: str
+    pub library_root: str
+}
+
+pub struct HookResult {
+    pub executed: bool
+    pub ok: bool
+    pub exit_code: Option<i64>
+    pub timed_out: bool
+    pub error: str
+}
+
 pub struct TagRequest {
     pub path: str
     pub data: TagData
     pub options: TagOptions
+    pub keep_backup: Option<bool>
+    pub sidecars: SidecarOptions
+    pub has_sidecars: bool
+}
+
+pub fn default_stash_policy() -> StashPolicy {
+    StashPolicy {
+        enabled: true,
+        keep_backup: false,
+        max_entries: MAX_STASH_ENTRIES,
+        max_total_bytes: MAX_STASH_TOTAL_BYTES,
+        max_file_bytes: MAX_TAG_FILE_BYTES,
+    }
+}
+
+pub fn stash_policy_from_settings(settings: antra.config.Settings) -> StashPolicy {
+    let raw_entries: i64 = settings.stash_max_entries
+    let entries: u64 = if raw_entries <= 0i64 {
+        MAX_STASH_ENTRIES
+    } else if raw_entries.to_u64() > MAX_STASH_ENTRIES_CAP {
+        MAX_STASH_ENTRIES_CAP
+    } else {
+        raw_entries.to_u64()
+    }
+    let total_bytes: u64 = if settings.stash_max_bytes <= 0i64 {
+        MAX_STASH_TOTAL_BYTES
+    } else if settings.stash_max_bytes.to_u64() > MAX_STASH_TOTAL_BYTES_CAP {
+        MAX_STASH_TOTAL_BYTES_CAP
+    } else {
+        settings.stash_max_bytes.to_u64()
+    }
+    StashPolicy {
+        enabled: settings.stash_enabled,
+        keep_backup: false,
+        max_entries: entries,
+        max_total_bytes: total_bytes,
+        max_file_bytes: MAX_TAG_FILE_BYTES,
+    }
+}
+
+pub fn no_sidecars() -> SidecarOptions {
+    SidecarOptions {
+        write_lrc: false,
+        write_txt: false,
+        write_cue: false,
+        write_nfo: false,
+        write_json: false,
+        write_cover: false,
+        write_m3u: false,
+        cover_name: "track",
+        max_text_bytes: MAX_SIDECAR_TEXT_BYTES,
+        max_cover_bytes: MAX_COVER_BYTES,
+    }
+}
+
+pub fn empty_sidecar_result() -> SidecarResult {
+    SidecarResult {
+        written: Vec.new(),
+        skipped: Vec.new(),
+        failures: Vec.new(),
+        bytes_written: 0u64,
+    }
+}
+
+pub fn sidecar_options_enabled(opts: SidecarOptions) -> bool {
+    opts.write_lrc || opts.write_txt || opts.write_cue || opts.write_nfo
+        || opts.write_json || opts.write_cover || opts.write_m3u
+}
+
+pub fn sidecar_options_from_list(items: Vec<str>, max_cover_bytes: u64) -> SidecarOptions {
+    let opts: SidecarOptions = no_sidecars()
+    if max_cover_bytes > 0u64 && max_cover_bytes <= MAX_COVER_BYTES {
+        opts.max_cover_bytes = max_cover_bytes
+    }
+    for raw in items {
+        let low: str = std.text.ascii_lower_str(raw.trim())
+        let key: str = if low.starts_with(".") { low[1u64..].clone() } else { low }
+        if key == "lrc" { opts.write_lrc = true }
+        else if key == "txt" { opts.write_txt = true }
+        else if key == "cue" { opts.write_cue = true }
+        else if key == "nfo" { opts.write_nfo = true }
+        else if key == "json" { opts.write_json = true }
+        else if key == "cover" || key == "art" || key == "jpg" || key == "png" { opts.write_cover = true }
+        else if key == "m3u" { opts.write_m3u = true }
+    }
+    opts
+}
+
+pub fn tag_file_outcome_value(out: TagFileOutcome) -> std.json.Value {
+    let o: std.json.ObjectBuilder = antra.jsonutil.obj()
+    antra.jsonutil.put_str(mut o, "path", out.tag.path)
+    antra.jsonutil.put_str(mut o, "container", out.tag.container)
+    antra.jsonutil.put_bool(mut o, "tagged", out.tag.tagged)
+    let written: buf<std.json.Value> = antra.jsonutil.arr()
+    for item in out.tag.written_fields {
+        antra.jsonutil.push_str(mut written, item)
+    }
+    antra.jsonutil.put_value(mut o, "written_fields", antra.jsonutil.list(move written))
+    let skipped: buf<std.json.Value> = antra.jsonutil.arr()
+    for item in out.tag.skipped_fields {
+        antra.jsonutil.push_str(mut skipped, item)
+    }
+    antra.jsonutil.put_value(mut o, "skipped_fields", antra.jsonutil.list(move skipped))
+    let failures: buf<std.json.Value> = antra.jsonutil.arr()
+    for item in out.tag.failures {
+        antra.jsonutil.push_str(mut failures, item)
+    }
+    antra.jsonutil.put_value(mut o, "failures", antra.jsonutil.list(move failures))
+    antra.jsonutil.put_bool(mut o, "id3v1_written", out.tag.id3v1_written)
+    antra.jsonutil.put_u64(mut o, "bytes_written", out.tag.bytes_written)
+    if out.backup_path.len() > 0u64 {
+        antra.jsonutil.put_str(mut o, "backup_path", out.backup_path)
+    } else {
+        antra.jsonutil.put_null(mut o, "backup_path")
+    }
+    antra.jsonutil.put_bool(mut o, "restored", out.restored)
+    let sc_written: buf<std.json.Value> = antra.jsonutil.arr()
+    for item in out.sidecars.written {
+        antra.jsonutil.push_str(mut sc_written, item)
+    }
+    antra.jsonutil.put_value(mut o, "sidecars_written", antra.jsonutil.list(move sc_written))
+    let sc_skipped: buf<std.json.Value> = antra.jsonutil.arr()
+    for item in out.sidecars.skipped {
+        antra.jsonutil.push_str(mut sc_skipped, item)
+    }
+    antra.jsonutil.put_value(mut o, "sidecars_skipped", antra.jsonutil.list(move sc_skipped))
+    let sc_fail: buf<std.json.Value> = antra.jsonutil.arr()
+    for item in out.sidecars.failures {
+        antra.jsonutil.push_str(mut sc_fail, item)
+    }
+    antra.jsonutil.put_value(mut o, "sidecar_failures", antra.jsonutil.list(move sc_fail))
+    antra.jsonutil.finish(move o)
 }
 
 pub fn empty_tag_data() -> TagData {
@@ -1783,20 +2005,109 @@ priv fn remove_quiet(path: str) -> bool needs { std.sys.Fs } {
     }
 }
 
-priv fn write_atomic_replace(target: str, bytes: [u8]) needs { std.sys.Fs } fails { antra.errors.AppError } {
-    let parent: str = try {
-        std.path.parent(target)?
-    } catch {
-        std.NotFound => fail antra.errors.internal_error("failed to resolve parent directory for tag write"),
+priv fn has_parent_segment(value: str) -> bool {
+    let start: u64 = if value.starts_with("/") { 1u64 } else { 0u64 }
+    let rest: str = value[start..value.len()].clone()
+    for segment in rest.split("/") {
+        if segment == ".." {
+            return true
+        }
     }
-    let seed = std.sys.Fs.temp_seed(parent)
-    let tmp: str = std.path.join(parent, ".antra-tag-${std.text.show(seed.0)}-${std.text.show(seed.1)}.tmp")
-    let fd: std.os.Fd = try {
-        std.sys.Fs.open(tmp, std.sys.OpenHow.CreateNew)?
-    } catch {
-        std.sys.IoError { .. } => fail antra.errors.internal_error("failed to create temporary tag file"),
+    false
+}
+
+priv fn is_within_root(candidate: str, root: str) -> bool {
+    if root.len() == 0u64 || candidate.len() == 0u64 { return false }
+    if !root.starts_with("/") || !candidate.starts_with("/") { return false }
+    if has_parent_segment(root) || has_parent_segment(candidate) { return false }
+    if candidate == root { return true }
+    let prefix: str = if root.ends_with("/") { root.clone() } else { "${root}/" }
+    candidate.starts_with(prefix)
+}
+
+priv fn relative_to_root(path: str, root: str) -> str {
+    let norm_root: str = if root.ends_with("/") { root[0u64..root.len() - 1u64].clone() } else { root.clone() }
+    if path == norm_root { return "" }
+    let prefix: str = "${norm_root}/"
+    if path.starts_with(prefix) {
+        return path[prefix.len()..].clone()
     }
-    let write_res: Result<(), str> = try {
+    path.clone()
+}
+
+priv fn path_leaf(path: str) -> str {
+    let last_slash: Option<u64> = .None
+    for i in 0..path.len() {
+        if path.byte(i) == 47u8 {
+            last_slash = .Some(i)
+        }
+    }
+    match last_slash {
+        .Some(idx) => path[idx + 1u64..].clone(),
+        .None => path.clone(),
+    }
+}
+
+priv fn path_stem(leaf: str) -> str {
+    let last_dot: Option<u64> = .None
+    for i in 0..leaf.len() {
+        if leaf.byte(i) == 46u8 {
+            last_dot = .Some(i)
+        }
+    }
+    match last_dot {
+        .Some(idx) => if idx > 0u64 { leaf[0u64..idx].clone() } else { leaf.clone() },
+        .None => leaf.clone(),
+    }
+}
+
+priv fn sanitize_backup_leaf(raw: str, max_len: u64) -> str {
+    let out: Vec<u8> = Vec.new()
+    let prev_dot: bool = false
+    for i in 0..raw.len() {
+        if out.len() >= max_len { break }
+        let b: u8 = raw.byte(i)
+        let ok: bool = (b >= 65u8 && b <= 90u8)
+            || (b >= 97u8 && b <= 122u8)
+            || (b >= 48u8 && b <= 57u8)
+            || b == 45u8
+            || b == 95u8
+            || b == 46u8
+        if b == 46u8 {
+            if prev_dot {
+                out.push_byte(95u8)
+                prev_dot = false
+            } else {
+                out.push_byte(46u8)
+                prev_dot = true
+            }
+        } else if ok {
+            out.push_byte(b)
+            prev_dot = false
+        } else {
+            out.push_byte(95u8)
+            prev_dot = false
+        }
+    }
+    if out.len() == 0u64 { return "file" }
+    let s: str = std.text.from_utf8_lossy(out.view_of())
+    if s == "." || s == ".." { "file" } else { s }
+}
+
+priv fn pad_u64_20(value: u64) -> str {
+    let raw: str = std.text.show(value)
+    if raw.len() >= 20u64 { return raw }
+    let out: str = ""
+    let pad: u64 = 20u64 - raw.len()
+    for _ in 0..pad {
+        out.push("0")
+    }
+    out.push(raw)
+    out
+}
+
+priv fn write_all_to_fd(fd: std.os.Fd, bytes: [u8]) -> Result<(), str> needs { std.sys.Fs } {
+    try {
         let written: u64 = 0u64
         let short_write: bool = false
         while written < bytes.len() {
@@ -1812,12 +2123,94 @@ priv fn write_atomic_replace(target: str, bytes: [u8]) needs { std.sys.Fs } fail
     } catch {
         _ => .Err { error: "io error" },
     }
+}
+
+priv fn open_temp_with_mode(tmp: str, mode: u32) -> std.os.Fd needs { std.sys.Fs } fails { antra.errors.AppError } {
+    let create_mode: u32 = if mode != 0u32 { mode & 511u32 } else { 420u32 }
+    let fd: std.os.Fd = try {
+        std.sys.Fs.open_mode_os(std.path.OsPath.from_str(tmp), std.sys.OpenHow.CreateNew, create_mode)?
+    } catch {
+        std.sys.IoError { .. } => fail antra.errors.internal_error("failed to create temporary file"),
+    }
+    if mode != 0u32 {
+        // Apply exact original mode after creation to avoid umask stripping group/other bits.
+        let _mode_ok: bool = try {
+            std.sys.set_file_mode(fd, mode & 511u32)?
+            true
+        } catch {
+            std.sys.IoError { .. } => false,
+        }
+    }
+    fd
+}
+
+priv fn check_parent_confined(root_resolved: str, target: str) -> str needs { std.sys.Fs } fails { antra.errors.AppError } {
+    if !is_within_root(target, root_resolved) {
+        fail antra.errors.unsafe_request("target path must stay inside the library root")
+    }
+    let parent: str = try {
+        std.path.parent(target)?
+    } catch {
+        std.NotFound => fail antra.errors.unsafe_request("failed to resolve parent directory"),
+    }
+    if parent.len() == 0u64 {
+        fail antra.errors.unsafe_request("target parent directory is empty")
+    }
+    let parent_lstat: std.sys.Stat = try {
+        std.sys.Fs.lstat(parent)?
+    } catch {
+        std.sys.IoError { .. } => fail antra.errors.not_found("target parent directory does not exist"),
+    }
+    if parent_lstat.kind == .Symlink {
+        fail antra.errors.unsafe_request("refusing to write through symlinked parent directory")
+    }
+    if parent_lstat.kind != .Dir {
+        fail antra.errors.bad_request("target parent is not a directory")
+    }
+    let parent_resolved: str = try {
+        std.sys.Fs.resolve(parent)?
+    } catch {
+        std.sys.IoError { .. } => fail antra.errors.unsafe_request("failed to resolve parent directory"),
+    }
+    if !is_within_root(parent_resolved, root_resolved) {
+        fail antra.errors.unsafe_request("target parent escapes the library root")
+    }
+    parent_resolved
+}
+
+priv fn write_atomic_replace_confined(
+    root_resolved: str,
+    target: str,
+    bytes: [u8],
+    mode: u32,
+) needs { std.sys.Fs } fails { antra.errors.AppError } {
+    let parent: str = check_parent_confined(root_resolved, target)?
+    let existing: Option<std.sys.FileKind> = try {
+        .Some(std.sys.Fs.lstat(target)?.kind)
+    } catch {
+        std.sys.IoError { .. } => .None,
+    }
+    match existing {
+        .Some(kind) => {
+            if kind == .Symlink {
+                fail antra.errors.unsafe_request("refusing to overwrite symlink")
+            }
+            if kind != .File {
+                fail antra.errors.bad_request("destination path must not be a directory or special file")
+            }
+        },
+        .None => (),
+    }
+    let seed = std.sys.Fs.temp_seed(parent)
+    let tmp: str = std.path.join(parent, ".antra-tag-${std.text.show(seed.0)}-${std.text.show(seed.1)}.tmp")
+    let fd: std.os.Fd = open_temp_with_mode(tmp, mode)?
+    let write_res: Result<(), str> = write_all_to_fd(fd, bytes)
     std.sys.Fs.close_quiet(move fd)
     match write_res {
         .Ok { .. } => (),
         .Err { .. } => {
             let _removed: bool = remove_quiet(tmp)
-            fail antra.errors.internal_error("failed to write temporary tag file")
+            fail antra.errors.internal_error("failed to write temporary file")
         },
     }
     let rename_res: Result<(), std.sys.IoError> = try {
@@ -1830,17 +2223,1019 @@ priv fn write_atomic_replace(target: str, bytes: [u8]) needs { std.sys.Fs } fail
         .Ok { .. } => (),
         .Err { .. } => {
             let _removed: bool = remove_quiet(tmp)
-            fail antra.errors.internal_error("failed to replace tagged file atomically")
+            fail antra.errors.internal_error("failed to replace file atomically")
         },
     }
 }
 
-pub fn tag_file(
+// ── Overwrite Recovery Stash ────────────────────────────────────────────────
+
+priv fn is_stash_backup_name(name: str) -> bool {
+    if !name.starts_with("bak-") || !name.ends_with(".bak") { return false }
+    if name.len() < 12u64 || name.len() > 160u64 { return false }
+    if name.contains("..") { return false }
+    for i in 0..name.len() {
+        let b: u8 = name.byte(i)
+        let ok: bool = (b >= 65u8 && b <= 90u8)
+            || (b >= 97u8 && b <= 122u8)
+            || (b >= 48u8 && b <= 57u8)
+            || b == 45u8
+            || b == 95u8
+            || b == 46u8
+        if !ok { return false }
+    }
+    true
+}
+
+priv fn verify_existing_stash_dir(root_resolved: str) -> Option<str> needs { std.sys.Fs } fails { antra.errors.AppError } {
+    if root_resolved.len() == 0u64 || !root_resolved.starts_with("/") || has_parent_segment(root_resolved) {
+        fail antra.errors.unsafe_request("library root must be an absolute confined path")
+    }
+    let stash_dir: str = std.path.join(root_resolved, STASH_DIR_NAME)
+    let existing: Option<std.sys.FileKind> = try {
+        .Some(std.sys.Fs.lstat(stash_dir)?.kind)
+    } catch {
+        std.sys.IoError { .. } => .None,
+    }
+    match existing {
+        .None => return .None,
+        .Some(kind) => {
+            if kind == .Symlink {
+                fail antra.errors.unsafe_request("refusing to use symlinked recovery stash directory")
+            }
+            if kind != .Dir {
+                fail antra.errors.unsafe_request("recovery stash path is not a directory")
+            }
+        },
+    }
+    let resolved: str = try {
+        std.sys.Fs.resolve(stash_dir)?
+    } catch {
+        std.sys.IoError { .. } => fail antra.errors.unsafe_request("failed to resolve recovery stash directory"),
+    }
+    if !is_within_root(resolved, root_resolved) || resolved == root_resolved {
+        fail antra.errors.unsafe_request("recovery stash directory must stay inside library root")
+    }
+    .Some(resolved)
+}
+
+priv fn ensure_stash_dir(root_resolved: str) -> str needs { std.sys.Fs } fails { antra.errors.AppError } {
+    match verify_existing_stash_dir(root_resolved)? {
+        .Some(resolved) => return resolved,
+        .None => (),
+    }
+    let stash_dir: str = std.path.join(root_resolved, STASH_DIR_NAME)
+    try {
+        std.sys.Fs.create_dir_mode(stash_dir, 448u32)?
+    } catch {
+        std.sys.IoError { .. } => fail antra.errors.internal_error("failed to create recovery stash directory"),
+    }
+    match verify_existing_stash_dir(root_resolved)? {
+        .Some(resolved) => resolved,
+        .None => fail antra.errors.internal_error("failed to verify created recovery stash directory"),
+    }
+}
+
+priv struct StashFileRecord {
+    name: str
+    path: str
+    size: u64
+}
+
+priv fn list_stash_records(stash_dir: str) -> Vec<StashFileRecord> needs { std.sys.Fs } fails { antra.errors.AppError } {
+    let entries: Vec<std.sys.DirEntry> = try {
+        std.sys.Fs.list(stash_dir)?
+    } catch {
+        std.sys.IoError { .. } => fail antra.errors.internal_error("failed to list recovery stash directory"),
+    }
+    let out: Vec<StashFileRecord> = Vec.new()
+    for entry in entries {
+        if !is_stash_backup_name(entry.name) { continue }
+        let full: str = std.path.join(stash_dir, entry.name)
+        let st_opt: Option<std.sys.Stat> = try {
+            .Some(std.sys.Fs.lstat(full)?)
+        } catch {
+            std.sys.IoError { .. } => .None,
+        }
+        match st_opt {
+            .Some(st) => {
+                if st.kind == .File {
+                    out.push(StashFileRecord { name: entry.name.clone(), path: full, size: st.len })
+                }
+            },
+            .None => (),
+        }
+    }
+    // Simple deterministic ascending sort by filename (oldest timestamp prefix first).
+    let i: u64 = 0u64
+    while i < out.len() {
+        let min_idx: u64 = i
+        let j: u64 = i + 1u64
+        while j < out.len() {
+            if out[j].name < out[min_idx].name {
+                min_idx = j
+            }
+            j += 1u64
+        }
+        if min_idx != i {
+            let tmp_name: str = out[i].name.clone()
+            let tmp_path: str = out[i].path.clone()
+            let tmp_size: u64 = out[i].size
+            out[i] = StashFileRecord { name: out[min_idx].name.clone(), path: out[min_idx].path.clone(), size: out[min_idx].size }
+            out[min_idx] = StashFileRecord { name: tmp_name, path: tmp_path, size: tmp_size }
+        }
+        i += 1u64
+    }
+    out
+}
+
+priv fn prune_stash_internal(
+    stash_dir: str,
+    policy: StashPolicy,
+    reserve_slots: u64,
+    reserve_bytes: u64,
+) -> StashCleanupResult needs { std.sys.Fs } fails { antra.errors.AppError } {
+    let records: Vec<StashFileRecord> = list_stash_records(stash_dir)?
+    let remaining_count: u64 = records.len()
+    let remaining_bytes: u64 = 0u64
+    for rec in records.clone() {
+        if 18446744073709551615u64 - remaining_bytes < rec.size {
+            remaining_bytes = 18446744073709551615u64
+        } else {
+            remaining_bytes += rec.size
+        }
+    }
+    let max_entries: u64 = if policy.max_entries == 0u64 {
+        1u64
+    } else if policy.max_entries > MAX_STASH_ENTRIES_CAP {
+        MAX_STASH_ENTRIES_CAP
+    } else {
+        policy.max_entries
+    }
+    let max_total_bytes: u64 = if policy.max_total_bytes == 0u64 {
+        MAX_STASH_TOTAL_BYTES
+    } else if policy.max_total_bytes > MAX_STASH_TOTAL_BYTES_CAP {
+        MAX_STASH_TOTAL_BYTES_CAP
+    } else {
+        policy.max_total_bytes
+    }
+    let allowed_count: u64 = if reserve_slots >= max_entries { 0u64 } else { max_entries - reserve_slots }
+    let allowed_bytes: u64 = if reserve_bytes >= max_total_bytes { 0u64 } else { max_total_bytes - reserve_bytes }
+    let removed_count: u64 = 0u64
+    let freed_bytes: u64 = 0u64
+    let idx: u64 = 0u64
+    while idx < records.len() && (remaining_count > allowed_count || remaining_bytes > allowed_bytes) {
+        let rec: StashFileRecord = records[idx].clone()
+        if remove_quiet(rec.path) {
+            removed_count += 1u64
+            if 18446744073709551615u64 - freed_bytes < rec.size {
+                freed_bytes = 18446744073709551615u64
+            } else {
+                freed_bytes += rec.size
+            }
+            if remaining_count > 0u64 { remaining_count -= 1u64 }
+            if remaining_bytes >= rec.size { remaining_bytes -= rec.size } else { remaining_bytes = 0u64 }
+        }
+        idx += 1u64
+    }
+    StashCleanupResult { removed_count, freed_bytes, remaining_count, remaining_bytes }
+}
+
+pub fn cleanup_stash(root_resolved: str, policy: StashPolicy) -> StashCleanupResult needs { std.sys.Fs } fails { antra.errors.AppError } {
+    match verify_existing_stash_dir(root_resolved)? {
+        .None => StashCleanupResult { removed_count: 0u64, freed_bytes: 0u64, remaining_count: 0u64, remaining_bytes: 0u64 },
+        .Some(resolved) => prune_stash_internal(resolved, policy, 0u64, 0u64)?,
+    }
+}
+
+pub fn create_stash_backup(
+    root_resolved: str,
+    target_path: str,
+    original: [u8],
+    mode: u32,
+    now_ns: u64,
+    policy: StashPolicy,
+) -> StashBackup needs { std.sys.Fs } fails { antra.errors.AppError } {
+    if !is_within_root(target_path, root_resolved) {
+        fail antra.errors.unsafe_request("backup target must stay inside library root")
+    }
+    let eff_total_cap: u64 = if policy.max_total_bytes == 0u64 {
+        MAX_STASH_TOTAL_BYTES
+    } else if policy.max_total_bytes > MAX_STASH_TOTAL_BYTES_CAP {
+        MAX_STASH_TOTAL_BYTES_CAP
+    } else {
+        policy.max_total_bytes
+    }
+    if original.len() > policy.max_file_bytes || original.len() > eff_total_cap {
+        fail antra.errors.bad_request("file exceeds recovery stash size limit")
+    }
+    let stash_dir: str = ensure_stash_dir(root_resolved)?
+    let cleaned: StashCleanupResult = prune_stash_internal(stash_dir, policy, 1u64, original.len())?
+    let max_entries: u64 = if policy.max_entries == 0u64 { 1u64 } else { policy.max_entries }
+    if cleaned.remaining_count >= max_entries {
+        fail antra.errors.internal_error("recovery stash entry limit reached")
+    }
+    if cleaned.remaining_bytes > eff_total_cap || eff_total_cap - cleaned.remaining_bytes < original.len() {
+        fail antra.errors.internal_error("recovery stash byte limit reached")
+    }
+    let seed = std.sys.Fs.temp_seed(stash_dir)
+    let leaf: str = sanitize_backup_leaf(path_leaf(target_path), 48u64)
+    let name: str = "bak-${pad_u64_20(now_ns)}-${std.text.show(seed.0)}-${std.text.show(seed.1)}-${leaf}.bak"
+    let backup_path: str = std.path.join(stash_dir, name)
+    if !is_within_root(backup_path, stash_dir) {
+        fail antra.errors.unsafe_request("backup path escaped recovery stash directory")
+    }
+    let fd: std.os.Fd = open_temp_with_mode(backup_path, 384u32)?
+    let wrote: Result<(), str> = write_all_to_fd(fd, original)
+    std.sys.Fs.close_quiet(move fd)
+    match wrote {
+        .Ok { .. } => StashBackup {
+            backup_path,
+            original_path: target_path.clone(),
+            size_bytes: original.len(),
+            mode,
+        },
+        .Err { .. } => {
+            let _removed: bool = remove_quiet(backup_path)
+            fail antra.errors.internal_error("failed to write recovery stash backup")
+        },
+    }
+}
+
+pub fn restore_stash_backup(root_resolved: str, backup: StashBackup) -> bool needs { std.sys.Fs } {
+    let stash_dir: str = match try {
+        verify_existing_stash_dir(root_resolved)?
+    } catch {
+        antra.errors.AppError { .. } => return false,
+    } {
+        .Some(d) => d,
+        .None => return false,
+    }
+    if !is_within_root(backup.backup_path, stash_dir) || !is_within_root(backup.original_path, root_resolved) {
+        return false
+    }
+    let bytes_res: Result<Vec<u8>, antra.errors.AppError> = try {
+        .Ok { value: read_regular_bounded(backup.backup_path, MAX_TAG_FILE_BYTES)? }
+    } catch {
+        error => .Err { error },
+    }
+    let bytes: Vec<u8> = match bytes_res {
+        .Ok { value } => value,
+        .Err { .. } => return false,
+    }
+    let restored: Result<(), antra.errors.AppError> = try {
+        write_atomic_replace_confined(root_resolved, backup.original_path, bytes.view_of(), backup.mode)?
+        .Ok(())
+    } catch {
+        error => .Err { error },
+    }
+    restored is .Ok
+}
+
+pub fn remove_stash_backup(root_resolved: str, backup: StashBackup) -> bool needs { std.sys.Fs } {
+    let stash_dir: str = match try {
+        verify_existing_stash_dir(root_resolved)?
+    } catch {
+        antra.errors.AppError { .. } => return false,
+    } {
+        .Some(d) => d,
+        .None => return false,
+    }
+    if !is_within_root(backup.backup_path, stash_dir) {
+        return false
+    }
+    let kind_opt: Option<std.sys.FileKind> = try {
+        .Some(std.sys.Fs.lstat(backup.backup_path)?.kind)
+    } catch {
+        std.sys.IoError { .. } => .None,
+    }
+    match kind_opt {
+        .Some(kind) => if kind == .File { remove_quiet(backup.backup_path) } else { false },
+        .None => false,
+    }
+}
+
+// ── Sidecar Generation ──────────────────────────────────────────────────────
+
+priv fn normalize_lyric_text(raw: str) -> str {
+    let out: Vec<u8> = Vec.new()
+    let i: u64 = 0u64
+    while i < raw.len() {
+        let b: u8 = raw.byte(i)
+        if b == 13u8 {
+            if i + 1u64 < raw.len() && raw.byte(i + 1u64) == 10u8 {
+                i += 1u64
+            }
+            out.push_byte(10u8)
+        } else if b == 10u8 || (b >= 32u8 && b != 127u8) {
+            out.push_byte(b)
+        }
+        i += 1u64
+    }
+    let text: str = std.text.from_utf8_lossy(out.view_of()).trim().clone()
+    if text.len() == 0u64 { "" } else { "${text}\n" }
+}
+
+priv fn sanitize_single_line(raw: str) -> str {
+    let out: Vec<u8> = Vec.new()
+    for i in 0..raw.len() {
+        let b: u8 = raw.byte(i)
+        if b == 13u8 || b == 10u8 || b == 9u8 {
+            out.push_byte(32u8)
+        } else if b >= 32u8 && b != 127u8 {
+            out.push_byte(b)
+        }
+    }
+    std.text.from_utf8_lossy(out.view_of()).trim().clone()
+}
+
+priv fn cue_token(raw: str) -> str {
+    let out: Vec<u8> = Vec.new()
+    for i in 0..raw.len() {
+        let b: u8 = raw.byte(i)
+        if b > 32u8 && b != 127u8 && b != 34u8 {
+            out.push_byte(b)
+        }
+    }
+    std.text.from_utf8_lossy(out.view_of())
+}
+
+priv fn cue_quoted(raw: str) -> str {
+    let out: Vec<u8> = Vec.new()
+    for i in 0..raw.len() {
+        let b: u8 = raw.byte(i)
+        if b == 34u8 {
+            out.push_byte(39u8)
+        } else if b == 13u8 || b == 10u8 || b == 9u8 {
+            out.push_byte(32u8)
+        } else if b >= 32u8 && b != 127u8 {
+            out.push_byte(b)
+        }
+    }
+    std.text.from_utf8_lossy(out.view_of()).trim().clone()
+}
+
+priv fn xml_escape(raw: str) -> str {
+    let out: Vec<u8> = Vec.new()
+    for i in 0..raw.len() {
+        let b: u8 = raw.byte(i)
+        if b == 38u8 {
+            out.push_byte(38u8); out.push_byte(97u8); out.push_byte(109u8); out.push_byte(112u8); out.push_byte(59u8)
+        } else if b == 60u8 {
+            out.push_byte(38u8); out.push_byte(108u8); out.push_byte(116u8); out.push_byte(59u8)
+        } else if b == 62u8 {
+            out.push_byte(38u8); out.push_byte(103u8); out.push_byte(116u8); out.push_byte(59u8)
+        } else if b == 34u8 {
+            out.push_byte(38u8); out.push_byte(113u8); out.push_byte(117u8); out.push_byte(111u8); out.push_byte(116u8); out.push_byte(59u8)
+        } else if b == 39u8 {
+            out.push_byte(38u8); out.push_byte(97u8); out.push_byte(112u8); out.push_byte(111u8); out.push_byte(115u8); out.push_byte(59u8)
+        } else if b == 9u8 || b == 10u8 || b == 13u8 || (b >= 32u8 && b != 127u8) {
+            out.push_byte(b)
+        }
+    }
+    std.text.from_utf8_lossy(out.view_of())
+}
+
+priv fn push_nfo_tag(mut out: str, name: str, value: str) {
+    let clean: str = sanitize_single_line(value)
+    if clean.len() == 0u64 { return }
+    out.push("  <${name}>${xml_escape(clean)}</${name}>\n")
+}
+
+priv fn safe_leaf_only(raw: str) -> str {
+    let leaf: str = path_leaf(raw)
+    let out: Vec<u8> = Vec.new()
+    for i in 0..leaf.len() {
+        let b: u8 = leaf.byte(i)
+        if b == 47u8 || b == 92u8 || b < 32u8 || b == 127u8 {
+            continue
+        }
+        out.push_byte(b)
+    }
+    let clean: str = std.text.from_utf8_lossy(out.view_of()).trim().clone()
+    if clean.len() == 0u64 || clean == "." || clean == ".." { "track" } else { clean }
+}
+
+pub fn render_lrc_sidecar(data: TagData) -> str {
+    normalize_lyric_text(data.lyrics_synced)
+}
+
+pub fn render_txt_sidecar(data: TagData) -> str {
+    normalize_lyric_text(data.lyrics_plain)
+}
+
+pub fn render_cue_sidecar(data: TagData, audio_leaf: str, opts: TagOptions) -> str {
+    let prep: PreparedTags = prepare_tags(data, opts)
+    let leaf: str = cue_quoted(safe_leaf_only(audio_leaf))
+    let low_leaf: str = std.text.ascii_lower_str(leaf)
+    let file_type: str = if low_leaf.ends_with(".mp3") {
+        "MP3"
+    } else if low_leaf.ends_with(".flac") {
+        "WAVE"
+    } else {
+        "BINARY"
+    }
+    let out: str = ""
+    if prep.genre.len() > 0u64 {
+        out.push("REM GENRE \"${cue_quoted(prep.genre)}\"\n")
+    }
+    if prep.year.len() > 0u64 {
+        let yr: str = cue_token(prep.year)
+        if yr.len() > 0u64 { out.push("REM DATE ${yr}\n") }
+    }
+    if prep.provenance.len() > 0u64 {
+        out.push("REM COMMENT \"${cue_quoted(prep.provenance)}\"\n")
+    }
+    let album_perf: str = if prep.album_artist.len() > 0u64 { prep.album_artist } else { prep.artist_str }
+    if album_perf.len() > 0u64 {
+        out.push("PERFORMER \"${cue_quoted(album_perf)}\"\n")
+    }
+    let album_title: str = if prep.album.len() > 0u64 { prep.album } else { prep.title }
+    if album_title.len() > 0u64 {
+        out.push("TITLE \"${cue_quoted(album_title)}\"\n")
+    }
+    let trk_num: i64 = if prep.track_num > 0i64 && prep.track_num <= 99i64 { prep.track_num } else { 1i64 }
+    let trk_str: str = if trk_num < 10i64 { "0${std.text.show(trk_num)}" } else { std.text.show(trk_num) }
+    out.push("FILE \"${leaf}\" ${file_type}\n")
+    out.push("  TRACK ${trk_str} AUDIO\n")
+    if prep.title.len() > 0u64 {
+        out.push("    TITLE \"${cue_quoted(prep.title)}\"\n")
+    }
+    if prep.artist_str.len() > 0u64 {
+        out.push("    PERFORMER \"${cue_quoted(prep.artist_str)}\"\n")
+    }
+    if prep.isrc.len() > 0u64 {
+        let isrc_tok: str = cue_token(prep.isrc)
+        if isrc_tok.len() > 0u64 { out.push("    ISRC ${isrc_tok}\n") }
+    }
+    out.push("    INDEX 01 00:00:00\n")
+    out
+}
+
+pub fn render_nfo_sidecar(data: TagData, opts: TagOptions) -> str {
+    let prep: PreparedTags = prepare_tags(data, opts)
+    let out: str = "<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n<musictrack>\n"
+    push_nfo_tag(mut out, "title", prep.title)
+    push_nfo_tag(mut out, "artist", prep.artist_str)
+    push_nfo_tag(mut out, "album", prep.album)
+    push_nfo_tag(mut out, "albumartist", prep.album_artist)
+    push_nfo_tag(mut out, "track", prep.track_str)
+    push_nfo_tag(mut out, "disc", prep.disc_str)
+    push_nfo_tag(mut out, "date", prep.date)
+    push_nfo_tag(mut out, "genre", prep.genre)
+    push_nfo_tag(mut out, "composer", prep.composer)
+    push_nfo_tag(mut out, "label", prep.label)
+    push_nfo_tag(mut out, "isrc", prep.isrc)
+    push_nfo_tag(mut out, "barcode", prep.barcode)
+    push_nfo_tag(mut out, "iswc", prep.iswc)
+    push_nfo_tag(mut out, "source", data.source)
+    push_nfo_tag(mut out, "provenance", prep.provenance)
+    out.push("</musictrack>\n")
+    out
+}
+
+pub fn render_json_sidecar(data: TagData, audio_leaf: str, opts: TagOptions) -> str {
+    let prep: PreparedTags = prepare_tags(data, opts)
+    let o: std.json.ObjectBuilder = antra.jsonutil.obj()
+    antra.jsonutil.put_str(mut o, "filename", safe_leaf_only(audio_leaf))
+    antra.jsonutil.put_str(mut o, "title", prep.title)
+    let artists: buf<std.json.Value> = antra.jsonutil.arr()
+    for a in dedupe_artist_list(data.artists, opts.dedupe_artists) {
+        antra.jsonutil.push_str(mut artists, a)
+    }
+    antra.jsonutil.put_value(mut o, "artists", antra.jsonutil.list(move artists))
+    antra.jsonutil.put_str(mut o, "artist", prep.artist_str)
+    antra.jsonutil.put_str(mut o, "album", prep.album)
+    antra.jsonutil.put_str(mut o, "album_artist", prep.album_artist)
+    if prep.track_num > 0i64 { antra.jsonutil.put_i64(mut o, "track_number", prep.track_num) } else { antra.jsonutil.put_null(mut o, "track_number") }
+    if prep.track_total > 0i64 { antra.jsonutil.put_i64(mut o, "track_total", prep.track_total) } else { antra.jsonutil.put_null(mut o, "track_total") }
+    if prep.disc_num > 0i64 { antra.jsonutil.put_i64(mut o, "disc_number", prep.disc_num) } else { antra.jsonutil.put_null(mut o, "disc_number") }
+    if prep.disc_total > 0i64 { antra.jsonutil.put_i64(mut o, "disc_total", prep.disc_total) } else { antra.jsonutil.put_null(mut o, "disc_total") }
+    antra.jsonutil.put_str(mut o, "date", prep.date)
+    antra.jsonutil.put_str(mut o, "genre", prep.genre)
+    antra.jsonutil.put_str(mut o, "composer", prep.composer)
+    antra.jsonutil.put_str(mut o, "label", prep.label)
+    antra.jsonutil.put_str(mut o, "isrc", prep.isrc)
+    antra.jsonutil.put_str(mut o, "barcode", prep.barcode)
+    antra.jsonutil.put_str(mut o, "iswc", prep.iswc)
+    antra.jsonutil.put_str(mut o, "source", data.source.trim().clone())
+    antra.jsonutil.put_bool(mut o, "has_lyrics", prep.lyrics_plain.len() > 0u64)
+    antra.jsonutil.put_bool(mut o, "has_synced_lyrics", prep.lyrics_synced.len() > 0u64)
+    antra.jsonutil.put_bool(mut o, "has_cover", prep.cover_bytes.len() > 0u64)
+    antra.jsonutil.put_str(mut o, "provenance", prep.provenance)
+    "${antra.jsonutil.encode(antra.jsonutil.finish(move o))}\n"
+}
+
+pub fn render_m3u_sidecar(data: TagData, audio_leaf: str, opts: TagOptions, duration_ms: Option<i64>) -> str {
+    let prep: PreparedTags = prepare_tags(data, opts)
+    let dur_s: i64 = match duration_ms {
+        .Some(ms) => if ms > 0i64 { ms / 1000i64 } else { -1i64 },
+        .None => -1i64,
+    }
+    let artist: str = sanitize_single_line(prep.artist_str)
+    let title: str = sanitize_single_line(prep.title)
+    let leaf: str = safe_leaf_only(audio_leaf)
+    let display: str = if artist.len() > 0u64 && title.len() > 0u64 {
+        "${artist} - ${title}"
+    } else if title.len() > 0u64 {
+        title
+    } else {
+        path_stem(leaf)
+    }
+    "#EXTM3U\n#EXTINF:${std.text.show(dur_s)},${display}\n${leaf}\n"
+}
+
+priv fn write_one_sidecar(
+    root_resolved: str,
+    target: str,
+    label: str,
+    bytes: [u8],
+    max_bytes: u64,
+    mut res: SidecarResult,
+) needs { std.sys.Fs } {
+    if bytes.len() == 0u64 {
+        res.skipped.push(label.clone())
+        return ()
+    }
+    if bytes.len() > max_bytes {
+        res.failures.push("${label} sidecar exceeds max byte limit")
+        return ()
+    }
+    let write_res: Result<(), antra.errors.AppError> = try {
+        write_atomic_replace_confined(root_resolved, target, bytes, 420u32)?
+        .Ok(())
+    } catch {
+        error => .Err { error },
+    }
+    match write_res {
+        .Ok { .. } => {
+            res.written.push(relative_to_root(target, root_resolved))
+            res.bytes_written += bytes.len()
+        },
+        .Err { error } => {
+            res.failures.push("${label}: ${error.message}")
+        },
+    }
+}
+
+pub fn write_sidecars(
+    root_resolved: str,
+    audio_path: str,
+    tag_data: TagData,
+    opts: TagOptions,
+    sidecar_opts: SidecarOptions,
+    duration_ms: Option<i64>,
+) -> SidecarResult needs { std.sys.Fs } fails { antra.errors.AppError } {
+    let res: SidecarResult = empty_sidecar_result()
+    if !sidecar_options_enabled(sidecar_opts) {
+        return res
+    }
+    let parent: str = check_parent_confined(root_resolved, audio_path)?
+    let leaf: str = safe_leaf_only(audio_path)
+    let stem: str = path_stem(leaf)
+    let text_cap: u64 = if sidecar_opts.max_text_bytes > 0u64 && sidecar_opts.max_text_bytes <= MAX_SIDECAR_TEXT_BYTES {
+        sidecar_opts.max_text_bytes
+    } else {
+        MAX_SIDECAR_TEXT_BYTES
+    }
+    let cover_cap: u64 = if sidecar_opts.max_cover_bytes > 0u64 && sidecar_opts.max_cover_bytes <= MAX_COVER_BYTES {
+        sidecar_opts.max_cover_bytes
+    } else {
+        MAX_COVER_BYTES
+    }
+
+    if sidecar_opts.write_lrc {
+        let body: str = render_lrc_sidecar(tag_data)
+        let bytes: Vec<u8> = std.bytes.of_str(body)
+        write_one_sidecar(root_resolved, std.path.join(parent, "${stem}.lrc"), "lrc", bytes.view_of(), text_cap, mut res)
+    }
+    if sidecar_opts.write_txt {
+        let body: str = render_txt_sidecar(tag_data)
+        let bytes: Vec<u8> = std.bytes.of_str(body)
+        write_one_sidecar(root_resolved, std.path.join(parent, "${stem}.txt"), "txt", bytes.view_of(), text_cap, mut res)
+    }
+    if sidecar_opts.write_cue {
+        let body: str = render_cue_sidecar(tag_data, leaf, opts)
+        let bytes: Vec<u8> = std.bytes.of_str(body)
+        write_one_sidecar(root_resolved, std.path.join(parent, "${stem}.cue"), "cue", bytes.view_of(), text_cap, mut res)
+    }
+    if sidecar_opts.write_nfo {
+        let body: str = render_nfo_sidecar(tag_data, opts)
+        let bytes: Vec<u8> = std.bytes.of_str(body)
+        write_one_sidecar(root_resolved, std.path.join(parent, "${stem}.nfo"), "nfo", bytes.view_of(), text_cap, mut res)
+    }
+    if sidecar_opts.write_json {
+        let body: str = render_json_sidecar(tag_data, leaf, opts)
+        let bytes: Vec<u8> = std.bytes.of_str(body)
+        write_one_sidecar(root_resolved, std.path.join(parent, "${stem}.json"), "json", bytes.view_of(), text_cap, mut res)
+    }
+    if sidecar_opts.write_cover {
+        if tag_data.cover_bytes.len() == 0u64 {
+            res.skipped.push("cover")
+        } else {
+            match sniff_cover_mime(tag_data.cover_bytes.view_of(), tag_data.cover_mime) {
+                .Some(mime) => {
+                    let ext: str = if mime == "image/png" { ".png" } else { ".jpg" }
+                    let cname: str = if std.text.ascii_lower_str(sidecar_opts.cover_name.trim()) == "cover" {
+                        "cover${ext}"
+                    } else {
+                        "${stem}${ext}"
+                    }
+                    write_one_sidecar(root_resolved, std.path.join(parent, cname), "cover", tag_data.cover_bytes.view_of(), cover_cap, mut res)
+                },
+                .None => {
+                    res.failures.push("cover: unsupported cover image format; expected JPEG or PNG")
+                },
+            }
+        }
+    }
+    if sidecar_opts.write_m3u {
+        let body: str = render_m3u_sidecar(tag_data, leaf, opts, duration_ms)
+        let bytes: Vec<u8> = std.bytes.of_str(body)
+        write_one_sidecar(root_resolved, std.path.join(parent, "${stem}.m3u"), "m3u", bytes.view_of(), text_cap, mut res)
+    }
+    res
+}
+
+// ── Safe Post-Download Hook (no shell, allowlisted tokens, explicit timeout) ──
+
+priv fn clamp_hook_timeout(raw: i64) -> i64 {
+    if raw <= 0i64 {
+        DEFAULT_HOOK_TIMEOUT_SECONDS
+    } else if raw > MAX_HOOK_TIMEOUT_SECONDS {
+        MAX_HOOK_TIMEOUT_SECONDS
+    } else {
+        raw
+    }
+}
+
+priv fn is_shell_meta(b: u8) -> bool {
+    b == 59u8 || b == 124u8 || b == 38u8 || b == 36u8 || b == 96u8
+        || b == 60u8 || b == 62u8 || b == 92u8
+}
+
+pub fn validate_hook_program(raw: str) -> Result<str, str> {
+    let prog: str = raw.trim().clone()
+    if prog.len() == 0u64 {
+        return .Err { error: "hook executable must not be empty" }
+    }
+    if prog.len() > MAX_HOOK_EXEC_BYTES {
+        return .Err { error: "hook executable path exceeds limit" }
+    }
+    if prog.starts_with("-") {
+        return .Err { error: "hook executable must not start with '-'" }
+    }
+    if has_parent_segment(prog) {
+        return .Err { error: "hook executable must not contain '..' segments" }
+    }
+    if !prog.starts_with("/") && prog.contains("/") {
+        return .Err { error: "hook executable must be an absolute path or bare command name" }
+    }
+    for i in 0..prog.len() {
+        let b: u8 = prog.byte(i)
+        if b <= 32u8 || b == 127u8 || is_shell_meta(b) || b == 34u8 || b == 39u8 {
+            return .Err { error: "hook executable contains disallowed character" }
+        }
+    }
+    .Ok { value: prog }
+}
+
+pub fn parse_hook_args(raw: str) -> Result<Vec<str>, str> {
+    let trimmed: str = raw.trim().clone()
+    let out: Vec<str> = Vec.new()
+    if trimmed.len() == 0u64 {
+        return .Ok { value: out }
+    }
+    if trimmed.starts_with("[") {
+        let parsed: std.json.Value = try {
+            std.json.Value.parse(trimmed)?
+        } catch {
+            _ => return .Err { error: "hook args JSON must be a valid array of strings" },
+        }
+        match parsed {
+            .List { items } => {
+                if std.buf.len(items) > MAX_HOOK_ARGS {
+                    return .Err { error: "hook args exceed maximum count" }
+                }
+                for i in 0..std.buf.len(items) {
+                    match items[i].as_str() {
+                        .Some(s) => {
+                            if s.len() > MAX_HOOK_ARG_BYTES {
+                                return .Err { error: "hook argument exceeds maximum length" }
+                            }
+                            out.push(s.clone())
+                        },
+                        .None => return .Err { error: "hook args JSON entries must be strings" },
+                    }
+                }
+            },
+            _ => return .Err { error: "hook args JSON must be an array of strings" },
+        }
+        return .Ok { value: out }
+    }
+    for i in 0..trimmed.len() {
+        let b: u8 = trimmed.byte(i)
+        if b < 32u8 && b != 9u8 {
+            return .Err { error: "hook args contain control characters" }
+        }
+        if b == 127u8 || is_shell_meta(b) || b == 34u8 || b == 39u8 {
+            return .Err { error: "hook args contain disallowed shell syntax; use a JSON array for literal arguments" }
+        }
+    }
+    let cur: Vec<u8> = Vec.new()
+    for i in 0..trimmed.len() {
+        let b: u8 = trimmed.byte(i)
+        if b == 32u8 || b == 9u8 {
+            if cur.len() > 0u64 {
+                if cur.len() > MAX_HOOK_ARG_BYTES {
+                    return .Err { error: "hook argument exceeds maximum length" }
+                }
+                out.push(std.text.from_utf8_lossy(cur.view_of()))
+                cur = Vec.new()
+            }
+        } else {
+            cur.push_byte(b)
+        }
+    }
+    if cur.len() > 0u64 {
+        if cur.len() > MAX_HOOK_ARG_BYTES {
+            return .Err { error: "hook argument exceeds maximum length" }
+        }
+        out.push(std.text.from_utf8_lossy(cur.view_of()))
+    }
+    if out.len() > MAX_HOOK_ARGS {
+        return .Err { error: "hook args exceed maximum count" }
+    }
+    .Ok { value: out }
+}
+
+priv fn hook_token_value(token: str, move ctx: HookContext) -> Option<str> {
+    if token == "path" { .Some(ctx.path) }
+    else if token == "filename" { .Some(ctx.filename) }
+    else if token == "title" { .Some(ctx.title) }
+    else if token == "artist" { .Some(ctx.artist) }
+    else if token == "album" { .Some(ctx.album) }
+    else if token == "source" { .Some(ctx.source) }
+    else if token == "format" { .Some(ctx.format) }
+    else if token == "container" { .Some(ctx.container) }
+    else if token == "isrc" { .Some(ctx.isrc) }
+    else if token == "date" { .Some(ctx.date) }
+    else if token == "library_root" { .Some(ctx.library_root) }
+    else { .None }
+}
+
+priv fn sanitize_hook_value(raw: str) -> str {
+    let out: Vec<u8> = Vec.new()
+    for i in 0..raw.len() {
+        let b: u8 = raw.byte(i)
+        if b == 13u8 || b == 10u8 {
+            out.push_byte(32u8)
+        } else if b >= 32u8 && b != 127u8 {
+            out.push_byte(b)
+        }
+    }
+    std.text.from_utf8_lossy(out.view_of())
+}
+
+pub fn expand_hook_arg(template: str, ctx: HookContext) -> Result<str, str> {
+    for i in 0..template.len() {
+        let b: u8 = template.byte(i)
+        if b < 32u8 || b == 127u8 {
+            return .Err { error: "hook argument contains control characters" }
+        }
+    }
+    let out: Vec<u8> = Vec.new()
+    let i: u64 = 0u64
+    while i < template.len() {
+        let b: u8 = template.byte(i)
+        if b == 125u8 {
+            return .Err { error: "unexpected '}' in hook argument" }
+        }
+        if b == 123u8 {
+            let close: Option<u64> = .None
+            let j: u64 = i + 1u64
+            while j < template.len() {
+                let cj: u8 = template.byte(j)
+                if cj == 123u8 {
+                    return .Err { error: "nested '{' in hook placeholder" }
+                }
+                if cj == 125u8 {
+                    close = .Some(j)
+                    break
+                }
+                j += 1u64
+            }
+            let end_idx: u64 = match close {
+                .Some(v) => v,
+                .None => return .Err { error: "unclosed placeholder in hook argument" },
+            }
+            let token: str = template[i + 1u64..end_idx].clone()
+            if token.len() == 0u64 {
+                return .Err { error: "empty placeholder in hook argument" }
+            }
+            match hook_token_value(token, move ctx.clone()) {
+                .Some(val) => {
+                    let clean: str = sanitize_hook_value(val)
+                    if clean.len() > MAX_HOOK_ARG_BYTES - out.len() {
+                        return .Err { error: "expanded hook argument exceeds maximum length" }
+                    }
+                    for k in 0..clean.len() {
+                        out.push_byte(clean.byte(k))
+                    }
+                },
+                .None => return .Err { error: "disallowed hook placeholder '{${token}}'" },
+            }
+            i = end_idx + 1u64
+        } else {
+            out.push_byte(b)
+            if out.len() > MAX_HOOK_ARG_BYTES {
+                return .Err { error: "expanded hook argument exceeds maximum length" }
+            }
+            i += 1u64
+        }
+    }
+    .Ok { value: std.text.from_utf8_lossy(out.view_of()) }
+}
+
+pub fn hook_config_from_settings(settings: antra.config.Settings) -> Result<Option<HookConfig>, str> {
+    let raw_prog: str = settings.post_download_hook.trim().clone()
+    if raw_prog.len() == 0u64 {
+        return .Ok { value: .None }
+    }
+    let program: str = match validate_hook_program(raw_prog) {
+        .Ok { value } => value,
+        .Err { error } => return .Err { error },
+    }
+    let arg_templates: Vec<str> = match parse_hook_args(settings.post_download_hook_args) {
+        .Ok { value } => value,
+        .Err { error } => return .Err { error },
+    }
+    let dummy: HookContext = HookContext {
+        path: "",
+        filename: "",
+        title: "",
+        artist: "",
+        album: "",
+        source: "",
+        format: "",
+        container: "",
+        isrc: "",
+        date: "",
+        library_root: "",
+    }
+    for tmpl in arg_templates.clone() {
+        match expand_hook_arg(tmpl, dummy) {
+            .Ok { .. } => (),
+            .Err { error } => return .Err { error },
+        }
+    }
+    .Ok {
+        value: .Some(HookConfig {
+            program,
+            arg_templates,
+            timeout_seconds: clamp_hook_timeout(settings.post_download_hook_timeout_seconds),
+        }),
+    }
+}
+
+pub fn build_hook_command(
+    cfg: HookConfig,
+    ctx: HookContext,
+    scrubbed_env: Vec<str>,
+) -> Result<std.sys.Command, str> {
+    let program: str = match validate_hook_program(cfg.program) {
+        .Ok { value } => value,
+        .Err { error } => return .Err { error },
+    }
+    if cfg.arg_templates.len() > MAX_HOOK_ARGS {
+        return .Err { error: "hook args exceed maximum count" }
+    }
+    let args: Vec<str> = Vec.new()
+    for tmpl in cfg.arg_templates {
+        match expand_hook_arg(tmpl, ctx) {
+            .Ok { value } => args.push(value),
+            .Err { error } => return .Err { error },
+        }
+    }
+    let timeout_s: i64 = clamp_hook_timeout(cfg.timeout_seconds)
+    let cwd: str = if ctx.library_root.starts_with("/") && !has_parent_segment(ctx.library_root) {
+        ctx.library_root.clone()
+    } else {
+        ""
+    }
+    .Ok {
+        value: std.sys.Command {
+            program,
+            args,
+            cwd,
+            env: .Some(scrubbed_env.clone()),
+            stdout: .Null,
+            stderr: .Null,
+            timeout_ns: timeout_s.to_u64() * 1_000_000_000u64,
+        },
+    }
+}
+
+priv fn minimal_hook_env() -> Vec<str> needs { std.sys.Env } {
+    let keys: [str; 5] = ["PATH", "HOME", "LANG", "LC_ALL", "TMPDIR"]
+    let out: Vec<str> = Vec.new()
+    for k in keys {
+        match std.sys.Env.var(k) {
+            .Some(v) => {
+                if !v.contains("\n") && !v.contains("\r") {
+                    out.push("${k}=${v}")
+                }
+            },
+            .None => (),
+        }
+    }
+    out
+}
+
+pub fn run_post_download_hook(cfg: HookConfig, ctx: HookContext) -> HookResult needs { std.sys.Env, std.sys.Process } {
+    let timeout_s: i64 = clamp_hook_timeout(cfg.timeout_seconds)
+    let cmd: std.sys.Command = match build_hook_command(cfg, ctx, minimal_hook_env()) {
+        .Ok { value } => value,
+        .Err { error } => return HookResult { executed: false, ok: false, exit_code: .None, timed_out: false, error },
+    }
+    let ran: Result<std.sys.Output, std.sys.IoError> = try {
+        .Ok { value: std.sys.Process.run_status(cmd)? }
+    } catch {
+        err => .Err { error: err },
+    }
+    match ran {
+        .Err { error } => {
+            if error.kind == .TimedOut {
+                return HookResult {
+                    executed: true,
+                    ok: false,
+                    exit_code: .None,
+                    timed_out: true,
+                    error: "post-download hook timed out after ${std.text.show(timeout_s)}s",
+                }
+            }
+            if error.kind == .NotFound {
+                return HookResult {
+                    executed: false,
+                    ok: false,
+                    exit_code: .None,
+                    timed_out: false,
+                    error: "post-download hook executable not found",
+                }
+            }
+            HookResult {
+                executed: false,
+                ok: false,
+                exit_code: .None,
+                timed_out: false,
+                error: "post-download hook failed to execute",
+            }
+        },
+        .Ok { value } => {
+            if value.timed_out {
+                return HookResult {
+                    executed: true,
+                    ok: false,
+                    exit_code: .None,
+                    timed_out: true,
+                    error: "post-download hook timed out after ${std.text.show(timeout_s)}s",
+                }
+            }
+            match value.status {
+                .Code { code } => {
+                    if code == 0u8 {
+                        HookResult { executed: true, ok: true, exit_code: .Some(0i64), timed_out: false, error: "" }
+                    } else {
+                        HookResult {
+                            executed: true,
+                            ok: false,
+                            exit_code: .Some(code.to_i64()),
+                            timed_out: false,
+                            error: "post-download hook failed with exit code ${std.text.show(code)}",
+                        }
+                    }
+                },
+                _ => HookResult {
+                    executed: true,
+                    ok: false,
+                    exit_code: .None,
+                    timed_out: false,
+                    error: "post-download hook terminated abnormally",
+                },
+            }
+        },
+    }
+}
+
+pub fn tag_file_with_context(
     root_resolved: str,
     raw_path: str,
     tag_data: TagData,
     opts: TagOptions,
-) -> TagResult needs { std.sys.Env, std.sys.Fs } fails { antra.errors.AppError } {
+    stash_policy: StashPolicy,
+    sidecar_opts: SidecarOptions,
+    now_ns: u64,
+) -> TagFileOutcome needs { std.sys.Env, std.sys.Fs } fails { antra.errors.AppError } {
     let path: str = antra.library.resolve_inspect_path(root_resolved, raw_path)?
     // Reject symlinks on the unresolved target path (including in-root symlinks whose target stays inside root).
     let expanded: str = antra.config.expand_user(raw_path.trim())
@@ -1877,12 +3272,80 @@ pub fn tag_file(
         .Some(c) => c,
         .None => fail antra.errors.bad_request("path must point to a taggable audio file (.flac, .mp3, .m4a, .mp4)"),
     }
+    let orig_mode: u32 = (lmeta.mode.to_u32()) & 511u32
     let original: Vec<u8> = read_regular_bounded(path, MAX_TAG_FILE_BYTES)?
-    let (updated, result): (Vec<u8>, TagResult) = apply_tags_to_bytes(move original, container, tag_data, opts, path)
-    if result.tagged {
-        write_atomic_replace(path, updated.view_of())?
+    let backup_opt: Option<StashBackup> = if stash_policy.enabled {
+        .Some(create_stash_backup(root_resolved, path, original.view_of(), orig_mode, now_ns, stash_policy)?)
+    } else {
+        .None
     }
-    result
+    let (updated, result): (Vec<u8>, TagResult) = apply_tags_to_bytes(move original, container, tag_data, opts, path)
+    let backup_rel: str = ""
+    let restored: bool = false
+    if result.tagged {
+        let replace_res: Result<(), antra.errors.AppError> = try {
+            write_atomic_replace_confined(root_resolved, path, updated.view_of(), orig_mode)?
+            .Ok(())
+        } catch {
+            error => .Err { error },
+        }
+        match replace_res {
+            .Ok { .. } => {
+                match backup_opt {
+                    .Some(backup) => {
+                        if stash_policy.keep_backup {
+                            backup_rel = relative_to_root(backup.backup_path, root_resolved)
+                        } else {
+                            let _removed: bool = remove_stash_backup(root_resolved, backup)
+                        }
+                    },
+                    .None => (),
+                }
+            },
+            .Err { error } => {
+                match backup_opt {
+                    .Some(backup) => {
+                        restored = restore_stash_backup(root_resolved, backup)
+                        if restored {
+                            fail antra.errors.internal_error("failed to replace tagged file; original restored from recovery stash")
+                        }
+                        fail antra.errors.internal_error("failed to replace tagged file and restore from recovery stash failed")
+                    },
+                    .None => fail error,
+                }
+            },
+        }
+    } else {
+        match backup_opt {
+            .Some(backup) => {
+                let _removed: bool = remove_stash_backup(root_resolved, backup)
+            },
+            .None => (),
+        }
+    }
+    let sidecars: SidecarResult = if sidecar_options_enabled(sidecar_opts) {
+        write_sidecars(root_resolved, path, tag_data, opts, sidecar_opts, .None)?
+    } else {
+        empty_sidecar_result()
+    }
+    TagFileOutcome { tag: result, backup_path: backup_rel, restored, sidecars }
+}
+
+pub fn tag_file(
+    root_resolved: str,
+    raw_path: str,
+    tag_data: TagData,
+    opts: TagOptions,
+) -> TagResult needs { std.sys.Env, std.sys.Fs } fails { antra.errors.AppError } {
+    tag_file_with_context(
+        root_resolved,
+        raw_path,
+        tag_data,
+        opts,
+        default_stash_policy(),
+        no_sidecars(),
+        0u64,
+    )?.tag
 }
 
 // ── HTTP Request Parsing ────────────────────────────────────────────────────
@@ -2120,7 +3583,78 @@ pub fn parse_tag_request(body: [u8]) -> TagRequest fails { antra.errors.AppError
             .Err { error } => fail antra.errors.bad_request(error),
         }
     }
-    TagRequest { path, data, options: opts }
+    let keep_backup: Option<bool> = match json_get(parsed, "keep_backup") {
+        .Some(v) => {
+            if v.is_null() { .None }
+            else {
+                match v.as_bool() {
+                    .Some(b) => .Some(b),
+                    .None => fail antra.errors.bad_request("keep_backup must be a boolean"),
+                }
+            }
+        },
+        .None => .None,
+    }
+    let sidecars: SidecarOptions = no_sidecars()
+    let has_sidecars: bool = false
+    match json_get(parsed, "sidecars") {
+        .Some(sv) => {
+            has_sidecars = true
+            match sv {
+                .List { items } => {
+                    let list: Vec<str> = Vec.new()
+                    for i in 0..std.buf.len(items) {
+                        match items[i].as_str() {
+                            .Some(s) => list.push(s.clone()),
+                            .None => fail antra.errors.bad_request("sidecars entries must be strings"),
+                        }
+                    }
+                    sidecars = sidecar_options_from_list(list, opts.max_cover_bytes)
+                },
+                .Object { .. } => {
+                    sidecars.write_lrc = opt_bool_field(sv, "lrc", false)?
+                    sidecars.write_txt = opt_bool_field(sv, "txt", false)?
+                    sidecars.write_cue = opt_bool_field(sv, "cue", false)?
+                    sidecars.write_nfo = opt_bool_field(sv, "nfo", false)?
+                    sidecars.write_json = opt_bool_field(sv, "json", false)?
+                    sidecars.write_cover = opt_bool_field(sv, "cover", false)?
+                    sidecars.write_m3u = opt_bool_field(sv, "m3u", false)?
+                    match opt_str_field(sv, "cover_name")? {
+                        .Some(cn) => {
+                            let low: str = std.text.ascii_lower_str(cn.trim())
+                            if low != "track" && low != "cover" {
+                                fail antra.errors.bad_request("sidecars.cover_name must be 'track' or 'cover'")
+                            }
+                            sidecars.cover_name = low
+                        },
+                        .None => (),
+                    }
+                    match opt_i64_field(sv, "max_text_bytes")? {
+                        .Some(n) => {
+                            if n <= 0i64 || n > MAX_SIDECAR_TEXT_BYTES.to_i64() {
+                                fail antra.errors.bad_request("sidecars.max_text_bytes must be between 1 and 262144")
+                            }
+                            sidecars.max_text_bytes = n.to_u64()
+                        },
+                        .None => (),
+                    }
+                    match opt_i64_field(sv, "max_cover_bytes")? {
+                        .Some(n) => {
+                            if n <= 0i64 || n > MAX_COVER_BYTES.to_i64() {
+                                fail antra.errors.bad_request("sidecars.max_cover_bytes must be between 1 and 8388608")
+                            }
+                            sidecars.max_cover_bytes = n.to_u64()
+                        },
+                        .None => (),
+                    }
+                },
+                .Null => has_sidecars = false,
+                _ => fail antra.errors.bad_request("sidecars must be an array of strings or an object"),
+            }
+        },
+        .None => (),
+    }
+    TagRequest { path, data, options: opts, keep_backup, sidecars, has_sidecars }
 }
 
 // ── Tests ───────────────────────────────────────────────────────────────────
@@ -2427,5 +3961,316 @@ test "tag_file retags atomically inside root and rejects escapes and missing fil
             err => .Err { error: err },
         }
         assert in_root_link is .Err { error: antra.errors.AppError { code: "unsafe_request", .. } }
+    }
+}
+
+priv layer MockHookProcess: std.sys.Process {
+    fn run_status(cmd: std.sys.Command) -> std.sys.Output fails { std.sys.IoError } {
+        if cmd.program == "/hooks/missing" {
+            fail std.sys.io(std.sys.IoKind.NotFound, "not found")
+        }
+        if cmd.program == "/hooks/timeout" {
+            return std.sys.Output {
+                status: std.sys.Exit.Unknown,
+                stdout: "LEAK_STDOUT_SECRET",
+                stderr: "LEAK_STDERR_SECRET",
+                timed_out: true,
+                elapsed_ms: 1000u64,
+            }
+        }
+        if cmd.program == "/hooks/fail" {
+            return std.sys.Output {
+                status: std.sys.Exit.Code { code: 7u8 },
+                stdout: "LEAK_STDOUT_SECRET",
+                stderr: "LEAK_STDERR_SECRET",
+                timed_out: false,
+                elapsed_ms: 5u64,
+            }
+        }
+        std.sys.Output {
+            status: std.sys.Exit.Code { code: 0u8 },
+            stdout: "ok",
+            stderr: "",
+            timed_out: false,
+            elapsed_ms: 3u64,
+        }
+    }
+    fn self_path() -> str fails { std.sys.IoError } { fail std.sys.io(std.sys.IoKind.NotFound, "") }
+    fn pid() -> u32 { 1u32 }
+    fn kill(pid: u64, sig: i32) fails { std.os.Errno } {
+        let _ = pid
+        let _ = sig
+        fail std.os.Errno { code: std.os.ESRCH }
+    }
+    fn ignore_sigpipe() { () }
+    fn exit(code: u8) { let _ = code }
+}
+
+test "stash backs up, enforces bounded retention, rejects symlinks, and rolls back on write failure" {
+    provide { std.sys.Env.Test, std.sys.MemFs } {
+        let root: str = "/stash-lib"
+        std.sys.Fs.make_dir_all(root)?
+        let flac_path: str = "${root}/track.flac"
+        let orig_bytes: Vec<u8> = antra.download.synthetic_flac(44100u64, 16u64, 44100u64)
+        std.sys.Fs.write(flac_path, orig_bytes)?
+
+        let policy: StashPolicy = StashPolicy {
+            enabled: true,
+            keep_backup: true,
+            max_entries: 2u64,
+            max_total_bytes: 1024u64 * 1024u64,
+            max_file_bytes: MAX_TAG_FILE_BYTES,
+        }
+        let b1: StashBackup = create_stash_backup(root, flac_path, orig_bytes.view_of(), 420u32, 100u64, policy)?
+        let b2: StashBackup = create_stash_backup(root, flac_path, orig_bytes.view_of(), 420u32, 200u64, policy)?
+        let b3: StashBackup = create_stash_backup(root, flac_path, orig_bytes.view_of(), 420u32, 300u64, policy)?
+        assert !std.sys.Fs.exists(b1.backup_path)?
+        assert std.sys.Fs.exists(b2.backup_path)?
+        assert std.sys.Fs.exists(b3.backup_path)?
+
+        // Refuse files larger than max_total_bytes before modifying target.
+        let tiny_policy: StashPolicy = StashPolicy {
+            enabled: true,
+            keep_backup: true,
+            max_entries: 2u64,
+            max_total_bytes: 8u64,
+            max_file_bytes: MAX_TAG_FILE_BYTES,
+        }
+        let too_big: Result<StashBackup, antra.errors.AppError> = try {
+            .Ok { value: create_stash_backup(root, flac_path, orig_bytes.view_of(), 420u32, 400u64, tiny_policy)? }
+        } catch { error => .Err { error } }
+        assert too_big is .Err { error: antra.errors.AppError { code: "bad_request", .. } }
+
+        // Keep backup through tag_file_with_context, then cleanup removes oldest to match limit=1.
+        let out: TagFileOutcome = tag_file_with_context(
+            root, "track.flac", sample_tag_data(), default_tag_options(), policy, no_sidecars(), 500u64)?
+        assert out.tag.tagged
+        assert out.backup_path.starts_with(".antra-stash/bak-")
+        assert std.sys.Fs.exists(std.path.join(root, out.backup_path))?
+        let one_policy: StashPolicy = StashPolicy {
+            enabled: true,
+            keep_backup: true,
+            max_entries: 1u64,
+            max_total_bytes: 1024u64 * 1024u64,
+            max_file_bytes: MAX_TAG_FILE_BYTES,
+        }
+        let cleaned: StashCleanupResult = cleanup_stash(root, one_policy)?
+        assert cleaned.remaining_count == 1u64
+        assert cleaned.removed_count == 1u64
+
+        // Symlinked stash directory must be refused.
+        let sym_root: str = "/stash-sym"
+        let outside: str = "/outside-stash"
+        std.sys.Fs.make_dir_all(sym_root)?
+        std.sys.Fs.make_dir_all(outside)?
+        std.sys.Fs.symlink(outside, "${sym_root}/.antra-stash")?
+        let sym_err: Result<StashBackup, antra.errors.AppError> = try {
+            .Ok { value: create_stash_backup(sym_root, "${sym_root}/a.flac", orig_bytes.view_of(), 420u32, 1u64, policy)? }
+        } catch { error => .Err { error } }
+        assert sym_err is .Err { error: antra.errors.AppError { code: "unsafe_request", .. } }
+        let fake_bak: StashBackup = StashBackup {
+            backup_path: "${sym_root}/.antra-stash/bak-00000000000000000001-1-1-a.flac.bak",
+            original_path: "${sym_root}/a.flac",
+            size_bytes: orig_bytes.len(),
+            mode: 420u32,
+        }
+        std.sys.Fs.write("${outside}/bak-00000000000000000001-1-1-a.flac.bak", orig_bytes)?
+        assert !restore_stash_backup(sym_root, fake_bak)
+        assert !remove_stash_backup(sym_root, fake_bak)
+        assert std.sys.Fs.exists("${outside}/bak-00000000000000000001-1-1-a.flac.bak")?
+
+        // Double-dot filename leaf must be collapsed so retention always counts and evicts it.
+        let dot_root: str = "/stash-dots"
+        std.sys.Fs.make_dir_all(dot_root)?
+        let dot_path: str = "${dot_root}/Mr..Brightside.flac"
+        std.sys.Fs.write(dot_path, orig_bytes)?
+        let db1: StashBackup = create_stash_backup(dot_root, dot_path, orig_bytes.view_of(), 420u32, 10u64, one_policy)?
+        assert !db1.backup_path.contains("..")
+        assert is_stash_backup_name(path_leaf(db1.backup_path))
+        let db2: StashBackup = create_stash_backup(dot_root, dot_path, orig_bytes.view_of(), 420u32, 20u64, one_policy)?
+        assert !std.sys.Fs.exists(db1.backup_path)?
+        assert std.sys.Fs.exists(db2.backup_path)?
+
+        // Oversized ANTRA_STASH_MAX_BYTES is clamped to MAX_STASH_TOTAL_BYTES_CAP.
+        std.sys.Env.Test.set("ANTRA_STASH_MAX_BYTES", "999999999999999")
+        let clamped_pol: StashPolicy = stash_policy_from_settings(antra.config.load())
+        assert clamped_pol.max_total_bytes == MAX_STASH_TOTAL_BYTES_CAP
+    }
+
+    // Fault-injection test: if atomic replace fails after backup, original file remains intact.
+    provide { std.sys.SimFs, std.sim.SimDisk, std.sys.Env.Test } {
+        let root: str = "/sim-stash"
+        std.sys.Fs.make_dir_all(root)?
+        let flac_path: str = "${root}/track.flac"
+        let orig_bytes: Vec<u8> = antra.download.synthetic_flac(44100u64, 16u64, 44100u64)
+        std.sys.Fs.write(flac_path, orig_bytes)?
+        let policy: StashPolicy = default_stash_policy()
+        // Inject write failure on the replacement temp file write (after backup completes).
+        std.sim.Disk.faults(std.sim.SimFsFaults { eio_at: 3u64, space: 0u64, read_eio_at: 0u64 })
+        let failed: Result<TagFileOutcome, antra.errors.AppError> = try {
+            .Ok { value: tag_file_with_context(root, "track.flac", sample_tag_data(), default_tag_options(), policy, no_sidecars(), 1000u64)? }
+        } catch { error => .Err { error } }
+        std.sim.Disk.faults(std.sim.SimFsFaults { eio_at: 0u64, space: 0u64, read_eio_at: 0u64 })
+        assert failed is .Err
+        let after: Vec<u8> = std.sys.Fs.read(flac_path)?
+        assert after.len() == orig_bytes.len()
+        for i in 0..orig_bytes.len() {
+            assert after[i] == orig_bytes[i]
+        }
+    }
+}
+
+test "sidecars emit deterministic escaped files and refuse symlinks and oversize payloads" {
+    provide { std.sys.Env.Test, std.sys.MemFs } {
+        let root: str = "/sc-lib"
+        std.sys.Fs.make_dir_all("${root}/album")?
+        let audio: str = "${root}/album/song.flac"
+        std.sys.Fs.write(audio, antra.download.synthetic_flac(44100u64, 16u64, 44100u64))?
+        let d: TagData = sample_tag_data()
+        d.title = "Rock & Roll \"Live\"\r\n<Now>"
+        d.lyrics_plain = "Line 1\r\nLine 2\r\n"
+        d.lyrics_synced = "[00:01.00]Line 1\r\n[00:02.00]Line 2\r\n"
+        d.source = "tidal_mirror"
+        let opts: TagOptions = default_tag_options()
+        let sc_opts: SidecarOptions = sidecar_options_from_list(
+            ["lrc", "txt", "cue", "nfo", "json", "cover", "m3u"],
+            MAX_COVER_BYTES,
+        )
+        let res: SidecarResult = write_sidecars(root, audio, d, opts, sc_opts, .Some(185000i64))?
+        assert res.failures.len() == 0u64
+        assert res.written.len() == 7u64
+        assert std.sys.Fs.read_text("${root}/album/song.lrc")? == "[00:01.00]Line 1\n[00:02.00]Line 2\n"
+        assert std.sys.Fs.read_text("${root}/album/song.txt")? == "Line 1\nLine 2\n"
+        let cue: str = std.sys.Fs.read_text("${root}/album/song.cue")?
+        assert cue.contains("FILE \"song.flac\" WAVE")
+        assert cue.contains("TRACK 03 AUDIO")
+        assert cue.contains("ISRC USRC17607839")
+        assert !cue.contains("\"Live\"")
+        let nfo: str = std.sys.Fs.read_text("${root}/album/song.nfo")?
+        assert nfo.contains("<?xml version=\"1.0\" encoding=\"UTF-8\"?>")
+        assert nfo.contains("<title>Rock &amp; Roll &quot;Live&quot;  &lt;Now&gt;</title>") || nfo.contains("<title>Rock &amp; Roll &quot;Live&quot; &lt;Now&gt;</title>")
+        let js: str = std.sys.Fs.read_text("${root}/album/song.json")?
+        let parsed: std.json.Value = std.json.Value.parse(js)?
+        assert parsed.is_object()
+        assert (parsed.get("filename")?.as_str() ?? "") == "song.flac"
+        assert (parsed.get("has_cover")?.as_bool() ?? false)
+        assert (parsed.get("has_synced_lyrics")?.as_bool() ?? false)
+        let m3u: str = std.sys.Fs.read_text("${root}/album/song.m3u")?
+        assert m3u.starts_with("#EXTM3U\n#EXTINF:185,")
+        assert m3u.ends_with("\nsong.flac\n")
+        assert !m3u.contains("\r")
+        let jpg: Vec<u8> = std.sys.Fs.read("${root}/album/song.jpg")?
+        assert jpg.len() == d.cover_bytes.len()
+
+        // Symlinked sidecar target must be refused without writing through it.
+        let outside: str = "/outside-sc.lrc"
+        std.sys.Fs.write(outside, b"KEEP")?
+        std.sys.Fs.remove("${root}/album/song.lrc")?
+        std.sys.Fs.symlink(outside, "${root}/album/song.lrc")?
+        let lrc_only: SidecarOptions = no_sidecars()
+        lrc_only.write_lrc = true
+        let sym_res: SidecarResult = write_sidecars(root, audio, d, opts, lrc_only, .None)?
+        assert sym_res.failures.len() == 1u64
+        assert std.sys.Fs.read_text(outside)? == "KEEP"
+
+        // Oversize text cap reports failure cleanly without writing.
+        let tiny_sc: SidecarOptions = no_sidecars()
+        tiny_sc.write_txt = true
+        tiny_sc.max_text_bytes = 4u64
+        let cap_res: SidecarResult = write_sidecars(root, audio, d, opts, tiny_sc, .None)?
+        assert cap_res.failures.len() == 1u64
+    }
+}
+
+test "post-download hook enforces allowlisted tokens, no shell, scrubbed env, timeout, and secret-free errors" {
+    provide { std.sys.Env.Test, MockHookProcess } {
+        std.sys.Env.Test.set("PATH", "/usr/bin:/bin")
+        std.sys.Env.Test.set("SPOTIFY_CLIENT_SECRET", "SUPER_SECRET_HOOK_VAL")
+        std.sys.Env.Test.set("ANTRA_MIRROR_API_KEY", "MIRROR_SECRET_HOOK_VAL")
+
+        let ctx: HookContext = HookContext {
+            path: "/lib/song.flac",
+            filename: "song.flac",
+            title: "Hello $(id) {artist}",
+            artist: "Band\r\nEvil",
+            album: "Record",
+            source: "tidal_mirror",
+            format: "flac",
+            container: "flac",
+            isrc: "USRC17607839",
+            date: "2024",
+            library_root: "/lib",
+        }
+
+        // Single-pass expansion never re-expands tokens inside metadata values.
+        let expanded: str = match expand_hook_arg("--title={title}", ctx) {
+            .Ok { value } => value,
+            .Err { .. } => { assert false; "" },
+        }
+        assert expanded == "--title=Hello $(id) {artist}"
+        let flat_artist: str = match expand_hook_arg("{artist}", ctx) {
+            .Ok { value } => value,
+            .Err { .. } => { assert false; "" },
+        }
+        assert flat_artist == "Band  Evil"
+
+        // Reject unknown, unclosed, empty, nested placeholders and shell operators.
+        assert expand_hook_arg("{env}", ctx) is .Err
+        assert expand_hook_arg("{path", ctx) is .Err
+        assert expand_hook_arg("{}", ctx) is .Err
+        assert expand_hook_arg("{{path}}", ctx) is .Err
+        assert expand_hook_arg("path}", ctx) is .Err
+        assert validate_hook_program("../evil") is .Err
+        assert validate_hook_program("./hook") is .Err
+        assert validate_hook_program("sub/hook") is .Err
+        assert validate_hook_program("/bin/sh;id") is .Err
+        assert validate_hook_program("-flag") is .Err
+        assert parse_hook_args("{path} && rm -rf /") is .Err
+        assert parse_hook_args("[\"{path}\",\"{title}\"]") is .Ok
+
+        // Scrubbed env must exclude credentials.
+        let scrubbed: Vec<str> = minimal_hook_env()
+        for entry in scrubbed.clone() {
+            assert !entry.contains("SUPER_SECRET_HOOK_VAL")
+            assert !entry.contains("MIRROR_SECRET_HOOK_VAL")
+            assert !entry.starts_with("SPOTIFY_CLIENT_SECRET=")
+            assert !entry.starts_with("ANTRA_MIRROR_API_KEY=")
+        }
+        let cfg_ok: HookConfig = HookConfig {
+            program: "/hooks/ok",
+            arg_templates: ["{path}", "{filename}", "{isrc}"],
+            timeout_seconds: 9999i64,
+        }
+        let built: std.sys.Command = match build_hook_command(cfg_ok, ctx, scrubbed) {
+            .Ok { value } => value,
+            .Err { .. } => {
+                assert false
+                std.sys.command("/never")
+            },
+        }
+        assert built.timeout_ns == 300_000_000_000u64
+        assert built.args.len() == 3u64
+        assert built.args[0u64] == "/lib/song.flac"
+        assert built.args[2u64] == "USRC17607839"
+
+        let ok_res: HookResult = run_post_download_hook(cfg_ok, ctx)
+        assert ok_res.executed && ok_res.ok && ok_res.exit_code == .Some(0i64)
+
+        let cfg_fail: HookConfig = HookConfig { program: "/hooks/fail", arg_templates: ["{path}"], timeout_seconds: 10i64 }
+        let fail_res: HookResult = run_post_download_hook(cfg_fail, ctx)
+        assert fail_res.executed && !fail_res.ok && fail_res.exit_code == .Some(7i64)
+        assert !fail_res.error.contains("LEAK_STDOUT_SECRET")
+        assert !fail_res.error.contains("LEAK_STDERR_SECRET")
+
+        let cfg_to: HookConfig = HookConfig { program: "/hooks/timeout", arg_templates: ["{path}"], timeout_seconds: 5i64 }
+        let to_res: HookResult = run_post_download_hook(cfg_to, ctx)
+        assert to_res.executed && !to_res.ok && to_res.timed_out
+        assert to_res.error.contains("5s")
+        assert !to_res.error.contains("LEAK_STDERR_SECRET")
+
+        let cfg_miss: HookConfig = HookConfig { program: "/hooks/missing", arg_templates: [], timeout_seconds: 5i64 }
+        let miss_res: HookResult = run_post_download_hook(cfg_miss, ctx)
+        assert !miss_res.executed && !miss_res.ok
+        assert miss_res.error.contains("not found")
     }
 }

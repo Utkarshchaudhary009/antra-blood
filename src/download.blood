@@ -32,6 +32,12 @@ pub struct DownloadOutcome {
     pub stats: std.json.Value
     pub library_path: str
     pub tagged: bool
+    pub tag_failures: Vec<str>
+    pub sidecars: Vec<str>
+    pub sidecar_failures: Vec<str>
+    pub hook_executed: bool
+    pub hook_ok: bool
+    pub hook_error: str
 }
 
 pub fn is_supported_format(raw: str) -> bool {
@@ -940,15 +946,22 @@ pub fn check_fingerprint(
     .Some(score)
 }
 
+pub fn apply_track_tags(
+    move data: Vec<u8>,
+    info: AudioInfo,
+    track: antra.catalog.TrackMetadata,
+) -> (Vec<u8>, antra.tagger.TagResult) {
+    let tag_data: antra.tagger.TagData = antra.tagger.tag_data_from_track(track)
+    let opts: antra.tagger.TagOptions = antra.tagger.default_tag_options()
+    antra.tagger.apply_tags_to_bytes(move data, info.container, tag_data, opts, "")
+}
+
 pub fn apply_basic_tags(
     move data: Vec<u8>,
     info: AudioInfo,
     track: antra.catalog.TrackMetadata,
 ) -> (Vec<u8>, bool) {
-    let tag_data: antra.tagger.TagData = antra.tagger.tag_data_from_track(track)
-    let opts: antra.tagger.TagOptions = antra.tagger.default_tag_options()
-    let (updated, res): (Vec<u8>, antra.tagger.TagResult) = antra.tagger.apply_tags_to_bytes(
-        move data, info.container, tag_data, opts, "")
+    let (updated, res): (Vec<u8>, antra.tagger.TagResult) = apply_track_tags(move data, info, track)
     (updated, res.tagged)
 }
 
@@ -1079,6 +1092,10 @@ pub fn run_pipeline_with_state(
     mut state: antra.resolver.ResolverState,
 ) -> DownloadOutcome needs { std.sys.Env, std.sys.Fs, std.sys.Process, antra.upstream.UpstreamHttp } fails { antra.errors.AppError } {
     let _: bool = antra.resolver.validate_mirror_settings(settings)?
+    let hook_cfg: Option<antra.tagger.HookConfig> = match antra.tagger.hook_config_from_settings(settings) {
+        .Ok { value } => value,
+        .Err { error } => fail antra.errors.bad_request(error),
+    }
     let adapters: Vec<antra.resolver.SourceAdapter> = select_adapters(settings, requested_source)?
     if adapters.len() == 0u64 {
         fail antra.errors.feature_unavailable("no download source is configured; set a mirror or source URL and allowlist its host")
@@ -1227,7 +1244,9 @@ pub fn run_pipeline_with_state(
                 continue
             },
         }
-        let (tagged_bytes, tagged): (Vec<u8>, bool) = apply_basic_tags(move final_bytes, final_info, track)
+        let (tagged_bytes, tag_res): (Vec<u8>, antra.tagger.TagResult) = apply_track_tags(move final_bytes, final_info, track)
+        let tagged: bool = tag_res.tagged
+        let tag_failures: Vec<str> = tag_res.failures
         let title: str = if track.title.trim().len() > 0u64 {
             track.title.trim().clone()
         } else {
@@ -1236,6 +1255,47 @@ pub fn run_pipeline_with_state(
         let filename: str = antra.resolver.safe_stream_filename(
             title, extension_for_container(final_info.container))
         let library_path: str = save_to_library(settings, filename, tagged_bytes)?
+        let sidecars: Vec<str> = Vec.new()
+        let sidecar_failures: Vec<str> = Vec.new()
+        let hook_executed: bool = false
+        let hook_ok: bool = false
+        let hook_error: str = ""
+        if library_path.len() > 0u64 {
+            let lib_root: str = antra.library.resolve_library_root(settings, .None)?
+            if settings.sidecars.len() > 0u64 {
+                let sc_opts: antra.tagger.SidecarOptions = antra.tagger.sidecar_options_from_list(
+                    settings.sidecars.clone(),
+                    if settings.max_artwork_bytes > 0i64 { settings.max_artwork_bytes.to_u64() } else { antra.tagger.MAX_COVER_BYTES },
+                )
+                let td: antra.tagger.TagData = antra.tagger.tag_data_from_track(track)
+                let sc_res: antra.tagger.SidecarResult = antra.tagger.write_sidecars(
+                    lib_root, library_path, td, antra.tagger.default_tag_options(), sc_opts, final_info.duration_ms)?
+                sidecars = sc_res.written
+                sidecar_failures = sc_res.failures
+            }
+            match hook_cfg.clone() {
+                .Some(cfg) => {
+                    let hctx: antra.tagger.HookContext = antra.tagger.HookContext {
+                        path: library_path.clone(),
+                        filename: filename.clone(),
+                        title: title.clone(),
+                        artist: track.artist_string.clone(),
+                        album: track.album.clone(),
+                        source: adapter.name.clone(),
+                        format: spec.want.clone(),
+                        container: final_info.container.clone(),
+                        isrc: (track.isrc ?? "").clone(),
+                        date: "",
+                        library_root: lib_root,
+                    }
+                    let hres: antra.tagger.HookResult = antra.tagger.run_post_download_hook(cfg, hctx)
+                    hook_executed = hres.executed
+                    hook_ok = hres.ok
+                    hook_error = hres.error
+                },
+                .None => (),
+            }
+        }
         antra.resolver.record_stat(mut state, adapter.name, "success", tagged_bytes.len())
         return DownloadOutcome {
             bytes: tagged_bytes,
@@ -1248,6 +1308,12 @@ pub fn run_pipeline_with_state(
             stats: antra.resolver.reliability_json(state),
             library_path,
             tagged,
+            tag_failures,
+            sidecars,
+            sidecar_failures,
+            hook_executed,
+            hook_ok,
+            hook_error,
         }
     }
     if last_unavailable {
@@ -1562,5 +1628,91 @@ test "check_fingerprint verifies overlap with fpcalc and rejects mismatches trut
             .Ok { value: check_fingerprint(flac.view_of(), "flac", antra.config.load())? }
         } catch { error => .Err { error } }
         assert bad is .Err
+    }
+}
+
+priv layer P68bDownloadHookProcess: std.sys.Process {
+    fn run_status(cmd: std.sys.Command) -> std.sys.Output fails { std.sys.IoError } {
+        if cmd.program == "/hooks/dl-ok" {
+            return std.sys.Output {
+                status: std.sys.Exit.Code { code: 0u8 },
+                stdout: "ok",
+                stderr: "",
+                timed_out: false,
+                elapsed_ms: 1u64,
+            }
+        }
+        if cmd.program == "/hooks/dl-fail" {
+            return std.sys.Output {
+                status: std.sys.Exit.Code { code: 3u8 },
+                stdout: "LEAK_DL_SECRET",
+                stderr: "LEAK_DL_STDERR",
+                timed_out: false,
+                elapsed_ms: 1u64,
+            }
+        }
+        fail std.sys.io(std.sys.IoKind.NotFound, "not installed")
+    }
+    fn self_path() -> str fails { std.sys.IoError } { fail std.sys.io(std.sys.IoKind.NotFound, "") }
+    fn pid() -> u32 { 1u32 }
+    fn kill(pid: u64, sig: i32) fails { std.os.Errno } {
+        let _ = pid
+        let _ = sig
+        fail std.os.Errno { code: std.os.ESRCH }
+    }
+    fn ignore_sigpipe() { () }
+    fn exit(code: u8) { let _ = code }
+}
+
+test "run_pipeline writes configured sidecars, runs safe hook, and surfaces tag failures cleanly" {
+    provide { std.sys.Env.Test, std.sys.MemFs, P68bDownloadHookProcess, antra.upstream.StubUpstreamHttp } {
+        std.sys.Fs.make_dir_all("/p68b-lib")?
+        std.sys.Fs.make_dir_all("/tmp")?
+        std.sys.Env.Test.set("ANTRA_LIBRARY_ROOT", "/p68b-lib")
+        std.sys.Env.Test.set("ANTRA_ALLOW_WRITES", "1")
+        std.sys.Env.Test.set("ANTRA_API_UPSTREAM_HOSTS", "tidal.example")
+        std.sys.Env.Test.set("TIDAL_MIRROR_URL", "https://tidal.example")
+        std.sys.Env.Test.set("ANTRA_MIRROR_API_KEY", "SECRET_KEY_P68B")
+        std.sys.Env.Test.set("ANTRA_DOWNLOAD_SAVE_TO_LIBRARY", "1")
+        std.sys.Env.Test.set("ANTRA_SIDECARS", "json,nfo,cue,m3u")
+        std.sys.Env.Test.set("ANTRA_POST_DOWNLOAD_HOOK", "/hooks/dl-ok")
+        std.sys.Env.Test.set("ANTRA_POST_DOWNLOAD_HOOK_ARGS", "[\"{path}\",\"{source}\"]")
+        std.sys.Env.Test.set("ANTRA_POST_DOWNLOAD_HOOK_TIMEOUT_SECONDS", "15")
+
+        let track: antra.catalog.TrackMetadata = dl_test_track("Starlight", .Some(10000i64))
+        let flac24: Vec<u8> = synthetic_flac(96000u64, 24u64, 96000u64 * 10u64)
+        dl_stub_json(200u16, "{\"track_id\":\"t-1\",\"bitDepth\":24,\"sampleRate\":96000,\"audioQuality\":\"HI_RES\"}")
+        dl_stub_bytes(200u16, flac24)
+
+        let outcome: DownloadOutcome = run_pipeline(antra.config.load(), track, "lossless-24", 100u64, .None)?
+        assert outcome.library_path == "/p68b-lib/Starlight.flac"
+        assert outcome.tag_failures.len() == 0u64
+        assert outcome.sidecars.len() == 4u64
+        assert outcome.sidecar_failures.len() == 0u64
+        assert outcome.hook_executed && outcome.hook_ok && outcome.hook_error.len() == 0u64
+        assert std.sys.Fs.exists("/p68b-lib/Starlight.json")?
+        assert std.sys.Fs.exists("/p68b-lib/Starlight.nfo")?
+        assert std.sys.Fs.exists("/p68b-lib/Starlight.cue")?
+        assert std.sys.Fs.exists("/p68b-lib/Starlight.m3u")?
+
+        // Disallowed placeholder token fails fast before saving or network calls.
+        std.sys.Env.Test.set("ANTRA_POST_DOWNLOAD_HOOK_ARGS", "[\"{bogus}\"]")
+        let bad_hook: Result<DownloadOutcome, antra.errors.AppError> = try {
+            .Ok { value: run_pipeline(antra.config.load(), track, "lossless-24", 100u64, .None)? }
+        } catch { error => .Err { error } }
+        assert bad_hook is .Err { error: antra.errors.AppError { code: "bad_request", .. } }
+
+        // Nonzero hook exit reports secret-free error while keeping the saved track.
+        std.sys.Env.Test.set("ANTRA_POST_DOWNLOAD_HOOK", "/hooks/dl-fail")
+        std.sys.Env.Test.set("ANTRA_POST_DOWNLOAD_HOOK_ARGS", "[\"{path}\"]")
+        let track2: antra.catalog.TrackMetadata = dl_test_track("Afterglow", .Some(10000i64))
+        dl_stub_json(200u16, "{\"track_id\":\"t-2\",\"bitDepth\":24,\"sampleRate\":96000,\"audioQuality\":\"HI_RES\"}")
+        dl_stub_bytes(200u16, flac24)
+        let out2: DownloadOutcome = run_pipeline(antra.config.load(), track2, "lossless-24", 100u64, .None)?
+        assert out2.hook_executed && !out2.hook_ok
+        assert out2.hook_error.contains("exit code 3")
+        assert !out2.hook_error.contains("LEAK_DL_SECRET")
+        assert !out2.hook_error.contains("SECRET_KEY_P68B")
+        assert std.sys.Fs.exists("/p68b-lib/Afterglow.flac")?
     }
 }

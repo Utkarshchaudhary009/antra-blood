@@ -2182,6 +2182,13 @@ priv fn test_settings() -> antra.config.Settings {
         download_preview_fingerprint: "",
         download_ffmpeg_path: "ffmpeg",
         download_fpcalc_path: "fpcalc",
+        stash_enabled: true,
+        stash_max_entries: 16i64,
+        stash_max_bytes: 536870912i64,
+        sidecars: Vec.new(),
+        post_download_hook: "",
+        post_download_hook_args: "",
+        post_download_hook_timeout_seconds: 30i64,
     }
 }
 
