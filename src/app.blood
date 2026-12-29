@@ -2043,13 +2043,20 @@ priv fn handle_file_analyze(req: http.Request, request_id: str) -> http.Response
     feature_unavailable_response(request_id, "files")
 }
 
-priv fn handle_file_lyrics(req: http.Request, request_id: str) -> http.Response needs { antra.upstream.UpstreamHttp } {
+priv fn handle_file_lyrics(
+    req: http.Request,
+    settings: antra.config.Settings,
+    lyrics_cache: antra.lyrics.LyricsCache,
+    request_id: str,
+) -> http.Response needs { antra.upstream.UpstreamHttp, std.sys.Clock } {
     let track: antra.lyrics.LyricsTrack = try {
         antra.lyrics.parse_lyrics_request(req.body_bytes())?
     } catch {
         error => return error_response_with_id(error, request_id),
     }
-    let res: antra.lyrics.LyricsResult = antra.lyrics.fetch_lyrics(track)
+    let cfg: antra.lyrics.LyricsConfig = antra.lyrics.lyrics_config_from_settings(settings)
+    let now_ns: u64 = std.sys.Clock.now()
+    let res: antra.lyrics.LyricsResult = antra.lyrics.fetch_lyrics_with_cache(track, cfg, lyrics_cache, now_ns)
     http.Response.json(200u16, antra.lyrics.lyrics_result_value(res))
 }
 
@@ -2154,6 +2161,11 @@ layer AntraApp: http.App needs { std.sys.Env, std.sys.Clock, std.sys.Fs, std.sys
         antra.discovery.DEFAULT_ARTWORK_CACHE_TTL_SECONDS,
     )
     defer antra.discovery.release_artwork_cache(move artwork_cache)
+    let lyrics_cache: antra.lyrics.LyricsCache = antra.lyrics.new_lyrics_cache(
+        antra.lyrics.DEFAULT_LYRICS_CACHE_MAX_ENTRIES,
+        antra.lyrics.DEFAULT_LYRICS_CACHE_TTL_SECONDS,
+    )
+    defer antra.lyrics.release_lyrics_cache(move lyrics_cache)
 
     fn routes(mut b: http.RouterBuilder) fails { http.RouteConflict } {
         b.add(.Get, "/", 1u32)?
@@ -2243,7 +2255,7 @@ layer AntraApp: http.App needs { std.sys.Env, std.sys.Clock, std.sys.Fs, std.sys
             17u32 => handle_library_write(jobs, req, settings, request_id, "cleanup"),
             18u32 => handle_file_inspect(req, settings, request_id),
             19u32 => handle_file_analyze(req, request_id),
-            20u32 => handle_file_lyrics(req, request_id),
+            20u32 => handle_file_lyrics(req, settings, lyrics_cache, request_id),
             21u32 => handle_file_tag(req, settings, request_id),
             22u32 => handle_search(req, settings, spotify_cache, request_id),
             23u32 => handle_artists_search(req, settings, spotify_cache, request_id),
@@ -2701,7 +2713,7 @@ test "system status reports partial feature availability with real booleans" {
         let unported: str = "{\"available\":false,\"error\":\"feature is not yet ported to the Blood-native engine\"}"
         let native_on: str = "{\"available\":true}"
         let files: str = "{\"available\":false,\"error\":\"only POST /api/v1/files/inspect is ported; analyze, lyrics and tagging are not\"}"
-        let expected: str = "{\"engine_path\":\"/engine\",\"engine_found\":true,\"available\":true,\"features\":{\"search\":${native_on},\"metadata\":${native_on},\"discography\":${native_on},\"discovery\":${native_on},\"availability\":${native_on},\"library\":${native_on},\"cleanup\":${native_on},\"files\":${files},\"lyrics\":${unported},\"tagger\":${native_on},\"playlist\":${native_on},\"loudness\":${unported}}}"
+        let expected: str = "{\"engine_path\":\"/engine\",\"engine_found\":true,\"available\":true,\"features\":{\"search\":${native_on},\"metadata\":${native_on},\"discography\":${native_on},\"discovery\":${native_on},\"availability\":${native_on},\"library\":${native_on},\"cleanup\":${native_on},\"files\":${files},\"lyrics\":${native_on},\"tagger\":${native_on},\"playlist\":${native_on},\"loudness\":${unported}}}"
         assert response_text(resp) == expected
     }
 }
@@ -4707,5 +4719,63 @@ test "p68c metadata and download routes apply fetch_lyrics and enrich_album_data
         assert dl_resp.status == 200u16
         assert dl_resp.header("X-Antra-Enriched") == .Some("true")
         assert dl_resp.header("X-Antra-Lyrics") == .Some("found")
+    }
+}
+
+test "p71 lyrics route uses bounded cache handles boidu ttml and returns truthful empty response" {
+    provide { std.sys.Env.Test, std.sys.Clock.Fixed, std.sys.MemFs, std.sys.Process.Test, antra.upstream.StubUpstreamHttp, AntraApp } {
+        std.sys.Env.Test.set("ANTRA_ENGINE_PATH", "/missing-engine")
+        std.sys.Env.Test.set("ANTRA_API_RATE_LIMIT", "500")
+        std.sys.Env.Test.set("GENIUS_API_TOKEN", "SENTINEL_GENIUS_APP_KEY")
+        std.sys.Env.Test.set("MUSIXMATCH_API_KEY", "SENTINEL_MXM_APP_KEY")
+        std.sys.Env.Test.set("ANTRA_BOIDU_LYRICS_URL", "https://lyrics-api.boidu.dev")
+
+        // First call misses free chain and falls over to boidu TTML
+        stub_upstream_json(404u16, "") // lrclib exact
+        stub_upstream_json(404u16, "") // lrclib search
+        stub_upstream_json(404u16, "") // lyricsplus primary
+        stub_upstream_json(404u16, "") // lyricsplus fallback
+        let ttml_headers: http.ClientHeaders = http.ClientHeaders.new()
+        ttml_headers.set("Content-Type", "application/xml") ?? ()
+        antra.upstream.UpstreamStubCtrl.respond(
+            200u16,
+            ttml_headers,
+            std.bytes.of_str("<tt><body><div><p begin=\"00:01.00\">First</p><p begin=\"00:02.00\">Second</p><p begin=\"00:03.00\">Third</p></div></body></tt>"),
+        )
+        let req_body: str = "{\"track\":{\"title\":\"Skyline\",\"artists\":[\"Nova\"],\"duration_ms\":180000}}"
+        let first: http.Response = app_call(.Post, "/api/v1/files/lyrics", "Content-Type: application/json\r\nX-Request-ID: p71-1\r\n", req_body)
+        assert first.status == 200u16
+        assert first.header(REQUEST_ID_HEADER) == .Some("p71-1")
+        let expected: str = "{\"plain\":\"First\\nSecond\\nThird\",\"synced\":\"[00:01.00]First\\n[00:02.00]Second\\n[00:03.00]Third\",\"has_timing\":true,\"line_count\":3}"
+        assert response_text(first) == expected
+        let calls_after_first: u64 = antra.upstream.UpstreamStubCtrl.call_count()
+        assert calls_after_first == 5u64
+
+        // Repeat call hits bounded lyrics cache with zero extra upstream calls
+        let second: http.Response = app_call(.Post, "/api/v1/files/lyrics", "Content-Type: application/json\r\nX-Request-ID: p71-2\r\n", req_body)
+        assert second.status == 200u16
+        assert response_text(second) == expected
+        assert antra.upstream.UpstreamStubCtrl.call_count() == calls_after_first
+
+        // Total miss across all providers (including keyed Musixmatch/Genius) returns truthful empty shape and leaks no secrets
+        stub_upstream_json(404u16, "") // lrclib exact
+        stub_upstream_json(404u16, "") // lrclib search
+        stub_upstream_json(404u16, "") // lyricsplus primary
+        stub_upstream_json(404u16, "") // lyricsplus fallback
+        stub_upstream_json(404u16, "") // boidu
+        stub_upstream_json(401u16, "bad SENTINEL_MXM_APP_KEY") // musixmatch subtitle
+        stub_upstream_json(401u16, "bad SENTINEL_MXM_APP_KEY") // musixmatch plain
+        stub_upstream_json(401u16, "bad SENTINEL_GENIUS_APP_KEY") // genius
+        let miss: http.Response = app_call(
+            .Post,
+            "/api/v1/files/lyrics",
+            "Content-Type: application/json\r\nX-Request-ID: p71-miss\r\n",
+            "{\"track\":{\"title\":\"Unknown\",\"artists\":[\"Nobody\"]}}",
+        )
+        assert miss.status == 200u16
+        assert response_text(miss) == "{\"plain\":null,\"synced\":null,\"has_timing\":false,\"line_count\":0}"
+        let cfg_resp: http.Response = app_call(.Get, "/api/v1/system/config", "X-Request-ID: p71-cfg\r\n")
+        assert cfg_resp.status == 200u16
+        assert !response_text(cfg_resp).contains("SENTINEL_")
     }
 }

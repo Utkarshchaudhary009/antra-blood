@@ -5,13 +5,95 @@ pub const LRCLIB_SEARCH_URL: str = "https://lrclib.net/api/search"
 pub const LRCRED_BASE_URL: str = "https://lrc.red/s/"
 pub const LYRICSPLUS_PRIMARY_HOST: str = "lyricsplus.binimum.org"
 pub const LYRICSPLUS_FALLBACK_HOST: str = "lyricsplus.prjktla.my.id"
+pub const BOIDU_BASE_URL: str = "https://lyrics-api.boidu.dev"
+pub const MUSIXMATCH_BASE_URL: str = "https://api.musixmatch.com/ws/1.1"
+pub const GENIUS_BASE_URL: str = "https://api.genius.com"
 pub const USER_AGENT: str = "Antra/1.0.0"
+
+pub const DEFAULT_LYRICS_CACHE_MAX_ENTRIES: u64 = 512u64
+pub const DEFAULT_LYRICS_CACHE_TTL_SECONDS: u64 = 86400u64
 
 const MAX_BODY_BYTES: u64 = 65536u64
 const MIN_SYNCED_LINES: i64 = 3i64
 const MAX_OVERRUN_SECONDS: f64 = 30.0
 const MAX_DURATION_DIFF_SECONDS: f64 = 15.0
 const MAX_LRCLIB_SEARCH_RESULTS: u64 = 10u64
+const MAX_EMBEDDED_LYRICS_SCAN_BYTES: u64 = 8388608u64
+const MAX_SIDECAR_LYRICS_BYTES: u64 = 524288u64
+const NS_PER_SECOND: u64 = 1000000000u64
+
+pub struct LyricsConfig {
+    pub boidu_base_url: str
+    pub apple_mirror_url: str
+    pub deezer_mirror_url: str
+    pub mirror_api_key: str
+    pub musixmatch_api_key: str
+    pub genius_api_token: str
+    pub cache_max_entries: u64
+    pub cache_ttl_seconds: u64
+}
+
+pub fn default_lyrics_config() -> LyricsConfig {
+    LyricsConfig {
+        boidu_base_url: "",
+        apple_mirror_url: "",
+        deezer_mirror_url: "",
+        mirror_api_key: "",
+        musixmatch_api_key: "",
+        genius_api_token: "",
+        cache_max_entries: DEFAULT_LYRICS_CACHE_MAX_ENTRIES,
+        cache_ttl_seconds: DEFAULT_LYRICS_CACHE_TTL_SECONDS,
+    }
+}
+
+pub fn lyrics_config_from_settings(settings: antra.config.Settings) -> LyricsConfig {
+    let max_entries: u64 = if settings.lyrics_cache_max_entries > 0i64 {
+        settings.lyrics_cache_max_entries.to_u64()
+    } else {
+        DEFAULT_LYRICS_CACHE_MAX_ENTRIES
+    }
+    let ttl_seconds: u64 = if settings.lyrics_cache_ttl_seconds >= 0i64 {
+        settings.lyrics_cache_ttl_seconds.to_u64()
+    } else {
+        DEFAULT_LYRICS_CACHE_TTL_SECONDS
+    }
+    LyricsConfig {
+        boidu_base_url: settings.boidu_lyrics_url.trim().clone(),
+        apple_mirror_url: settings.apple_mirror_url.trim().clone(),
+        deezer_mirror_url: settings.deezer_mirror_url.trim().clone(),
+        mirror_api_key: settings.mirror_api_key.trim().clone(),
+        musixmatch_api_key: settings.musixmatch_api_key.trim().clone(),
+        genius_api_token: settings.genius_api_token.trim().clone(),
+        cache_max_entries: max_entries,
+        cache_ttl_seconds: ttl_seconds,
+    }
+}
+
+pub struct LrcLintReport {
+    pub valid: bool
+    pub line_count: i64
+    pub has_word_tags: bool
+    pub has_overrun: bool
+    pub non_monotonic: bool
+    pub issues: Vec<str>
+}
+
+pub struct LyricsCacheEntry {
+    pub key: str
+    pub result: LyricsResult
+    pub stored_at_ns: u64
+    pub expires_at_ns: u64
+}
+
+priv struct LyricsCacheState {
+    entries: Vec<LyricsCacheEntry> = Vec.new()
+    max_entries: u64 = DEFAULT_LYRICS_CACHE_MAX_ENTRIES
+    ttl_seconds: u64 = DEFAULT_LYRICS_CACHE_TTL_SECONDS
+}
+
+pub struct LyricsCache {
+    state: std.sync.Shared<std.sync.Mutex<LyricsCacheState>>
+}
 
 pub struct LyricsTrack {
     pub title: str
@@ -39,6 +121,771 @@ pub fn empty_result() -> LyricsResult {
         synced: .None,
         has_timing: false,
         line_count: 0i64,
+    }
+}
+
+priv fn clone_result(res: LyricsResult) -> LyricsResult {
+    LyricsResult {
+        plain: res.plain.clone(),
+        synced: res.synced.clone(),
+        has_timing: res.has_timing,
+        line_count: res.line_count,
+    }
+}
+
+pub fn new_lyrics_cache(max_entries: u64, ttl_seconds: u64) -> LyricsCache {
+    LyricsCache {
+        state: std.sync.Shared.new_mutex<LyricsCacheState>(LyricsCacheState {
+            entries: Vec.new(),
+            max_entries,
+            ttl_seconds,
+        }),
+    }
+}
+
+pub fn release_lyrics_cache(move cache: LyricsCache) {
+    std.sync.Shared.release_mutex(move cache.state)
+}
+
+pub fn configure_lyrics_cache(cache: LyricsCache, max_entries: u64, ttl_seconds: u64) {
+    let _: () = std.sync.Shared.with_mutex<LyricsCacheState, ()>(
+        cache.state,
+        |mut st: LyricsCacheState| -> () {
+            st.max_entries = max_entries
+            st.ttl_seconds = ttl_seconds
+        },
+    )
+}
+
+pub fn lyrics_cache_key(track: LyricsTrack) -> str {
+    let isrc_part: str = match safe_isrc(track.isrc) {
+        .Some(c) => c,
+        .None => "",
+    }
+    let title_part: str = antra.catalog.normalize(track.title)
+    let artist_part: str = antra.catalog.normalize(track.primary_artist)
+    let album_part: str = antra.catalog.normalize(track.album)
+    let dur_part: str = match track_duration_seconds(track) {
+        .Some(secs) => std.text.show(secs),
+        .None => "",
+    }
+    "i=${isrc_part}|t=${title_part}|a=${artist_part}|al=${album_part}|d=${dur_part}"
+}
+
+priv fn prune_expired_lyrics(mut st: LyricsCacheState, now_ns: u64) {
+    let kept: Vec<LyricsCacheEntry> = Vec.new()
+    for entry in st.entries {
+        if entry.expires_at_ns > now_ns {
+            kept.push(LyricsCacheEntry {
+                key: entry.key.clone(),
+                result: clone_result(entry.result),
+                stored_at_ns: entry.stored_at_ns,
+                expires_at_ns: entry.expires_at_ns,
+            })
+        }
+    }
+    st.entries = kept
+}
+
+pub fn lyrics_cache_get(cache: LyricsCache, key: str, now_ns: u64) -> Option<LyricsResult> {
+    std.sync.Shared.with_mutex<LyricsCacheState, Option<LyricsResult>>(
+        cache.state,
+        |mut st: LyricsCacheState| -> Option<LyricsResult> {
+            if st.ttl_seconds == 0u64 || st.max_entries == 0u64 {
+                return .None
+            }
+            prune_expired_lyrics(mut st, now_ns)
+            for entry in st.entries {
+                if entry.key == key && entry.expires_at_ns > now_ns {
+                    return .Some(clone_result(entry.result))
+                }
+            }
+            .None
+        },
+    )
+}
+
+pub fn lyrics_cache_put(cache: LyricsCache, key: str, result: LyricsResult, now_ns: u64) {
+    if result.plain is .None && result.synced is .None {
+        return
+    }
+    let _: () = std.sync.Shared.with_mutex<LyricsCacheState, ()>(
+        cache.state,
+        |mut st: LyricsCacheState| -> () {
+            if st.ttl_seconds == 0u64 || st.max_entries == 0u64 {
+                return
+            }
+            prune_expired_lyrics(mut st, now_ns)
+            let dedup: Vec<LyricsCacheEntry> = Vec.new()
+            for existing in st.entries {
+                if existing.key != key {
+                    dedup.push(LyricsCacheEntry {
+                        key: existing.key.clone(),
+                        result: clone_result(existing.result),
+                        stored_at_ns: existing.stored_at_ns,
+                        expires_at_ns: existing.expires_at_ns,
+                    })
+                }
+            }
+            let max_u64: u64 = 18446744073709551615u64
+            let ttl_ns: u64 = if st.ttl_seconds > max_u64 / NS_PER_SECOND {
+                max_u64
+            } else {
+                st.ttl_seconds * NS_PER_SECOND
+            }
+            let expires_at_ns: u64 = if max_u64 - now_ns < ttl_ns {
+                max_u64
+            } else {
+                now_ns + ttl_ns
+            }
+            dedup.push(LyricsCacheEntry {
+                key: key.clone(),
+                result: clone_result(result),
+                stored_at_ns: now_ns,
+                expires_at_ns,
+            })
+            let len: u64 = dedup.len()
+            if len > st.max_entries {
+                let drop_count: u64 = len - st.max_entries
+                let trimmed: Vec<LyricsCacheEntry> = Vec.new()
+                for i in drop_count..len {
+                    let e: LyricsCacheEntry = dedup[i].clone()
+                    trimmed.push(LyricsCacheEntry {
+                        key: e.key,
+                        result: clone_result(e.result),
+                        stored_at_ns: e.stored_at_ns,
+                        expires_at_ns: e.expires_at_ns,
+                    })
+                }
+                st.entries = trimmed
+            } else {
+                st.entries = dedup
+            }
+        },
+    )
+}
+
+pub fn lyrics_cache_len(cache: LyricsCache) -> u64 {
+    std.sync.Shared.with_mutex<LyricsCacheState, u64>(
+        cache.state,
+        |mut st: LyricsCacheState| -> u64 { st.entries.len() },
+    )
+}
+
+priv fn find_opt(haystack: str, needle: str) -> Option<u64> {
+    try {
+        .Some(haystack.find(needle)?)
+    } catch {
+        std.NotFound { .. } => .None,
+    }
+}
+
+pub fn redact_secret(text: str, secret: str) -> str {
+    let trimmed: str = secret.trim()
+    if trimmed.len() == 0u64 || !text.contains(trimmed) {
+        return text.clone()
+    }
+    let out: str = ""
+    let cursor: u64 = 0u64
+    let n: u64 = text.len()
+    let s_len: u64 = trimmed.len()
+    while cursor < n {
+        let rest: str = text[cursor..n].clone()
+        match find_opt(rest, trimmed) {
+            .Some(rel) => {
+                if rel > 0u64 {
+                    out.push(rest[0u64..rel].clone())
+                }
+                out.push("[redacted]")
+                cursor = cursor + rel + s_len
+            },
+            .None => {
+                out.push(rest)
+                break
+            },
+        }
+    }
+    out
+}
+
+pub fn sanitize_lyrics_error(err: antra.errors.AppError, cfg: LyricsConfig) -> antra.errors.AppError {
+    let msg: str = redact_secret(err.message, cfg.musixmatch_api_key)
+    msg = redact_secret(msg, cfg.genius_api_token)
+    msg = redact_secret(msg, cfg.mirror_api_key)
+    antra.errors.AppError {
+        code: err.code.clone(),
+        status: err.status,
+        message: msg,
+        details: .None,
+    }
+}
+
+pub fn normalize_newlines(text: str) -> str {
+    if text.len() == 0u64 || !text.contains("\r") {
+        return text.clone()
+    }
+    let out: str = ""
+    let prev_cr: bool = false
+    for c in text.chars() {
+        let cp: u32 = c
+        if cp == 13u32 {
+            out.push_scalar(10u32)
+            prev_cr = true
+        } else if cp == 10u32 {
+            if !prev_cr {
+                out.push_scalar(10u32)
+            }
+            prev_cr = false
+        } else {
+            out.push_scalar(cp)
+            prev_cr = false
+        }
+    }
+    out
+}
+
+priv fn has_word_timestamp_tags(lrc: str) -> bool {
+    if !lrc.contains("<") {
+        return false
+    }
+    let i: u64 = 0u64
+    let n: u64 = lrc.len()
+    while i < n {
+        if lrc.byte(i) == 60u8 {
+            if parse_timestamp_at(lrc, i, 60u8, 62u8) is .Some(_) {
+                return true
+            }
+        }
+        i += 1u64
+    }
+    false
+}
+
+priv fn is_lrc_metadata_line(trimmed: str) -> bool {
+    if !trimmed.starts_with("[") || !trimmed.ends_with("]") {
+        return false
+    }
+    if parse_timestamp_at(trimmed, 0u64, 91u8, 93u8) is .Some(_) {
+        return false
+    }
+    let close_pos: u64 = trimmed.find("]") ?? trimmed.len()
+    if close_pos != trimmed.len() - 1u64 {
+        return false
+    }
+    match find_opt(trimmed[1u64..close_pos].clone(), ":") {
+        .Some(colon) => colon > 0u64,
+        .None => false,
+    }
+}
+
+pub fn strip_lrc_timestamps(lrc: str) -> str {
+    let norm: str = normalize_newlines(strip_word_tags(lrc))
+    let out: str = ""
+    let first: bool = true
+    for line in norm.split("\n") {
+        let trimmed: str = line.trim()
+        if trimmed.len() == 0u64 {
+            continue
+        }
+        if is_lrc_metadata_line(trimmed) {
+            continue
+        }
+        let body: str = match strip_leading_lrc_stamps(trimmed) {
+            .Some(text) => text,
+            .None => trimmed,
+        }
+        if body.len() > 0u64 {
+            if !first {
+                out.push_scalar(10u32)
+            }
+            first = false
+            out.push(body)
+        }
+    }
+    out
+}
+
+pub fn lint_lrc(lrc: str, duration_ms: Option<i64>) -> LrcLintReport {
+    let norm: str = normalize_newlines(lrc).trim()
+    let issues: Vec<str> = Vec.new()
+    if norm.len() == 0u64 {
+        issues.push("empty LRC content")
+        return LrcLintReport {
+            valid: false,
+            line_count: 0i64,
+            has_word_tags: false,
+            has_overrun: false,
+            non_monotonic: false,
+            issues,
+        }
+    }
+    let has_word: bool = has_word_timestamp_tags(norm)
+    if has_word {
+        issues.push("contains inline word-level timestamps")
+    }
+    let flat: str = strip_word_tags(norm)
+    let line_count: i64 = 0i64
+    let prev_ms: Option<i64> = .None
+    let non_monotonic: bool = false
+    for line in flat.split("\n") {
+        let trimmed: str = line.trim()
+        if trimmed.len() == 0u64 {
+            continue
+        }
+        if trimmed.byte(0u64) == 91u8 {
+            match parse_timestamp_at(trimmed, 0u64, 91u8, 93u8) {
+                .Some((_, ms)) => {
+                    line_count += 1i64
+                    match prev_ms {
+                        .Some(prev) => {
+                            if ms < prev {
+                                non_monotonic = true
+                            }
+                        },
+                        .None => {},
+                    }
+                    prev_ms = .Some(ms)
+                },
+                .None => {},
+            }
+        }
+    }
+    if non_monotonic {
+        issues.push("timestamps are not monotonic")
+    }
+    if line_count < MIN_SYNCED_LINES {
+        issues.push("fewer than ${std.text.show(MIN_SYNCED_LINES)} synced lines")
+    }
+    let has_overrun: bool = false
+    match duration_ms {
+        .Some(dur_ms) => {
+            if dur_ms > 0i64 {
+                match last_lrc_timestamp_seconds(flat) {
+                    .Some(last_s) => {
+                        let dur_s: f64 = dur_ms.to_f64() / 1000.0
+                        if last_s > dur_s + MAX_OVERRUN_SECONDS {
+                            has_overrun = true
+                            issues.push("last timestamp overruns track duration by more than 30s")
+                        }
+                    },
+                    .None => {},
+                }
+            }
+        },
+        .None => {},
+    }
+    let valid: bool = line_count >= MIN_SYNCED_LINES && !has_overrun
+    LrcLintReport {
+        valid,
+        line_count,
+        has_word_tags: has_word,
+        has_overrun,
+        non_monotonic,
+        issues,
+    }
+}
+
+pub fn validate_and_clean_lrc(lrc: str, duration_ms: Option<i64>) -> Option<str> {
+    let cleaned: str = strip_word_tags(normalize_newlines(lrc)).trim()
+    if cleaned.len() == 0u64 {
+        return .None
+    }
+    let report: LrcLintReport = lint_lrc(cleaned, duration_ms)
+    if report.valid {
+        .Some(cleaned)
+    } else {
+        .None
+    }
+}
+
+priv fn hex_val(b: u8) -> Option<u32> {
+    if b >= 48u8 && b <= 57u8 {
+        .Some((b - 48u8).to_u32())
+    } else if b >= 65u8 && b <= 70u8 {
+        .Some((b - 55u8).to_u32())
+    } else if b >= 97u8 && b <= 102u8 {
+        .Some((b - 87u8).to_u32())
+    } else {
+        .None
+    }
+}
+
+priv fn parse_numeric_entity(entity: str) -> Option<u32> {
+    if entity.starts_with("#x") || entity.starts_with("#X") {
+        let val: u32 = 0u32
+        let digits: u64 = 0u64
+        for i in 2..entity.len() {
+            match hex_val(entity.byte(i)) {
+                .Some(d) => {
+                    if val > 0x10ffffu32 / 16u32 { return .None }
+                    val = val * 16u32 + d
+                    digits += 1u64
+                },
+                .None => return .None,
+            }
+        }
+        if digits == 0u64 { .None } else { .Some(val) }
+    } else if entity.starts_with("#") {
+        let val: u32 = 0u32
+        let digits: u64 = 0u64
+        for i in 1..entity.len() {
+            let b: u8 = entity.byte(i)
+            if b >= 48u8 && b <= 57u8 {
+                if val > 0x10ffffu32 / 10u32 { return .None }
+                val = val * 10u32 + (b - 48u8).to_u32()
+                digits += 1u64
+            } else {
+                return .None
+            }
+        }
+        if digits == 0u64 { .None } else { .Some(val) }
+    } else {
+        .None
+    }
+}
+
+priv fn valid_unicode_scalar(cp: u32) -> bool {
+    cp > 0u32 && cp <= 0x10ffffu32 && !(cp >= 0xd800u32 && cp <= 0xdfffu32)
+}
+
+pub fn unescape_xml_text(raw: str) -> str {
+    if !raw.contains("&") {
+        return raw.clone()
+    }
+    let out: str = ""
+    let i: u64 = 0u64
+    let n: u64 = raw.len()
+    while i < n {
+        let b: u8 = raw.byte(i)
+        if b == 38u8 {
+            let semi: u64 = i + 1u64
+            while semi < n && semi - i <= 12u64 && raw.byte(semi) != 59u8 {
+                semi += 1u64
+            }
+            if semi < n && raw.byte(semi) == 59u8 {
+                let ent: str = raw[i + 1u64..semi].clone()
+                if ent == "amp" {
+                    out.push_scalar(38u32)
+                    i = semi + 1u64
+                    continue
+                } else if ent == "lt" {
+                    out.push_scalar(60u32)
+                    i = semi + 1u64
+                    continue
+                } else if ent == "gt" {
+                    out.push_scalar(62u32)
+                    i = semi + 1u64
+                    continue
+                } else if ent == "quot" {
+                    out.push_scalar(34u32)
+                    i = semi + 1u64
+                    continue
+                } else if ent == "apos" {
+                    out.push_scalar(39u32)
+                    i = semi + 1u64
+                    continue
+                } else {
+                    match parse_numeric_entity(ent) {
+                        .Some(cp) => {
+                            if valid_unicode_scalar(cp) {
+                                out.push_scalar(cp)
+                                i = semi + 1u64
+                                continue
+                            }
+                        },
+                        .None => {},
+                    }
+                }
+            }
+        }
+        // Copy a full UTF-8 scalar safely without pushing raw bytes >= 128
+        if b < 128u8 {
+            out.push_scalar(b.to_u32())
+            i += 1u64
+        } else {
+            let end_char: u64 = i + 1u64
+            while end_char < n && (raw.byte(end_char) & 0xc0u8) == 0x80u8 {
+                end_char += 1u64
+            }
+            out.push(raw[i..end_char].clone())
+            i = end_char
+        }
+    }
+    out
+}
+
+priv fn parse_decimal_fraction_ms(frac: str) -> i64 {
+    let ms: i64 = 0i64
+    let digits: u64 = 0u64
+    for i in 0..frac.len() {
+        let b: u8 = frac.byte(i)
+        if !is_digit(b) {
+            break
+        }
+        if digits < 3u64 {
+            ms = ms * 10i64 + (b - 48u8).to_i64()
+            digits += 1u64
+        }
+    }
+    if digits == 1u64 {
+        ms * 100i64
+    } else if digits == 2u64 {
+        ms * 10i64
+    } else {
+        ms
+    }
+}
+
+priv fn parse_nonneg_i64_digits(text: str) -> Option<i64> {
+    if text.len() == 0u64 {
+        return .None
+    }
+    let val: i64 = 0i64
+    for i in 0..text.len() {
+        let b: u8 = text.byte(i)
+        if !is_digit(b) {
+            return .None
+        }
+        if val > 900000000i64 {
+            return .None
+        }
+        val = val * 10i64 + (b - 48u8).to_i64()
+    }
+    .Some(val)
+}
+
+pub fn parse_ttml_time_ms(raw: str) -> Option<i64> {
+    let t: str = std.text.ascii_lower_str(raw.trim())
+    if t.len() == 0u64 {
+        return .None
+    }
+    if t.ends_with("ms") {
+        let num: str = t[..t.len() - 2u64].trim()
+        match find_opt(num, ".") {
+            .Some(dot) => {
+                let whole: i64 = parse_nonneg_i64_digits(num[..dot].clone())?
+                return .Some(whole)
+            },
+            .None => return parse_nonneg_i64_digits(num),
+        }
+    }
+    if t.ends_with("s") {
+        let num: str = t[..t.len() - 1u64].trim()
+        match find_opt(num, ".") {
+            .Some(dot) => {
+                let whole: i64 = parse_nonneg_i64_digits(num[..dot].clone())?
+                let frac: i64 = parse_decimal_fraction_ms(num[dot + 1u64..].clone())
+                return .Some(whole * 1000i64 + frac)
+            },
+            .None => {
+                let whole: i64 = parse_nonneg_i64_digits(num)?
+                return .Some(whole * 1000i64)
+            },
+        }
+    }
+    if t.ends_with("m") {
+        let num: str = t[..t.len() - 1u64].trim()
+        let mins: i64 = parse_nonneg_i64_digits(num)?
+        return .Some(mins * 60000i64)
+    }
+    // Clock format: HH:MM:SS(.mmm) | MM:SS(.mmm) | SS(.mmm)
+    let main_part: str = t.clone()
+    let frac_ms: i64 = 0i64
+    match find_opt(t, ".") {
+        .Some(dot) => {
+            main_part = t[..dot].clone()
+            frac_ms = parse_decimal_fraction_ms(t[dot + 1u64..].clone())
+        },
+        .None => {},
+    }
+    let parts: Vec<i64> = Vec.new()
+    for seg in main_part.split(":") {
+        parts.push(parse_nonneg_i64_digits(seg.trim())?)
+    }
+    if parts.len() == 3u64 {
+        .Some(((parts[0u64] * 3600i64) + (parts[1u64] * 60i64) + parts[2u64]) * 1000i64 + frac_ms)
+    } else if parts.len() == 2u64 {
+        .Some(((parts[0u64] * 60i64) + parts[1u64]) * 1000i64 + frac_ms)
+    } else if parts.len() == 1u64 {
+        .Some(parts[0u64] * 1000i64 + frac_ms)
+    } else {
+        .None
+    }
+}
+
+priv fn extract_xml_attr(tag_attrs: str, name: str) -> Option<str> {
+    let target: str = std.text.ascii_lower_str(name)
+    let n: u64 = tag_attrs.len()
+    let i: u64 = 0u64
+    while i < n {
+        while i < n && (tag_attrs.byte(i) == 32u8 || tag_attrs.byte(i) == 9u8 || tag_attrs.byte(i) == 10u8 || tag_attrs.byte(i) == 13u8) {
+            i += 1u64
+        }
+        if i >= n { break }
+        let name_start: u64 = i
+        while i < n && tag_attrs.byte(i) != 61u8 && tag_attrs.byte(i) != 32u8 && tag_attrs.byte(i) != 9u8 && tag_attrs.byte(i) != 10u8 && tag_attrs.byte(i) != 13u8 && tag_attrs.byte(i) != 47u8 {
+            i += 1u64
+        }
+        let attr_name: str = std.text.ascii_lower_str(tag_attrs[name_start..i].clone())
+        while i < n && (tag_attrs.byte(i) == 32u8 || tag_attrs.byte(i) == 9u8 || tag_attrs.byte(i) == 10u8 || tag_attrs.byte(i) == 13u8) {
+            i += 1u64
+        }
+        if i >= n || tag_attrs.byte(i) != 61u8 {
+            continue
+        }
+        i += 1u64
+        while i < n && (tag_attrs.byte(i) == 32u8 || tag_attrs.byte(i) == 9u8 || tag_attrs.byte(i) == 10u8 || tag_attrs.byte(i) == 13u8) {
+            i += 1u64
+        }
+        if i >= n { break }
+        let quote: u8 = tag_attrs.byte(i)
+        if quote == 34u8 || quote == 39u8 {
+            i += 1u64
+            let val_start: u64 = i
+            while i < n && tag_attrs.byte(i) != quote {
+                i += 1u64
+            }
+            let val: str = tag_attrs[val_start..i].clone()
+            if i < n { i += 1u64 }
+            if attr_name == target {
+                return .Some(unescape_xml_text(val))
+            }
+        } else {
+            let val_start: u64 = i
+            while i < n && tag_attrs.byte(i) != 32u8 && tag_attrs.byte(i) != 9u8 && tag_attrs.byte(i) != 10u8 && tag_attrs.byte(i) != 13u8 && tag_attrs.byte(i) != 62u8 {
+                i += 1u64
+            }
+            let val: str = tag_attrs[val_start..i].clone()
+            if attr_name == target {
+                return .Some(unescape_xml_text(val))
+            }
+        }
+    }
+    .None
+}
+
+priv fn strip_ttml_inner_text(inner: str) -> str {
+    let out: str = ""
+    let i: u64 = 0u64
+    let n: u64 = inner.len()
+    while i < n {
+        let b: u8 = inner.byte(i)
+        if b == 60u8 {
+            let close: u64 = i + 1u64
+            while close < n && inner.byte(close) != 62u8 {
+                close += 1u64
+            }
+            if close < n {
+                let tag: str = std.text.ascii_lower_str(inner[i + 1u64..close].trim())
+                if tag.starts_with("br") {
+                    out.push_scalar(32u32)
+                }
+                i = close + 1u64
+                continue
+            }
+        }
+        if b < 128u8 {
+            out.push_scalar(b.to_u32())
+            i += 1u64
+        } else {
+            let end_char: u64 = i + 1u64
+            while end_char < n && (inner.byte(end_char) & 0xc0u8) == 0x80u8 {
+                end_char += 1u64
+            }
+            out.push(inner[i..end_char].clone())
+            i = end_char
+        }
+    }
+    normalize_inline_text(unescape_xml_text(out))
+}
+
+priv fn is_ttml_p_open(text: str, pos: u64) -> bool {
+    let n: u64 = text.len()
+    if pos + 2u64 >= n || text.byte(pos) != 60u8 {
+        return false
+    }
+    let ch: u8 = text.byte(pos + 1u64)
+    if ch != 112u8 && ch != 80u8 {
+        return false
+    }
+    let after: u8 = text.byte(pos + 2u64)
+    after == 32u8 || after == 9u8 || after == 10u8 || after == 13u8 || after == 62u8 || after == 47u8
+}
+
+priv fn is_ttml_p_close(text: str, pos: u64) -> bool {
+    let n: u64 = text.len()
+    if pos + 3u64 >= n || text.byte(pos) != 60u8 || text.byte(pos + 1u64) != 47u8 {
+        return false
+    }
+    let ch: u8 = text.byte(pos + 2u64)
+    if ch != 112u8 && ch != 80u8 {
+        return false
+    }
+    let after: u8 = text.byte(pos + 3u64)
+    after == 62u8 || after == 32u8 || after == 9u8 || after == 10u8 || after == 13u8
+}
+
+pub fn ttml_to_lrc(ttml: str) -> Option<(str, str)> {
+    let norm: str = normalize_newlines(ttml)
+    if norm.len() == 0u64 || !norm.contains("<") {
+        return .None
+    }
+    let timed: Vec<TimedLine> = Vec.new()
+    let i: u64 = 0u64
+    let n: u64 = norm.len()
+    while i < n {
+        if norm.byte(i) == 60u8 && is_ttml_p_open(norm, i) {
+            let gt: u64 = i + 2u64
+            while gt < n && norm.byte(gt) != 62u8 {
+                gt += 1u64
+            }
+            if gt >= n {
+                break
+            }
+            let attrs: str = norm[i + 2u64..gt].clone()
+            let self_closing: bool = attrs.trim().ends_with("/")
+            if self_closing {
+                i = gt + 1u64
+                continue
+            }
+            let inner_start: u64 = gt + 1u64
+            let j: u64 = inner_start
+            while j < n && !is_ttml_p_close(norm, j) {
+                j += 1u64
+            }
+            if j >= n {
+                break
+            }
+            let inner: str = norm[inner_start..j].clone()
+            let close_gt: u64 = j + 3u64
+            while close_gt < n && norm.byte(close_gt) != 62u8 {
+                close_gt += 1u64
+            }
+            match extract_xml_attr(attrs, "begin") {
+                .Some(begin_raw) => match parse_ttml_time_ms(begin_raw) {
+                    .Some(ms) => {
+                        let line_text: str = strip_ttml_inner_text(inner)
+                        if line_text.len() > 0u64 {
+                            timed.push(TimedLine { time_ms: ms, text: line_text })
+                        }
+                    },
+                    .None => {},
+                },
+                .None => {},
+            }
+            i = if close_gt < n { close_gt + 1u64 } else { n }
+            continue
+        }
+        i += 1u64
+    }
+    if timed.len() == 0u64 {
+        return .None
+    }
+    let pair: (str, str) = lines_to_lrc(timed)
+    if pair.1.len() == 0u64 {
+        .None
+    } else {
+        .Some(pair)
     }
 }
 
@@ -732,10 +1579,391 @@ priv fn track_duration_seconds(track: LyricsTrack) -> Option<i64> {
     }
 }
 
-priv fn lyrics_get(url: str) -> antra.upstream.UpstreamResponse needs { antra.upstream.UpstreamHttp } fails { antra.errors.AppError } {
+priv fn parse_json_opt(text: str) -> Option<std.json.Value> {
+    if text.trim().len() == 0u64 {
+        return .None
+    }
+    try {
+        .Some(std.json.Value.parse(text)?)
+    } catch {
+        std.json.Bad { .. } => .None,
+    }
+}
+
+priv fn lyrics_get_with_headers(
+    url: str,
+    extra_headers: Vec<(str, str)>,
+) -> antra.upstream.UpstreamResponse needs { antra.upstream.UpstreamHttp } fails { antra.errors.AppError } {
     let req: antra.upstream.UpstreamRequest = antra.upstream.UpstreamRequest.get(url)
         .with_header("User-Agent", USER_AGENT)
+    for pair in extra_headers {
+        req = req.with_header(pair.0, pair.1)
+    }
     antra.upstream.UpstreamHttp.send(req)?
+}
+
+priv fn lyrics_get(url: str) -> antra.upstream.UpstreamResponse needs { antra.upstream.UpstreamHttp } fails { antra.errors.AppError } {
+    let empty: Vec<(str, str)> = Vec.new()
+    lyrics_get_with_headers(url, empty)?
+}
+
+priv fn mirror_headers(api_key: str) -> Vec<(str, str)> {
+    let out: Vec<(str, str)> = Vec.new()
+    let trimmed: str = api_key.trim()
+    if trimmed.len() > 0u64 {
+        out.push(("X-API-Key", trimmed))
+    }
+    out
+}
+
+priv fn parse_timed_line_array(val: std.json.Value) -> Option<(str, str)> {
+    let timed: Vec<TimedLine> = Vec.new()
+    match val {
+        .List { items } => {
+            for i in 0..std.buf.len(items) {
+                let row: std.json.Value = items[i].clone()
+                let t_ms_opt: Option<i64> = match field_positive_i64(row, "time") {
+                    .Some(ms) => .Some(ms),
+                    .None => match field_positive_i64(row, "startTimeMs") {
+                        .Some(ms) => .Some(ms),
+                        .None => match field_positive_i64(row, "milliseconds") {
+                            .Some(ms) => .Some(ms),
+                            .None => match field_opt_str(row, "startTimeMs") {
+                                .Some(s) => parse_nonneg_i64_digits(s),
+                                .None => match field_opt_str(row, "milliseconds") {
+                                    .Some(s) => parse_nonneg_i64_digits(s),
+                                    .None => match field_opt_str(row, "lrc_timestamp") {
+                                        .Some(stamp) => match parse_timestamp_at(stamp, 0u64, 91u8, 93u8) {
+                                            .Some((_, ms)) => .Some(ms),
+                                            .None => .None,
+                                        },
+                                        .None => .None,
+                                    },
+                                },
+                            },
+                        },
+                    },
+                }
+                let line_text: str = field_str(row, "text")
+                if line_text.len() == 0u64 {
+                    line_text = field_str(row, "words")
+                }
+                if line_text.len() == 0u64 {
+                    line_text = field_str(row, "line")
+                }
+                if line_text.len() == 0u64 {
+                    line_text = field_str(row, "content")
+                }
+                match t_ms_opt {
+                    .Some(ms) => {
+                        if line_text.len() > 0u64 {
+                            timed.push(TimedLine { time_ms: ms, text: line_text })
+                        }
+                    },
+                    .None => {
+                        // Allow explicit zero-millisecond first line
+                        let is_zero: bool = match object_field(row, "time") {
+                            .Some(v) => v.as_i64() == .Some(0i64),
+                            .None => false,
+                        }
+                        if is_zero && line_text.len() > 0u64 {
+                            timed.push(TimedLine { time_ms: 0i64, text: line_text })
+                        }
+                    },
+                }
+            }
+        },
+        _ => return .None,
+    }
+    if timed.len() == 0u64 {
+        return .None
+    }
+    let pair: (str, str) = lines_to_lrc(timed)
+    if pair.1.len() == 0u64 {
+        .None
+    } else {
+        .Some(pair)
+    }
+}
+
+priv fn parse_candidate_from_body(body: str) -> Option<CandidatePair> {
+    let trimmed: str = body.trim()
+    if trimmed.len() == 0u64 {
+        return .None
+    }
+    if trimmed.starts_with("<") {
+        match ttml_to_lrc(trimmed) {
+            .Some(pair) => return .Some(CandidatePair { plain: pair.0, synced: pair.1 }),
+            .None => return .None,
+        }
+    }
+    if trimmed.starts_with("[") {
+        let synced: str = strip_word_tags(normalize_newlines(trimmed)).trim()
+        let plain: str = plain_from_synced(synced)
+        if synced.len() > 0u64 && count_synced_lines(synced) > 0i64 {
+            return .Some(CandidatePair { plain, synced })
+        }
+        return .None
+    }
+    let parsed: std.json.Value = parse_json_opt(trimmed)?
+    let ttml_field: str = match field_opt_str(parsed, "ttml") {
+        .Some(s) => s,
+        .None => match object_field(parsed, "data") {
+            .Some(d) => field_opt_str(d, "ttml") ?? "",
+            .None => "",
+        },
+    }
+    if ttml_field.len() > 0u64 {
+        match ttml_to_lrc(ttml_field) {
+            .Some(pair) => return .Some(CandidatePair { plain: pair.0, synced: pair.1 }),
+            .None => {},
+        }
+    }
+    let synced_str: str = field_opt_str(parsed, "syncedLyrics")
+        ?? (field_opt_str(parsed, "synced")
+            ?? (field_opt_str(parsed, "lrc") ?? ""))
+    let plain_str: str = field_opt_str(parsed, "plainLyrics")
+        ?? (field_opt_str(parsed, "plain") ?? "")
+    if synced_str.len() > 0u64 {
+        let clean_synced: str = strip_word_tags(normalize_newlines(synced_str)).trim()
+        let p_out: str = if plain_str.len() > 0u64 {
+            normalize_newlines(plain_str).trim()
+        } else {
+            plain_from_synced(clean_synced)
+        }
+        return .Some(CandidatePair { plain: p_out, synced: clean_synced })
+    }
+    match object_field(parsed, "lyrics") {
+        .Some(val) => match val {
+            .List { .. } => match parse_timed_line_array(val) {
+                .Some(pair) => return .Some(CandidatePair { plain: pair.0, synced: pair.1 }),
+                .None => {},
+            },
+            .Str { value } => {
+                if plain_str.len() == 0u64 {
+                    plain_str = value.trim()
+                }
+            },
+            _ => {},
+        },
+        .None => {},
+    }
+    match object_field(parsed, "lines") {
+        .Some(val) => match parse_timed_line_array(val) {
+            .Some(pair) => return .Some(CandidatePair { plain: pair.0, synced: pair.1 }),
+            .None => {},
+        },
+        .None => {},
+    }
+    if plain_str.len() > 0u64 {
+        return .Some(CandidatePair { plain: normalize_newlines(plain_str).trim(), synced: "" })
+    }
+    .None
+}
+
+priv fn fetch_boidu(
+    base_url: str,
+    track: LyricsTrack,
+) -> Option<CandidatePair> needs { antra.upstream.UpstreamHttp } fails { antra.errors.AppError } {
+    let base: str = base_url.trim()
+    if base.len() == 0u64 {
+        return .None
+    }
+    let qs: str = ""
+    push_query_param(mut qs, "s", track.title)
+    if track.primary_artist.len() > 0u64 {
+        push_query_param(mut qs, "a", track.primary_artist)
+    }
+    if track.album.len() > 0u64 {
+        push_query_param(mut qs, "al", track.album)
+    }
+    match track_duration_seconds(track) {
+        .Some(secs) => push_query_param(mut qs, "d", std.text.show(secs)),
+        .None => {},
+    }
+    let resp: antra.upstream.UpstreamResponse = lyrics_get("${base}/getLyrics?${qs}")?
+    if resp.status != 200u16 {
+        return .None
+    }
+    parse_candidate_from_body(resp.text()?)
+}
+
+priv fn fetch_mirror_lyrics(
+    base_url: str,
+    api_key: str,
+    track: LyricsTrack,
+) -> Option<CandidatePair> needs { antra.upstream.UpstreamHttp } fails { antra.errors.AppError } {
+    let base: str = base_url.trim()
+    if base.len() == 0u64 {
+        return .None
+    }
+    let qs: str = ""
+    push_query_param(mut qs, "title", track.title)
+    if track.primary_artist.len() > 0u64 {
+        push_query_param(mut qs, "artist", track.primary_artist)
+    }
+    if track.album.len() > 0u64 {
+        push_query_param(mut qs, "album", track.album)
+    }
+    if track.isrc.len() > 0u64 {
+        push_query_param(mut qs, "isrc", track.isrc)
+    }
+    match track_duration_seconds(track) {
+        .Some(secs) => push_query_param(mut qs, "duration", std.text.show(secs)),
+        .None => {},
+    }
+    let resp: antra.upstream.UpstreamResponse = lyrics_get_with_headers(
+        "${base}/api/lyrics?${qs}",
+        mirror_headers(api_key),
+    )?
+    if resp.status != 200u16 {
+        return .None
+    }
+    parse_candidate_from_body(resp.text()?)
+}
+
+priv fn musixmatch_body(parsed: std.json.Value) -> Option<std.json.Value> {
+    let msg: std.json.Value = object_field(parsed, "message")?
+    match object_field(msg, "header") {
+        .Some(hdr) => {
+            match field_positive_i64(hdr, "status_code") {
+                .Some(code) => if code != 200i64 { return .None },
+                .None => {},
+            }
+        },
+        .None => {},
+    }
+    object_field(msg, "body")
+}
+
+priv fn fetch_musixmatch_subtitle(
+    api_key: str,
+    track: LyricsTrack,
+) -> Option<CandidatePair> needs { antra.upstream.UpstreamHttp } fails { antra.errors.AppError } {
+    if api_key.trim().len() == 0u64 {
+        return .None
+    }
+    let qs: str = ""
+    push_query_param(mut qs, "q_track", track.title)
+    if track.primary_artist.len() > 0u64 {
+        push_query_param(mut qs, "q_artist", track.primary_artist)
+    }
+    push_query_param(mut qs, "subtitle_format", "lrc")
+    push_query_param(mut qs, "apikey", api_key.trim())
+    let resp: antra.upstream.UpstreamResponse = lyrics_get("${MUSIXMATCH_BASE_URL}/matcher.subtitle.get?${qs}")?
+    if resp.status != 200u16 {
+        return .None
+    }
+    let parsed: std.json.Value = parse_json_opt(resp.text()?)?
+    let body: std.json.Value = musixmatch_body(parsed)?
+    let sub: std.json.Value = object_field(body, "subtitle")?
+    let raw_lrc: str = field_opt_str(sub, "subtitle_body")?
+    let synced: str = strip_word_tags(normalize_newlines(raw_lrc)).trim()
+    if synced.len() == 0u64 || count_synced_lines(synced) == 0i64 {
+        return .None
+    }
+    .Some(CandidatePair { plain: plain_from_synced(synced), synced })
+}
+
+priv fn fetch_musixmatch_plain(
+    api_key: str,
+    track: LyricsTrack,
+) -> Option<CandidatePair> needs { antra.upstream.UpstreamHttp } fails { antra.errors.AppError } {
+    if api_key.trim().len() == 0u64 {
+        return .None
+    }
+    let qs: str = ""
+    push_query_param(mut qs, "q_track", track.title)
+    if track.primary_artist.len() > 0u64 {
+        push_query_param(mut qs, "q_artist", track.primary_artist)
+    }
+    push_query_param(mut qs, "apikey", api_key.trim())
+    let resp: antra.upstream.UpstreamResponse = lyrics_get("${MUSIXMATCH_BASE_URL}/matcher.lyrics.get?${qs}")?
+    if resp.status != 200u16 {
+        return .None
+    }
+    let parsed: std.json.Value = parse_json_opt(resp.text()?)?
+    let body: std.json.Value = musixmatch_body(parsed)?
+    let lyr: std.json.Value = object_field(body, "lyrics")?
+    let raw_plain: str = field_opt_str(lyr, "lyrics_body")?
+    // Strip Musixmatch's trailing non-commercial disclaimer line when present.
+    let kept: str = ""
+    let first: bool = true
+    for line in normalize_newlines(raw_plain).split("\n") {
+        let low: str = std.text.ascii_lower_str(line.trim())
+        if low.starts_with("******* this lyrics is not for commercial use") {
+            break
+        }
+        if !first {
+            kept.push_scalar(10u32)
+        }
+        first = false
+        kept.push(line)
+    }
+    let clean: str = kept.trim()
+    if clean.len() == 0u64 {
+        return .None
+    }
+    .Some(CandidatePair { plain: clean, synced: "" })
+}
+
+priv fn fetch_genius(
+    token: str,
+    track: LyricsTrack,
+) -> Option<CandidatePair> needs { antra.upstream.UpstreamHttp } fails { antra.errors.AppError } {
+    let trimmed: str = token.trim()
+    if trimmed.len() == 0u64 {
+        return .None
+    }
+    let raw_q: str = if track.primary_artist.len() > 0u64 {
+        "${track.primary_artist} ${track.title}"
+    } else {
+        track.title
+    }
+    let qs: str = ""
+    push_query_param(mut qs, "q", raw_q.trim())
+    let headers: Vec<(str, str)> = Vec.new()
+    headers.push(("Authorization", "Bearer ${trimmed}"))
+    let resp: antra.upstream.UpstreamResponse = lyrics_get_with_headers("${GENIUS_BASE_URL}/search?${qs}", headers)?
+    if resp.status != 200u16 {
+        return .None
+    }
+    let parsed: std.json.Value = parse_json_opt(resp.text()?)?
+    let response_obj: std.json.Value = object_field(parsed, "response")?
+    match object_field(response_obj, "hits") {
+        .Some(val) => match val {
+            .List { items } => {
+                for i in 0..std.buf.len(items) {
+                    let hit: std.json.Value = items[i].clone()
+                    let result: std.json.Value = match object_field(hit, "result") {
+                        .Some(r) => r,
+                        .None => continue,
+                    }
+                    let title: str = field_str(result, "title")
+                    if tokens_overlap(track.title, title) < 0.6 {
+                        continue
+                    }
+                    if track.primary_artist.len() > 0u64 {
+                        let artist_name: str = match object_field(result, "primary_artist") {
+                            .Some(pa) => field_str(pa, "name"),
+                            .None => field_str(result, "artist_names"),
+                        }
+                        if artist_name.len() > 0u64 && tokens_overlap(track.primary_artist, artist_name) < 0.4 {
+                            continue
+                        }
+                    }
+                    let plain: str = field_opt_str(result, "lyrics")
+                        ?? (field_opt_str(result, "plain_lyrics") ?? "")
+                    if plain.len() > 0u64 {
+                        return .Some(CandidatePair { plain: normalize_newlines(plain).trim(), synced: "" })
+                    }
+                }
+            },
+            _ => return .None,
+        },
+        .None => return .None,
+    }
+    .None
 }
 
 priv struct CandidatePair {
@@ -1000,7 +2228,74 @@ priv fn consider_candidate(
 
 // Synced-first multi-provider waterfall matching antra/utils/lyrics.py.
 // Never settles for plain-only lyrics until every remaining provider has been tried.
+priv fn fetch_boidu_or_none(base_url: str, track: LyricsTrack) -> Option<CandidatePair> needs { antra.upstream.UpstreamHttp } {
+    let outcome: Result<Option<CandidatePair>, antra.errors.AppError> = try {
+        .Ok(fetch_boidu(base_url, track)?)
+    } catch {
+        err => .Err(err),
+    }
+    match outcome {
+        .Ok(value) => value,
+        .Err(_) => .None,
+    }
+}
+
+priv fn fetch_mirror_or_none(base_url: str, api_key: str, track: LyricsTrack) -> Option<CandidatePair> needs { antra.upstream.UpstreamHttp } {
+    let outcome: Result<Option<CandidatePair>, antra.errors.AppError> = try {
+        .Ok(fetch_mirror_lyrics(base_url, api_key, track)?)
+    } catch {
+        err => .Err(err),
+    }
+    match outcome {
+        .Ok(value) => value,
+        .Err(_) => .None,
+    }
+}
+
+priv fn fetch_musixmatch_subtitle_or_none(api_key: str, track: LyricsTrack) -> Option<CandidatePair> needs { antra.upstream.UpstreamHttp } {
+    let outcome: Result<Option<CandidatePair>, antra.errors.AppError> = try {
+        .Ok(fetch_musixmatch_subtitle(api_key, track)?)
+    } catch {
+        err => .Err(err),
+    }
+    match outcome {
+        .Ok(value) => value,
+        .Err(_) => .None,
+    }
+}
+
+priv fn fetch_musixmatch_plain_or_none(api_key: str, track: LyricsTrack) -> Option<CandidatePair> needs { antra.upstream.UpstreamHttp } {
+    let outcome: Result<Option<CandidatePair>, antra.errors.AppError> = try {
+        .Ok(fetch_musixmatch_plain(api_key, track)?)
+    } catch {
+        err => .Err(err),
+    }
+    match outcome {
+        .Ok(value) => value,
+        .Err(_) => .None,
+    }
+}
+
+priv fn fetch_genius_or_none(token: str, track: LyricsTrack) -> Option<CandidatePair> needs { antra.upstream.UpstreamHttp } {
+    let outcome: Result<Option<CandidatePair>, antra.errors.AppError> = try {
+        .Ok(fetch_genius(token, track)?)
+    } catch {
+        err => .Err(err),
+    }
+    match outcome {
+        .Ok(value) => value,
+        .Err(_) => .None,
+    }
+}
+
 pub fn fetch_lyrics(track: LyricsTrack) -> LyricsResult needs { antra.upstream.UpstreamHttp } {
+    fetch_lyrics_with_config(track, default_lyrics_config())
+}
+
+pub fn fetch_lyrics_with_config(
+    track: LyricsTrack,
+    cfg: LyricsConfig,
+) -> LyricsResult needs { antra.upstream.UpstreamHttp } {
     if track.title.len() == 0u64 {
         return empty_result()
     }
@@ -1104,10 +2399,662 @@ pub fn fetch_lyrics(track: LyricsTrack) -> LyricsResult needs { antra.upstream.U
         .None => {},
     }
 
+    // 7. boidu lyrics API (JSON, TTML, or LRC)
+    if cfg.boidu_base_url.len() > 0u64 {
+        match fetch_boidu_or_none(cfg.boidu_base_url, track) {
+            .Some(cand) => {
+                if consider_candidate(track, cand, mut best_plain) is .Some(done) {
+                    return done
+                }
+            },
+            .None => {},
+        }
+    }
+
+    // 8. Apple mirror lyrics (TTML -> LRC, JSON, or LRC)
+    if cfg.apple_mirror_url.len() > 0u64 {
+        match fetch_mirror_or_none(cfg.apple_mirror_url, cfg.mirror_api_key, track) {
+            .Some(cand) => {
+                if consider_candidate(track, cand, mut best_plain) is .Some(done) {
+                    return done
+                }
+            },
+            .None => {},
+        }
+    }
+
+    // 9. Deezer mirror lyrics (LRC or JSON)
+    if cfg.deezer_mirror_url.len() > 0u64 {
+        match fetch_mirror_or_none(cfg.deezer_mirror_url, cfg.mirror_api_key, track) {
+            .Some(cand) => {
+                if consider_candidate(track, cand, mut best_plain) is .Some(done) {
+                    return done
+                }
+            },
+            .None => {},
+        }
+    }
+
+    // 10. Musixmatch (strictly credential-gated; synced first, then plain)
+    if cfg.musixmatch_api_key.len() > 0u64 {
+        match fetch_musixmatch_subtitle_or_none(cfg.musixmatch_api_key, track) {
+            .Some(cand) => {
+                if consider_candidate(track, cand, mut best_plain) is .Some(done) {
+                    return done
+                }
+            },
+            .None => {},
+        }
+        if best_plain is .None {
+            match fetch_musixmatch_plain_or_none(cfg.musixmatch_api_key, track) {
+                .Some(cand) => {
+                    if consider_candidate(track, cand, mut best_plain) is .Some(done) {
+                        return done
+                    }
+                },
+                .None => {},
+            }
+        }
+    }
+
+    // 11. Genius (strictly credential-gated; plain fallback only)
+    if cfg.genius_api_token.len() > 0u64 && best_plain is .None {
+        match fetch_genius_or_none(cfg.genius_api_token, track) {
+            .Some(cand) => {
+                if consider_candidate(track, cand, mut best_plain) is .Some(done) {
+                    return done
+                }
+            },
+            .None => {},
+        }
+    }
+
     match best_plain {
         .Some(p) => build_result(.Some(p), .None),
         .None => empty_result(),
     }
+}
+
+pub fn fetch_lyrics_with_cache(
+    track: LyricsTrack,
+    cfg: LyricsConfig,
+    cache: LyricsCache,
+    now_ns: u64,
+) -> LyricsResult needs { antra.upstream.UpstreamHttp } {
+    if track.title.len() == 0u64 {
+        return empty_result()
+    }
+    configure_lyrics_cache(cache, cfg.cache_max_entries, cfg.cache_ttl_seconds)
+    let key: str = lyrics_cache_key(track)
+    match lyrics_cache_get(cache, key, now_ns) {
+        .Some(hit) => return hit,
+        .None => {},
+    }
+    let res: LyricsResult = fetch_lyrics_with_config(track, cfg)
+    if res.plain is .Some(_) || res.synced is .Some(_) {
+        lyrics_cache_put(cache, key, res, now_ns)
+    }
+    res
+}
+
+// ── Embedded & sidecar lyric reading ────────────────────────────────────────
+
+priv fn rd_u32_be(data: [u8], pos: u64) -> u64 {
+    if pos + 4u64 > data.len() { return 0u64 }
+    (data[pos].to_u64() << 24u64)
+        | (data[pos + 1u64].to_u64() << 16u64)
+        | (data[pos + 2u64].to_u64() << 8u64)
+        | data[pos + 3u64].to_u64()
+}
+
+priv fn rd_u32_le(data: [u8], pos: u64) -> u64 {
+    if pos + 4u64 > data.len() { return 0u64 }
+    data[pos].to_u64()
+        | (data[pos + 1u64].to_u64() << 8u64)
+        | (data[pos + 2u64].to_u64() << 16u64)
+        | (data[pos + 3u64].to_u64() << 24u64)
+}
+
+priv fn rd_u64_be(data: [u8], pos: u64) -> u64 {
+    if pos + 8u64 > data.len() { return 0u64 }
+    (rd_u32_be(data, pos) << 32u64) | rd_u32_be(data, pos + 4u64)
+}
+
+priv fn rd_syncsafe(data: [u8], pos: u64) -> u64 {
+    if pos + 4u64 > data.len() { return 0u64 }
+    ((data[pos].to_u64() & 127u64) << 21u64)
+        | ((data[pos + 1u64].to_u64() & 127u64) << 14u64)
+        | ((data[pos + 2u64].to_u64() & 127u64) << 7u64)
+        | (data[pos + 3u64].to_u64() & 127u64)
+}
+
+priv fn rd_u24_be(data: [u8], pos: u64) -> u64 {
+    if pos + 3u64 > data.len() { return 0u64 }
+    (data[pos].to_u64() << 16u64)
+        | (data[pos + 1u64].to_u64() << 8u64)
+        | data[pos + 2u64].to_u64()
+}
+
+priv fn decode_utf8_trimmed(bytes: [u8]) -> Option<str> {
+    if bytes.len() == 0u64 {
+        return .None
+    }
+    let text: str = normalize_newlines(std.text.from_utf8_lossy(bytes)).trim()
+    if text.len() == 0u64 { .None } else { .Some(text) }
+}
+
+priv fn decode_id3_payload_text(enc: u8, payload: [u8]) -> Option<str> {
+    if payload.len() == 0u64 {
+        return .None
+    }
+    if enc == 0u8 || enc == 3u8 {
+        return decode_utf8_trimmed(payload)
+    }
+    // UTF-16 (enc 1 with BOM, enc 2 BE)
+    let start: u64 = 0u64
+    let le: bool = false
+    if enc == 1u8 && payload.len() >= 2u64 {
+        if payload[0u64] == 0xffu8 && payload[1u64] == 0xfeu8 {
+            le = true
+            start = 2u64
+        } else if payload[0u64] == 0xfeu8 && payload[1u64] == 0xffu8 {
+            le = false
+            start = 2u64
+        }
+    }
+    let out: str = ""
+    let i: u64 = start
+    while i + 1u64 < payload.len() {
+        let cu: u32 = if le {
+            payload[i].to_u32() | (payload[i + 1u64].to_u32() << 8u32)
+        } else {
+            (payload[i].to_u32() << 8u32) | payload[i + 1u64].to_u32()
+        }
+        i += 2u64
+        if cu == 0u32 { break }
+        if cu >= 0xd800u32 && cu <= 0xdbffu32 && i + 1u64 < payload.len() {
+            let low: u32 = if le {
+                payload[i].to_u32() | (payload[i + 1u64].to_u32() << 8u32)
+            } else {
+                (payload[i].to_u32() << 8u32) | payload[i + 1u64].to_u32()
+            }
+            if low >= 0xdc00u32 && low <= 0xdfffu32 {
+                i += 2u64
+                let cp: u32 = 0x10000u32 + ((cu - 0xd800u32) << 10u32) + (low - 0xdc00u32)
+                out.push_scalar(cp)
+                continue
+            }
+        }
+        if valid_unicode_scalar(cu) {
+            out.push_scalar(cu)
+        }
+    }
+    let clean: str = normalize_newlines(out).trim()
+    if clean.len() == 0u64 { .None } else { .Some(clean) }
+}
+
+priv fn find_id3_nul(payload: [u8], start: u64, wide: bool) -> Option<(u64, u64)> {
+    let i: u64 = start
+    if wide {
+        while i + 1u64 < payload.len() {
+            if payload[i] == 0u8 && payload[i + 1u64] == 0u8 {
+                return .Some((i, i + 2u64))
+            }
+            i += 2u64
+        }
+    } else {
+        while i < payload.len() {
+            if payload[i] == 0u8 {
+                return .Some((i, i + 1u64))
+            }
+            i += 1u64
+        }
+    }
+    .None
+}
+
+priv fn read_flac_lyrics(data: [u8]) -> (Option<str>, Option<str>) {
+    let plain: Option<str> = .None
+    let synced: Option<str> = .None
+    if data.len() < 4u64 || data[0u64] != 102u8 || data[1u64] != 76u8 || data[2u64] != 97u8 || data[3u64] != 67u8 {
+        return (plain, synced)
+    }
+    let pos: u64 = 4u64
+    while pos + 4u64 <= data.len() {
+        let hdr: u8 = data[pos]
+        let is_last: bool = (hdr & 0x80u8) != 0u8
+        let btype: u8 = hdr & 0x7fu8
+        let blen: u64 = rd_u24_be(data, pos + 1u64)
+        let bstart: u64 = pos + 4u64
+        if bstart + blen > data.len() { break }
+        if btype == 4u8 && blen >= 8u64 {
+            let body: [u8] = data[bstart..bstart + blen]
+            let vlen: u64 = rd_u32_le(body, 0u64)
+            let cursor: u64 = 4u64 + vlen
+            if cursor + 4u64 <= body.len() {
+                let count: u64 = rd_u32_le(body, cursor)
+                cursor += 4u64
+                for _i in 0..count {
+                    if cursor + 4u64 > body.len() { break }
+                    let elen: u64 = rd_u32_le(body, cursor)
+                    cursor += 4u64
+                    if cursor + elen > body.len() { break }
+                    let entry: [u8] = body[cursor..cursor + elen]
+                    cursor += elen
+                    let eq: u64 = 0u64
+                    while eq < entry.len() && entry[eq] != 61u8 {
+                        eq += 1u64
+                    }
+                    if eq > 0u64 && eq < entry.len() {
+                        let key: str = std.text.ascii_lower_str(std.text.from_utf8_lossy(entry[0u64..eq]))
+                        let val_opt: Option<str> = decode_utf8_trimmed(entry[eq + 1u64..entry.len()])
+                        match val_opt {
+                            .Some(val) => {
+                                if key == "syncedlyrics" {
+                                    let flat: str = strip_word_tags(val).trim()
+                                    if flat.len() > 0u64 && count_synced_lines(flat) > 0i64 {
+                                        synced = .Some(flat)
+                                    }
+                                } else if key == "lyrics" || key == "unsyncedlyrics" {
+                                    if synced is .None && count_synced_lines(val) > 0i64 {
+                                        let flat: str = strip_word_tags(val).trim()
+                                        synced = .Some(flat.clone())
+                                        if plain is .None {
+                                            plain = .Some(plain_from_synced(flat))
+                                        }
+                                    } else if plain is .None {
+                                        plain = .Some(val)
+                                    }
+                                }
+                            },
+                            .None => {},
+                        }
+                    }
+                }
+            }
+        }
+        pos = bstart + blen
+        if is_last { break }
+    }
+    (plain, synced)
+}
+
+priv fn read_id3_lyrics(data: [u8]) -> (Option<str>, Option<str>) {
+    let plain: Option<str> = .None
+    let synced: Option<str> = .None
+    if data.len() < 10u64 || data[0u64] != 73u8 || data[1u64] != 68u8 || data[2u64] != 51u8 {
+        return (plain, synced)
+    }
+    let version: u8 = data[3u64]
+    if version != 3u8 && version != 4u8 {
+        return (plain, synced)
+    }
+    let flags: u8 = data[5u64]
+    let tag_size: u64 = rd_syncsafe(data, 6u64)
+    let end: u64 = 10u64 + tag_size
+    if end > data.len() { end = data.len() }
+    let pos: u64 = 10u64
+    if (flags & 0x40u8) != 0u8 {
+        if pos + 4u64 > end { return (plain, synced) }
+        if version == 4u8 {
+            let ext_size: u64 = rd_syncsafe(data, pos)
+            if ext_size < 6u64 || pos + ext_size > end { return (plain, synced) }
+            pos += ext_size
+        } else {
+            let ext_size: u64 = rd_u32_be(data, pos)
+            if pos + 4u64 + ext_size > end { return (plain, synced) }
+            pos += 4u64 + ext_size
+        }
+    }
+    while pos + 10u64 <= end {
+        if data[pos] == 0u8 { break }
+        let fid: str = std.text.from_utf8_lossy(data[pos..pos + 4u64])
+        let fsize: u64 = if version == 4u8 { rd_syncsafe(data, pos + 4u64) } else { rd_u32_be(data, pos + 4u64) }
+        let bstart: u64 = pos + 10u64
+        if fsize == 0u64 || bstart + fsize > end { break }
+        let body: [u8] = data[bstart..bstart + fsize]
+        if fid == "USLT" && body.len() > 4u64 {
+            let enc: u8 = body[0u64]
+            let wide: bool = enc == 1u8 || enc == 2u8
+            match find_id3_nul(body, 4u64, wide) {
+                .Some((_, text_start)) => {
+                    match decode_id3_payload_text(enc, body[text_start..body.len()]) {
+                        .Some(txt) => {
+                            if plain is .None { plain = .Some(txt.clone()) }
+                            if synced is .None && count_synced_lines(txt) > 0i64 {
+                                synced = .Some(strip_word_tags(txt).trim())
+                            }
+                        },
+                        .None => {},
+                    }
+                },
+                .None => {},
+            }
+        } else if fid == "SYLT" && body.len() > 6u64 {
+            let enc: u8 = body[0u64]
+            let ts_format: u8 = body[4u64]
+            let wide: bool = enc == 1u8 || enc == 2u8
+            // Skip language(3), timestamp_format(1), content_type(1), and content_descriptor(nul)
+            match find_id3_nul(body, 6u64, wide) {
+                .Some((_, start_cursor)) => {
+                    let cursor: u64 = start_cursor
+                    let timed: Vec<TimedLine> = Vec.new()
+                    while cursor < body.len() {
+                        match find_id3_nul(body, cursor, wide) {
+                            .Some((txt_end, ts_pos)) => {
+                                if ts_pos + 4u64 > body.len() { break }
+                                let t_val: u64 = rd_u32_be(body, ts_pos)
+                                if ts_format == 2u8 {
+                                    match decode_id3_payload_text(enc, body[cursor..txt_end]) {
+                                        .Some(line_txt) => {
+                                            timed.push(TimedLine { time_ms: t_val.to_i64(), text: line_txt })
+                                        },
+                                        .None => {},
+                                    }
+                                }
+                                cursor = ts_pos + 4u64
+                            },
+                            .None => break,
+                        }
+                    }
+                    if timed.len() > 0u64 && synced is .None {
+                        let pair: (str, str) = lines_to_lrc(timed)
+                        if pair.1.len() > 0u64 {
+                            synced = .Some(pair.1)
+                            if plain is .None && pair.0.len() > 0u64 {
+                                plain = .Some(pair.0)
+                            }
+                        }
+                    }
+                },
+                .None => {},
+            }
+        } else if fid == "TXXX" && body.len() > 1u64 {
+            let enc: u8 = body[0u64]
+            let wide: bool = enc == 1u8 || enc == 2u8
+            match find_id3_nul(body, 1u64, wide) {
+                .Some((desc_end, val_start)) => {
+                    let desc: str = std.text.ascii_lower_str(decode_id3_payload_text(enc, body[1u64..desc_end]) ?? "")
+                    if desc == "syncedlyrics" || desc == "lyrics" {
+                        match decode_id3_payload_text(enc, body[val_start..body.len()]) {
+                            .Some(val) => {
+                                if desc == "syncedlyrics" {
+                                    let flat: str = strip_word_tags(val).trim()
+                                    if flat.len() > 0u64 && count_synced_lines(flat) > 0i64 {
+                                        synced = .Some(flat)
+                                    }
+                                } else if plain is .None {
+                                    plain = .Some(val)
+                                }
+                            },
+                            .None => {},
+                        }
+                    }
+                },
+                .None => {},
+            }
+        }
+        pos = bstart + fsize
+    }
+    (plain, synced)
+}
+
+priv fn mp4_read_atom_bounds(data: [u8], pos: u64, end: u64) -> Option<(u64, u64, u64, u64)> {
+    if pos + 8u64 > end || pos + 8u64 > data.len() { return .None }
+    let size32: u64 = rd_u32_be(data, pos)
+    let code: u64 = rd_u32_be(data, pos + 4u64)
+    let hdr: u64 = if size32 == 1u64 { 16u64 } else { 8u64 }
+    if pos + hdr > end || pos + hdr > data.len() { return .None }
+    let total: u64 = if size32 == 0u64 {
+        end - pos
+    } else if size32 == 1u64 {
+        rd_u64_be(data, pos + 8u64)
+    } else {
+        size32
+    }
+    if total < hdr || total > end - pos || total > data.len() - pos { return .None }
+    .Some((code, pos + hdr, pos + total, pos + total))
+}
+
+priv fn mp4_find_ilst_bounds(data: [u8], start: u64, end: u64, depth: u64) -> Option<(u64, u64)> {
+    if depth > 8u64 { return .None }
+    let pos: u64 = start
+    while pos < end {
+        let (code, bstart, bend, next): (u64, u64, u64, u64) = mp4_read_atom_bounds(data, pos, end)?
+        if code == 0x696c7374u64 {
+            return .Some((bstart, bend))
+        }
+        if code == 0x6d6f6f76u64 || code == 0x75647461u64 || code == 0x6d657461u64 {
+            let child_start: u64 = if code == 0x6d657461u64 {
+                if bstart + 4u64 <= bend { bstart + 4u64 } else { bend }
+            } else {
+                bstart
+            }
+            match mp4_find_ilst_bounds(data, child_start, bend, depth + 1u64) {
+                .Some(found) => return .Some(found),
+                .None => {},
+            }
+        }
+        pos = next
+    }
+    .None
+}
+
+priv fn mp4_data_text(data: [u8], start: u64, end: u64) -> Option<str> {
+    let pos: u64 = start
+    while pos < end {
+        let (code, bstart, bend, next): (u64, u64, u64, u64) = mp4_read_atom_bounds(data, pos, end)?
+        if code == 0x64617461u64 && bstart + 8u64 <= bend {
+            return decode_utf8_trimmed(data[bstart + 8u64..bend])
+        }
+        pos = next
+    }
+    .None
+}
+
+priv fn mp4_freeform_name(data: [u8], start: u64, end: u64) -> Option<str> {
+    let pos: u64 = start
+    while pos < end {
+        let (code, bstart, bend, next): (u64, u64, u64, u64) = mp4_read_atom_bounds(data, pos, end)?
+        if code == 0x6e616d65u64 && bstart + 4u64 <= bend {
+            return decode_utf8_trimmed(data[bstart + 4u64..bend])
+        }
+        pos = next
+    }
+    .None
+}
+
+priv fn read_mp4_lyrics(data: [u8]) -> (Option<str>, Option<str>) {
+    let plain: Option<str> = .None
+    let synced: Option<str> = .None
+    match mp4_find_ilst_bounds(data, 0u64, data.len(), 0u64) {
+        .Some((start, end)) => {
+            let pos: u64 = start
+            while pos < end {
+                match mp4_read_atom_bounds(data, pos, end) {
+                    .Some((code, bstart, bend, next)) => {
+                        if code == 0xa96c7972u64 {
+                            match mp4_data_text(data, bstart, bend) {
+                                .Some(val) => {
+                                    if plain is .None { plain = .Some(val.clone()) }
+                                    if synced is .None && count_synced_lines(val) > 0i64 {
+                                        synced = .Some(strip_word_tags(val).trim())
+                                    }
+                                },
+                                .None => {},
+                            }
+                        } else if code == 0x2d2d2d2du64 {
+                            let name: str = std.text.ascii_lower_str(mp4_freeform_name(data, bstart, bend) ?? "")
+                            if name == "syncedlyrics" {
+                                match mp4_data_text(data, bstart, bend) {
+                                    .Some(val) => {
+                                        let flat: str = strip_word_tags(val).trim()
+                                        if flat.len() > 0u64 && count_synced_lines(flat) > 0i64 {
+                                            synced = .Some(flat)
+                                        }
+                                    },
+                                    .None => {},
+                                }
+                            }
+                        }
+                        pos = next
+                    },
+                    .None => break,
+                }
+            }
+        },
+        .None => {},
+    }
+    (plain, synced)
+}
+
+pub fn read_embedded_lyrics(bytes: [u8], ext: str) -> LyricsResult {
+    let low_ext: str = std.text.ascii_lower_str(ext.trim())
+    let (plain, synced): (Option<str>, Option<str>) = if low_ext == ".flac" {
+        read_flac_lyrics(bytes)
+    } else if low_ext == ".mp3" {
+        read_id3_lyrics(bytes)
+    } else if low_ext == ".m4a" || low_ext == ".mp4" {
+        read_mp4_lyrics(bytes)
+    } else {
+        (.None, .None)
+    }
+    build_result(plain, synced)
+}
+
+priv fn path_stem_str(path: str) -> str {
+    let slash: u64 = 0u64
+    let found_slash: bool = false
+    for i in 0..path.len() {
+        if path.byte(i) == 47u8 {
+            slash = i
+            found_slash = true
+        }
+    }
+    let name_start: u64 = if found_slash { slash + 1u64 } else { 0u64 }
+    let dot: u64 = path.len()
+    for i in name_start..path.len() {
+        if path.byte(i) == 46u8 {
+            dot = i
+        }
+    }
+    if dot > name_start {
+        path[..dot].clone()
+    } else {
+        path.clone()
+    }
+}
+
+priv fn path_ext_str(path: str) -> str {
+    let stem: str = path_stem_str(path)
+    if stem.len() < path.len() {
+        std.text.ascii_lower_str(path[stem.len()..].clone())
+    } else {
+        ""
+    }
+}
+
+priv fn read_regular_text_bounded(
+    root_resolved: str,
+    candidate: str,
+    max_bytes: u64,
+) -> Option<str> needs { std.sys.Env, std.sys.Fs } {
+    let resolved: str = try {
+        antra.library.resolve_inspect_path(root_resolved, candidate)?
+    } catch {
+        antra.errors.AppError { .. } => return .None,
+    }
+    let lmeta: std.sys.Stat = try {
+        std.sys.Fs.lstat(candidate)?
+    } catch {
+        std.sys.IoError { .. } => return .None,
+    }
+    if lmeta.kind != .File || lmeta.len > max_bytes {
+        return .None
+    }
+    let bytes: Vec<u8> = try {
+        std.sys.Fs.read(resolved)?
+    } catch {
+        std.sys.IoError { .. } => return .None,
+    }
+    if bytes.len() > max_bytes {
+        return .None
+    }
+    decode_utf8_trimmed(bytes.view_of())
+}
+
+priv fn read_regular_bytes_bounded(
+    path: str,
+    max_bytes: u64,
+) -> Option<Vec<u8>> needs { std.sys.Fs } {
+    let lmeta: std.sys.Stat = try {
+        std.sys.Fs.lstat(path)?
+    } catch {
+        std.sys.IoError { .. } => return .None,
+    }
+    if lmeta.kind != .File {
+        return .None
+    }
+    let bytes: Vec<u8> = try {
+        std.sys.Fs.read(path)?
+    } catch {
+        std.sys.IoError { .. } => return .None,
+    }
+    if bytes.len() > max_bytes {
+        let slice: Vec<u8> = Vec.new()
+        for i in 0..max_bytes {
+            slice.push_byte(bytes[i])
+        }
+        return .Some(slice)
+    }
+    .Some(bytes)
+}
+
+pub fn read_sidecar_lyrics(
+    root_resolved: str,
+    audio_path: str,
+) -> LyricsResult needs { std.sys.Env, std.sys.Fs } fails { antra.errors.AppError } {
+    let resolved: str = antra.library.resolve_inspect_path(root_resolved, audio_path)?
+    let stem: str = path_stem_str(resolved)
+    let synced: Option<str> = match read_regular_text_bounded(root_resolved, "${stem}.lrc", MAX_SIDECAR_LYRICS_BYTES) {
+        .Some(raw) => {
+            let flat: str = strip_word_tags(raw).trim()
+            if flat.len() > 0u64 && count_synced_lines(flat) > 0i64 { .Some(flat) } else { .None }
+        },
+        .None => .None,
+    }
+    let plain: Option<str> = read_regular_text_bounded(root_resolved, "${stem}.txt", MAX_SIDECAR_LYRICS_BYTES)
+    build_result(plain, synced)
+}
+
+pub fn read_file_lyrics(
+    root_resolved: str,
+    audio_path: str,
+) -> LyricsResult needs { std.sys.Env, std.sys.Fs } fails { antra.errors.AppError } {
+    let resolved: str = antra.library.resolve_inspect_path(root_resolved, audio_path)?
+    let lmeta: std.sys.Stat = try {
+        std.sys.Fs.lstat(resolved)?
+    } catch {
+        std.sys.IoError { .. } => fail antra.errors.not_found("file not found"),
+    }
+    if lmeta.kind == .Symlink {
+        fail antra.errors.unsafe_request("refusing to read symlink")
+    }
+    let ext: str = path_ext_str(resolved)
+    let embedded: LyricsResult = match read_regular_bytes_bounded(resolved, MAX_EMBEDDED_LYRICS_SCAN_BYTES) {
+        .Some(bytes) => read_embedded_lyrics(bytes.view_of(), ext),
+        .None => empty_result(),
+    }
+    let sidecar: LyricsResult = read_sidecar_lyrics(root_resolved, resolved)?
+    let synced: Option<str> = match embedded.synced {
+        .Some(s) => .Some(s),
+        .None => sidecar.synced,
+    }
+    let plain: Option<str> = match embedded.plain {
+        .Some(p) => .Some(p),
+        .None => sidecar.plain,
+    }
+    build_result(plain, synced)
 }
 
 priv fn stub_resp(status: u16, body: str) needs { antra.upstream.UpstreamStubCtrl } {
@@ -1245,4 +3192,216 @@ test "fetch_lyrics rejects implausible synced overrun and returns plain fallback
         assert res.plain == .Some("Just words")
         assert res.synced == .None
     }
+}
+
+test "p71 ttml_to_lrc converts Apple-style TTML with entities spans and varied timestamps" {
+    let ttml: str = "<?xml version=\"1.0\"?><tt><body><div><p begin=\"00:00:05.500\" end=\"00:00:08.000\"><span>Hello</span><br/>&amp; world</p><p begin='00:01.20'>First &lt;line&gt;</p><p begin=\"12.5s\">Third line &#x266A;</p><p>No timestamp ignored</p></div></body></tt>"
+    let pair: (str, str) = match ttml_to_lrc(ttml) {
+        .Some(p) => p,
+        .None => {
+            assert false
+            return
+        },
+    }
+    assert pair.0 == "First <line>\nHello & world\nThird line ♪"
+    assert pair.1 == "[00:01.20]First <line>\n[00:05.50]Hello & world\n[00:12.50]Third line ♪"
+    assert count_synced_lines(pair.1) == 3i64
+    assert parse_ttml_time_ms("01:02:03.45") == .Some(3723450i64)
+    assert parse_ttml_time_ms("1500ms") == .Some(1500i64)
+    assert parse_ttml_time_ms("2m") == .Some(120000i64)
+    assert parse_ttml_time_ms("not-a-time") == .None
+}
+
+test "p71 lint_lrc and strip_lrc_timestamps detect word tags overrun and ordering" {
+    let word_lrc: str = "[ar:Queen]\r\n[00:01.00]<00:01.00>One <00:01.50>two\r\n[00:05.00]Three\r\n[00:03.00]Four"
+    let report: LrcLintReport = lint_lrc(word_lrc, .Some(60000i64))
+    assert report.valid == true
+    assert report.line_count == 3i64
+    assert report.has_word_tags == true
+    assert report.non_monotonic == true
+    assert report.has_overrun == false
+    assert strip_lrc_timestamps(word_lrc) == "One two\nThree\nFour"
+
+    let overrun: str = "[00:01.00]a\n[00:02.00]b\n[02:00.00]c"
+    let bad: LrcLintReport = lint_lrc(overrun, .Some(60000i64))
+    assert bad.valid == false
+    assert bad.has_overrun == true
+    assert validate_and_clean_lrc(overrun, .Some(60000i64)) == .None
+}
+
+test "p71 bounded lyrics cache handles hit miss expiry eviction and skips empty results" {
+    let cache: LyricsCache = new_lyrics_cache(2u64, 60u64)
+    defer release_lyrics_cache(move cache)
+
+    let k1: str = lyrics_cache_key(LyricsTrack { title: "One", primary_artist: "A", album: "", duration_ms: .Some(100000i64), isrc: "" })
+    let k2: str = lyrics_cache_key(LyricsTrack { title: "Two", primary_artist: "A", album: "", duration_ms: .Some(100000i64), isrc: "" })
+    let k3: str = lyrics_cache_key(LyricsTrack { title: "Three", primary_artist: "A", album: "", duration_ms: .Some(100000i64), isrc: "" })
+
+    assert lyrics_cache_get(cache, k1, 1000000000u64) is .None
+    lyrics_cache_put(cache, k1, empty_result(), 1000000000u64)
+    assert lyrics_cache_len(cache) == 0u64
+
+    let r1: LyricsResult = build_result(.Some("one"), .Some("[00:01.00]one\n[00:02.00]two\n[00:03.00]three"))
+    let r2: LyricsResult = build_result(.Some("two"), .None)
+    let r3: LyricsResult = build_result(.Some("three"), .None)
+    lyrics_cache_put(cache, k1, r1, 10u64 * NS_PER_SECOND)
+    lyrics_cache_put(cache, k2, r2, 20u64 * NS_PER_SECOND)
+    assert lyrics_cache_len(cache) == 2u64
+    assert (lyrics_cache_get(cache, k1, 30u64 * NS_PER_SECOND) ?? empty_result()).has_timing == true
+
+    // Evicts oldest (k1) when inserting k3
+    lyrics_cache_put(cache, k3, r3, 30u64 * NS_PER_SECOND)
+    assert lyrics_cache_len(cache) == 2u64
+    assert lyrics_cache_get(cache, k1, 35u64 * NS_PER_SECOND) is .None
+    assert lyrics_cache_get(cache, k2, 35u64 * NS_PER_SECOND) is .Some(_)
+    assert lyrics_cache_get(cache, k3, 35u64 * NS_PER_SECOND) is .Some(_)
+
+    // Expires after TTL (60s)
+    assert lyrics_cache_get(cache, k2, 81u64 * NS_PER_SECOND) is .None
+    assert lyrics_cache_get(cache, k3, 91u64 * NS_PER_SECOND) is .None
+}
+
+test "p71 waterfall fails over through boidu apple mirror deezer mirror and musixmatch" {
+    let track: LyricsTrack = LyricsTrack {
+        title: "Drift",
+        primary_artist: "Wave",
+        album: "Coast",
+        duration_ms: .Some(180000i64),
+        isrc: "USAAA1234567",
+    }
+    let cfg: LyricsConfig = LyricsConfig {
+        boidu_base_url: "https://lyrics-api.boidu.dev",
+        apple_mirror_url: "https://apple-mirror.example",
+        deezer_mirror_url: "https://deezer-mirror.example",
+        mirror_api_key: "MIRROR_KEY_P71",
+        musixmatch_api_key: "MXM_KEY_P71",
+        genius_api_token: "GEN_KEY_P71",
+        cache_max_entries: 16u64,
+        cache_ttl_seconds: 60u64,
+    }
+
+    // boidu returns TTML
+    provide { antra.upstream.StubUpstreamHttp } {
+        stub_resp(404u16, "") // lrclib exact
+        stub_resp(404u16, "") // lrclib noalbum
+        stub_resp(404u16, "") // lrclib search
+        stub_resp(404u16, "") // lrc.red
+        stub_resp(404u16, "") // lyricsplus primary
+        stub_resp(404u16, "") // lyricsplus fallback
+        stub_resp(200u16, "<tt><body><div><p begin=\"00:01.00\">One</p><p begin=\"00:02.00\">Two</p><p begin=\"00:03.00\">Three</p></div></body></tt>")
+        let res: LyricsResult = fetch_lyrics_with_config(track, cfg)
+        assert res.has_timing == true
+        assert res.line_count == 3i64
+        assert res.synced == .Some("[00:01.00]One\n[00:02.00]Two\n[00:03.00]Three")
+        assert antra.upstream.UpstreamStubCtrl.call_count() == 7u64
+    }
+
+    // boidu misses -> Apple mirror returns JSON with TTML + receives X-API-Key
+    provide { antra.upstream.StubUpstreamHttp } {
+        stub_resp(404u16, "") // lrclib exact
+        stub_resp(404u16, "") // lrclib noalbum
+        stub_resp(404u16, "") // lrclib search
+        stub_resp(404u16, "") // lrc.red
+        stub_resp(404u16, "") // lyricsplus primary
+        stub_resp(404u16, "") // lyricsplus fallback
+        stub_resp(404u16, "") // boidu
+        stub_resp(200u16, "{\"ttml\":\"<tt><body><div><p begin=\\\"00:01.00\\\">Alpha</p><p begin=\\\"00:02.00\\\">Beta</p><p begin=\\\"00:03.00\\\">Gamma</p></div></body></tt>\"}")
+        let res: LyricsResult = fetch_lyrics_with_config(track, cfg)
+        assert res.has_timing == true
+        assert res.synced == .Some("[00:01.00]Alpha\n[00:02.00]Beta\n[00:03.00]Gamma")
+        assert antra.upstream.UpstreamStubCtrl.call_count() == 8u64
+    }
+
+    // Apple mirror misses -> Deezer mirror returns synced JSON
+    provide { antra.upstream.StubUpstreamHttp } {
+        stub_resp(404u16, "") // lrclib exact
+        stub_resp(404u16, "") // lrclib noalbum
+        stub_resp(404u16, "") // lrclib search
+        stub_resp(404u16, "") // lrc.red
+        stub_resp(404u16, "") // lyricsplus primary
+        stub_resp(404u16, "") // lyricsplus fallback
+        stub_resp(404u16, "") // boidu
+        stub_resp(404u16, "") // apple mirror
+        stub_resp(200u16, "{\"lyrics\":[{\"lrc_timestamp\":\"[00:01.00]\",\"milliseconds\":\"1000\",\"line\":\"Dee one\"},{\"lrc_timestamp\":\"[00:02.00]\",\"milliseconds\":\"2000\",\"line\":\"Dee two\"},{\"lrc_timestamp\":\"[00:03.00]\",\"milliseconds\":\"3000\",\"line\":\"Dee three\"}]}")
+        let res: LyricsResult = fetch_lyrics_with_config(track, cfg)
+        assert res.has_timing == true
+        assert res.synced == .Some("[00:01.00]Dee one\n[00:02.00]Dee two\n[00:03.00]Dee three")
+        assert antra.upstream.UpstreamStubCtrl.call_count() == 9u64
+    }
+
+    // Deezer misses -> Musixmatch subtitle returns synced LRC
+    provide { antra.upstream.StubUpstreamHttp } {
+        stub_resp(404u16, "") // lrclib exact
+        stub_resp(404u16, "") // lrclib noalbum
+        stub_resp(404u16, "") // lrclib search
+        stub_resp(404u16, "") // lrc.red
+        stub_resp(404u16, "") // lyricsplus primary
+        stub_resp(404u16, "") // lyricsplus fallback
+        stub_resp(404u16, "") // boidu
+        stub_resp(404u16, "") // apple mirror
+        stub_resp(404u16, "") // deezer mirror
+        stub_resp(200u16, "{\"message\":{\"header\":{\"status_code\":200},\"body\":{\"subtitle\":{\"subtitle_body\":\"[00:01.00]Mxm 1\\n[00:02.00]Mxm 2\\n[00:03.00]Mxm 3\"}}}}")
+        let res: LyricsResult = fetch_lyrics_with_config(track, cfg)
+        assert res.has_timing == true
+        assert res.synced == .Some("[00:01.00]Mxm 1\n[00:02.00]Mxm 2\n[00:03.00]Mxm 3")
+        assert antra.upstream.UpstreamStubCtrl.call_count() == 10u64
+    }
+}
+
+test "p71 credential gating skips paid providers when unset and keeps errors secret-free" {
+    let track: LyricsTrack = LyricsTrack {
+        title: "SecretSong",
+        primary_artist: "Hidden",
+        album: "",
+        duration_ms: .Some(180000i64),
+        isrc: "",
+    }
+    // No keys -> stops after free chain (lrclib exact, search, lyricsplus primary, lyricsplus fallback = 4 calls)
+    provide { antra.upstream.StubUpstreamHttp } {
+        stub_resp(404u16, "")
+        stub_resp(404u16, "")
+        stub_resp(404u16, "")
+        stub_resp(404u16, "")
+        let res: LyricsResult = fetch_lyrics_with_config(track, default_lyrics_config())
+        assert res.plain is .None
+        assert res.synced is .None
+        assert res.has_timing == false
+        assert res.line_count == 0i64
+        assert antra.upstream.UpstreamStubCtrl.call_count() == 4u64
+    }
+
+    // Keys present and upstream returns 401 containing sentinels -> returns empty without leaking secrets
+    let mxm_secret: str = "SENTINEL_MXM_SECRET_99"
+    let gen_secret: str = "SENTINEL_GEN_SECRET_88"
+    let cfg: LyricsConfig = LyricsConfig {
+        boidu_base_url: "",
+        apple_mirror_url: "",
+        deezer_mirror_url: "",
+        mirror_api_key: "SENTINEL_MIRROR_77",
+        musixmatch_api_key: mxm_secret.clone(),
+        genius_api_token: gen_secret.clone(),
+        cache_max_entries: 8u64,
+        cache_ttl_seconds: 60u64,
+    }
+    provide { antra.upstream.StubUpstreamHttp } {
+        stub_resp(404u16, "") // lrclib exact
+        stub_resp(404u16, "") // lrclib search
+        stub_resp(404u16, "") // lyricsplus primary
+        stub_resp(404u16, "") // lyricsplus fallback
+        stub_resp(401u16, "unauthorized ${mxm_secret}") // musixmatch subtitle
+        stub_resp(401u16, "unauthorized ${mxm_secret}") // musixmatch plain
+        stub_resp(401u16, "unauthorized ${gen_secret}") // genius
+        let res: LyricsResult = fetch_lyrics_with_config(track, cfg)
+        let encoded: str = antra.jsonutil.encode(lyrics_result_value(res))
+        assert encoded == "{\"plain\":null,\"synced\":null,\"has_timing\":false,\"line_count\":0}"
+        assert !encoded.contains(mxm_secret)
+        assert !encoded.contains(gen_secret)
+        assert antra.upstream.UpstreamStubCtrl.call_count() == 7u64
+    }
+
+    let leaky: antra.errors.AppError = antra.errors.upstream_error("bad key ${mxm_secret} and ${gen_secret}")
+    let clean: antra.errors.AppError = sanitize_lyrics_error(leaky, cfg)
+    assert !clean.message.contains(mxm_secret)
+    assert !clean.message.contains(gen_secret)
+    assert clean.message == "bad key [redacted] and [redacted]"
 }

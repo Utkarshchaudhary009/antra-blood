@@ -733,7 +733,7 @@ of scope; only backend capabilities usable through the HTTP API, CLI, and librar
     and rejection of disallowed hosts, non-image content types, oversized responses, and malformed
     upstream JSON (502 `upstream_error`); update P45 route inventory (9 → 4 stubs).
 
-- [ ] P71: Complete lyrics waterfall and lyric embedding (working provider chain).
+- [x] P71: Complete lyrics waterfall and lyric embedding (working provider chain).
   - Scope: extend `src/lyrics.blood` beyond the free P62b chain with boidu, Apple mirror lyrics
     (TTML → LRC), Deezer mirror lyrics, optional Genius/Musixmatch API keys, and a bounded
     lyrics cache; add LRC lint/validation/stripping, embedded and sidecar lyric reading,
