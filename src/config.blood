@@ -32,6 +32,23 @@ pub struct Settings {
     pub deezer_mirror_url: str
     pub apple_mirror_url: str
     pub mirror_api_key: str
+    pub amazon_mirror_url: str
+    pub jiosaavn_mirror_url: str
+    pub soulseek_url: str
+    pub ytdlp_url: str
+    pub hifi_pool_url: str
+    pub qobuz_url: str
+    pub tidal_url: str
+    pub download_max_bytes: i64
+    pub download_retries: i64
+    pub download_timeout_seconds: i64
+    pub download_format: str
+    pub download_save_to_library: bool
+    pub download_strict_24: bool
+    pub download_verify_fingerprint: bool
+    pub download_preview_fingerprint: str
+    pub download_ffmpeg_path: str
+    pub download_fpcalc_path: str
 }
 
 priv fn env_bool(name: str, fallback: bool) -> bool needs { std.sys.Env } {
@@ -209,6 +226,23 @@ pub fn load() -> Settings needs { std.sys.Env } {
         deezer_mirror_url: env_url("DEEZER_MIRROR_URL", ""),
         apple_mirror_url: env_url("APPLE_MIRROR_URL", ""),
         mirror_api_key: env_mirror_key(),
+        amazon_mirror_url: env_url("ANTRA_AMAZON_MIRROR_URL", ""),
+        jiosaavn_mirror_url: env_url("ANTRA_JIOSAAVN_MIRROR_URL", ""),
+        soulseek_url: env_url("ANTRA_SOULSEEK_URL", ""),
+        ytdlp_url: env_url("ANTRA_YTDLP_URL", ""),
+        hifi_pool_url: env_url("ANTRA_HIFI_POOL_URL", ""),
+        qobuz_url: env_url("ANTRA_QOBUZ_URL", ""),
+        tidal_url: env_url("ANTRA_TIDAL_URL", ""),
+        download_max_bytes: env_positive_int("ANTRA_DOWNLOAD_MAX_BYTES", 134217728i64),
+        download_retries: env_nonnegative_int("ANTRA_DOWNLOAD_RETRIES", 2i64),
+        download_timeout_seconds: env_positive_int("ANTRA_DOWNLOAD_TIMEOUT_SECONDS", 120i64),
+        download_format: std.text.ascii_lower_str(env_trimmed_or("ANTRA_DOWNLOAD_FORMAT", "source")),
+        download_save_to_library: env_bool("ANTRA_DOWNLOAD_SAVE_TO_LIBRARY", false),
+        download_strict_24: env_bool("ANTRA_DOWNLOAD_STRICT_24", false),
+        download_verify_fingerprint: env_bool("ANTRA_DOWNLOAD_VERIFY_FINGERPRINT", false),
+        download_preview_fingerprint: env_trimmed("ANTRA_DOWNLOAD_PREVIEW_FINGERPRINT", ""),
+        download_ffmpeg_path: env_trimmed_or("ANTRA_DOWNLOAD_FFMPEG", "ffmpeg"),
+        download_fpcalc_path: env_trimmed_or("ANTRA_DOWNLOAD_FPCALC", "fpcalc"),
     }
 }
 
@@ -525,5 +559,49 @@ test "mirror configuration is env driven and never exposed in snapshots" {
         let snapshot: str = snapshot_json(load())
         assert !snapshot.contains("key-fallback")
         assert !snapshot.contains("tidal-mirror.example")
+    }
+}
+
+test "download engine and expanded source env config stay secret-free in snapshots" {
+    provide { std.sys.Env.Test } {
+        std.sys.Env.Test.set("ANTRA_AMAZON_MIRROR_URL", "https://amazon.example///")
+        std.sys.Env.Test.set("ANTRA_JIOSAAVN_MIRROR_URL", "https://jiosaavn.example/")
+        std.sys.Env.Test.set("ANTRA_SOULSEEK_URL", "https://slskd.example/")
+        std.sys.Env.Test.set("ANTRA_YTDLP_URL", "https://ytdlp.example/")
+        std.sys.Env.Test.set("ANTRA_HIFI_POOL_URL", "https://hifi.example/")
+        std.sys.Env.Test.set("ANTRA_QOBUZ_URL", "https://qobuz.example/")
+        std.sys.Env.Test.set("ANTRA_TIDAL_URL", "https://tidal.example/")
+        std.sys.Env.Test.set("ANTRA_DOWNLOAD_MAX_BYTES", "65536")
+        std.sys.Env.Test.set("ANTRA_DOWNLOAD_RETRIES", "3")
+        std.sys.Env.Test.set("ANTRA_DOWNLOAD_TIMEOUT_SECONDS", "45")
+        std.sys.Env.Test.set("ANTRA_DOWNLOAD_FORMAT", " FLAC ")
+        std.sys.Env.Test.set("ANTRA_DOWNLOAD_SAVE_TO_LIBRARY", "true")
+        std.sys.Env.Test.set("ANTRA_DOWNLOAD_STRICT_24", "1")
+        std.sys.Env.Test.set("ANTRA_DOWNLOAD_VERIFY_FINGERPRINT", "yes")
+        std.sys.Env.Test.set("ANTRA_DOWNLOAD_PREVIEW_FINGERPRINT", "1,2,3")
+        std.sys.Env.Test.set("ANTRA_DOWNLOAD_FFMPEG", "/opt/bin/ffmpeg")
+        std.sys.Env.Test.set("ANTRA_DOWNLOAD_FPCALC", "/opt/bin/fpcalc")
+        let s: Settings = load()
+        assert s.amazon_mirror_url == "https://amazon.example"
+        assert s.jiosaavn_mirror_url == "https://jiosaavn.example"
+        assert s.soulseek_url == "https://slskd.example"
+        assert s.ytdlp_url == "https://ytdlp.example"
+        assert s.hifi_pool_url == "https://hifi.example"
+        assert s.qobuz_url == "https://qobuz.example"
+        assert s.tidal_url == "https://tidal.example"
+        assert s.download_max_bytes == 65536i64
+        assert s.download_retries == 3i64
+        assert s.download_timeout_seconds == 45i64
+        assert s.download_format == "flac"
+        assert s.download_save_to_library
+        assert s.download_strict_24
+        assert s.download_verify_fingerprint
+        assert s.download_preview_fingerprint == "1,2,3"
+        assert s.download_ffmpeg_path == "/opt/bin/ffmpeg"
+        assert s.download_fpcalc_path == "/opt/bin/fpcalc"
+        let snap: str = snapshot_json(s)
+        assert !snap.contains("amazon.example")
+        assert !snap.contains("slskd.example")
+        assert !snap.contains("1,2,3")
     }
 }

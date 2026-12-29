@@ -1,7 +1,7 @@
 namespace antra.main
 
 pub fn usage() -> str {
-    "antra ${antra.config.VERSION}\n\nusage:\n  antra serve [--port N]\n  antra tunnel\n  antra search [--source apple|spotify] [--kind song|album|artist] [--limit N] [--format table|json] <query>\n  antra metadata [--format table|json] <url>\n  antra download [--source apple|qobuz_mirror|tidal_mirror] [--format FORMAT] [-o PATH] [--json] <url>\n  antra version\n  antra help\n"
+    "antra ${antra.config.VERSION}\n\nusage:\n  antra serve [--port N]\n  antra tunnel\n  antra search [--source apple|spotify] [--kind song|album|artist] [--limit N] [--format table|json] <query>\n  antra metadata [--format table|json] <url>\n  antra download [--source SOURCE] [--format FORMAT] [-o PATH] [--json] <url>\n  antra version\n  antra help\n"
 }
 
 fn search_usage() -> str {
@@ -13,7 +13,7 @@ fn metadata_usage() -> str {
 }
 
 fn download_usage() -> str {
-    "usage: antra download [--source apple|qobuz_mirror|tidal_mirror] [--format FORMAT] [-o PATH] [--json] <url>"
+    "usage: antra download [--source apple|qobuz_mirror|tidal_mirror|deezer_mirror|amazon|jiosaavn|soulseek|youtube|hifi|qobuz_direct|tidal_direct] [--format FORMAT] [-o PATH] [--json] <url>"
 }
 
 pub fn parse_port(raw: str) -> Option<u16> {
@@ -111,7 +111,7 @@ priv struct DownloadOptions {
     pub help: bool = false
 }
 
-pub fn cli_command(args: Vec<str>) -> u8 needs { std.sys.Env, std.sys.Stdio, std.sys.Clock, std.sys.Fs, antra.upstream.UpstreamHttp } {
+pub fn cli_command(args: Vec<str>) -> u8 needs { std.sys.Env, std.sys.Stdio, std.sys.Clock, std.sys.Fs, std.sys.Process, antra.upstream.UpstreamHttp } {
     if args.len() == 0u64 {
         return write_stdout(usage(), 0u8, 1u8)
     }
@@ -130,7 +130,7 @@ pub fn cli_command(args: Vec<str>) -> u8 needs { std.sys.Env, std.sys.Stdio, std
 
 priv fn cli_live_command(args: Vec<str>) -> u8 needs { std.sys.Host } {
     let settings: antra.config.Settings = antra.config.load()
-    let upstream_cfg: antra.upstream.UpstreamConfig = antra.upstream.UpstreamConfig.from_settings(settings)
+    let upstream_cfg: antra.upstream.UpstreamConfig = antra.download.download_upstream_config(settings)
     provide { http.DnsLookup, http.ClientFetch(http.ClientFetchConfig.default()) } {
         provide { antra.upstream.PublicHostLookup } {
             provide { antra.upstream.LiveUpstreamHttp(upstream_cfg) } {
@@ -339,6 +339,30 @@ priv fn normalize_download_source(raw: str) -> Option<str> {
     if value == "tidal" || value == "tidal_mirror" {
         return .Some("tidal_mirror")
     }
+    if value == "deezer" || value == "deezer_mirror" {
+        return .Some("deezer_mirror")
+    }
+    if value == "amazon" || value == "amazon_mirror" {
+        return .Some("amazon")
+    }
+    if value == "jiosaavn" || value == "jiosaavn_mirror" {
+        return .Some("jiosaavn")
+    }
+    if value == "soulseek" || value == "slskd" {
+        return .Some("soulseek")
+    }
+    if value == "youtube" || value == "ytdlp" || value == "yt-dlp" {
+        return .Some("youtube")
+    }
+    if value == "hifi" || value == "hifi_pool" {
+        return .Some("hifi")
+    }
+    if value == "qobuz_direct" {
+        return .Some("qobuz")
+    }
+    if value == "tidal_direct" {
+        return .Some("tidal")
+    }
     .None
 }
 
@@ -372,7 +396,7 @@ priv fn parse_download_args(args: Vec<str>) -> Result<DownloadOptions, str> {
                 match normalize_download_source(args[i + 1u64]) {
                     .Some(value) => opts.source = .Some(value),
                     .None => {
-                        return Result.Err { error: "source must be apple, qobuz_mirror, or tidal_mirror" }
+                        return Result.Err { error: "source must be a supported download source" }
                     },
                 }
                 i += 2u64
@@ -676,65 +700,16 @@ priv fn mirror_env_name(source: str) -> str {
         "apple" => "APPLE_MIRROR_URL",
         "qobuz_mirror" => "QOBUZ_MIRROR_URL",
         "tidal_mirror" => "TIDAL_MIRROR_URL",
+        "deezer_mirror" => "DEEZER_MIRROR_URL",
+        "amazon" => "ANTRA_AMAZON_MIRROR_URL",
+        "jiosaavn" => "ANTRA_JIOSAAVN_MIRROR_URL",
+        "soulseek" => "ANTRA_SOULSEEK_URL",
+        "youtube" => "ANTRA_YTDLP_URL",
+        "hifi" => "ANTRA_HIFI_POOL_URL",
+        "qobuz" => "ANTRA_QOBUZ_URL",
+        "tidal" => "ANTRA_TIDAL_URL",
         _ => "",
     }
-}
-
-priv fn any_mirror_configured(settings: antra.config.Settings) -> bool {
-    for source in ["apple", "qobuz_mirror", "tidal_mirror"] {
-        if antra.resolver.mirror_base(settings, source).len() > 0u64 {
-            return true
-        }
-    }
-    false
-}
-
-priv fn download_format_relayable(raw_format: str) -> bool {
-    for source in ["apple", "qobuz_mirror", "tidal_mirror"] {
-        if antra.resolver.can_stream_source(source, raw_format) {
-            return true
-        }
-    }
-    false
-}
-
-priv fn download_adapters(
-    settings: antra.config.Settings,
-    raw_format: str,
-    requested_source: Option<str>,
-) -> Vec<antra.resolver.SourceAdapter> {
-    let out: Vec<antra.resolver.SourceAdapter> = Vec.new()
-    match requested_source {
-        .Some(source) => {
-            for adapter in antra.resolver.default_source_adapters() {
-                if adapter.name == source {
-                    out.push(adapter.clone())
-                    return out
-                }
-            }
-        },
-        .None => {
-            let configured: Vec<antra.resolver.SourceAdapter> = Vec.new()
-            for adapter in antra.resolver.default_source_adapters() {
-                let is_mirror: bool = adapter.name == "apple"
-                    || adapter.name == "qobuz_mirror"
-                    || adapter.name == "tidal_mirror"
-                if !is_mirror || antra.resolver.mirror_base(settings, adapter.name).len() == 0u64 {
-                    continue
-                }
-                configured.push(adapter.clone())
-                if antra.resolver.can_stream_source(adapter.name, raw_format) {
-                    out.push(adapter.clone())
-                }
-            }
-            if out.len() == 0u64 {
-                for adapter in configured {
-                    out.push(adapter.clone())
-                }
-            }
-        },
-    }
-    out
 }
 
 priv fn download_track_metadata(
@@ -757,34 +732,32 @@ priv fn download_track_metadata(
 
 priv fn download_summary_value(
     url: str,
-    target: antra.resolver.StreamTarget,
-    raw_format: str,
+    outcome: antra.download.DownloadOutcome,
     path: str,
     bytes: u64,
 ) -> std.json.Value {
     let o: std.json.ObjectBuilder = antra.jsonutil.obj()
     antra.jsonutil.put_str(mut o, "url", url)
-    antra.jsonutil.put_str(mut o, "source", target.source)
-    antra.jsonutil.put_str(mut o, "format", raw_format)
-    antra.jsonutil.put_str(mut o, "filename", target.filename)
-    antra.jsonutil.put_str(mut o, "content_type", target.media_type)
+    antra.jsonutil.put_str(mut o, "source", outcome.source)
+    antra.jsonutil.put_str(mut o, "format", outcome.format)
+    antra.jsonutil.put_str(mut o, "filename", outcome.filename)
+    antra.jsonutil.put_str(mut o, "content_type", outcome.media_type)
     antra.jsonutil.put_str(mut o, "path", path)
     antra.jsonutil.put_u64(mut o, "bytes", bytes)
     antra.jsonutil.finish(move o)
 }
 
 priv fn download_table(
-    target: antra.resolver.StreamTarget,
-    raw_format: str,
+    outcome: antra.download.DownloadOutcome,
     path: str,
     bytes: u64,
 ) -> str {
     let out: str = "source\tformat\tfilename\tbytes\tpath\n"
-    out.push(table_cell(target.source))
+    out.push(table_cell(outcome.source))
     out.push("\t")
-    out.push(table_cell(raw_format))
+    out.push(table_cell(outcome.format))
     out.push("\t")
-    out.push(table_cell(target.filename))
+    out.push(table_cell(outcome.filename))
     out.push("\t")
     out.push(std.text.show(bytes))
     out.push("\t")
@@ -873,7 +846,7 @@ priv fn write_new_file_attempt(
     Result.Ok { value: () }
 }
 
-priv fn download_command(args: Vec<str>) -> u8 needs { std.sys.Env, std.sys.Stdio, std.sys.Clock, std.sys.Fs, antra.upstream.UpstreamHttp } {
+priv fn download_command(args: Vec<str>) -> u8 needs { std.sys.Env, std.sys.Stdio, std.sys.Clock, std.sys.Fs, std.sys.Process, antra.upstream.UpstreamHttp } {
     let opts: DownloadOptions = match parse_download_args(args) {
         .Ok { value } => value,
         .Err { error } => return cli_usage_error(error, download_usage()),
@@ -889,6 +862,9 @@ priv fn download_command(args: Vec<str>) -> u8 needs { std.sys.Env, std.sys.Stdi
         .None => .None,
     }
     let settings: antra.config.Settings = antra.config.load()
+    if explicit_path is .Some {
+        settings.download_save_to_library = false
+    }
     let mirror_check: Result<bool, antra.errors.AppError> = try {
         .Ok { value: antra.resolver.validate_mirror_settings(settings)? }
     } catch {
@@ -899,12 +875,6 @@ priv fn download_command(args: Vec<str>) -> u8 needs { std.sys.Env, std.sys.Stdi
         .Err { error } => return cli_error(error.message, 1u8),
     }
     let raw_format: str = opts.format.clone()
-    if !download_format_relayable(raw_format) {
-        return cli_error(
-            "requested format '${raw_format}' requires local ffmpeg transcoding, which is not ported to the Blood-native engine",
-            1u8,
-        )
-    }
     match opts.source {
         .Some(source) => {
             if antra.resolver.mirror_base(settings, source).len() == 0u64 {
@@ -913,23 +883,16 @@ priv fn download_command(args: Vec<str>) -> u8 needs { std.sys.Env, std.sys.Stdi
                     1u8,
                 )
             }
-            if !antra.resolver.can_stream_source(source, raw_format) {
-                return cli_error(
-                    "source '${source}' cannot relay format '${raw_format}' without local ffmpeg transcoding, which is not ported to the Blood-native engine",
-                    1u8,
-                )
-            }
         },
         .None => {
-            if !any_mirror_configured(settings) {
+            if antra.resolver.configured_adapters(settings).len() == 0u64 {
                 return cli_error(
-                    "no streaming mirror is configured; set APPLE_MIRROR_URL, QOBUZ_MIRROR_URL, or TIDAL_MIRROR_URL and allowlist its host",
+                    "no download source is configured; set APPLE_MIRROR_URL, QOBUZ_MIRROR_URL, TIDAL_MIRROR_URL, or an expanded source URL and allowlist its host",
                     1u8,
                 )
             }
         },
     }
-    let adapters: Vec<antra.resolver.SourceAdapter> = download_adapters(settings, raw_format, opts.source)
     let cache: antra.catalog.SpotifyTokenCache = antra.catalog.new_spotify_token_cache()
     defer antra.catalog.release_spotify_token_cache(move cache)
     let now_ns: u64 = std.sys.Clock.now()
@@ -947,64 +910,23 @@ priv fn download_command(args: Vec<str>) -> u8 needs { std.sys.Env, std.sys.Stdi
     }
     let track: antra.catalog.TrackMetadata = download_track_metadata(opts.url, resolved.tracks[0u64])
     let now_s: u64 = now_ns / 1_000_000_000u64
-    let state: antra.resolver.ResolverState = antra.resolver.new_state()
-    let matched_opt: Option<antra.resolver.ResolvedMatch> = provide { antra.resolver.LiveSourceSearch } {
-        antra.resolver.resolve_track(track, adapters, mut state, now_s, raw_format)
-    }
-    let matched: antra.resolver.ResolvedMatch = match matched_opt {
-        .Some(value) => value,
-        .None => return cli_error("no mirror source resolved the requested track", 1u8),
-    }
-    let cfg: antra.upstream.UpstreamConfig = antra.upstream.UpstreamConfig.from_settings(settings)
-    let base: str = antra.resolver.mirror_base(settings, matched.adapter.name)
-    let target_res: Result<Option<antra.resolver.StreamTarget>, antra.errors.AppError> = try {
-        .Ok { value: antra.resolver.build_stream_target(
-            track,
-            matched.adapter,
-            matched.result,
-            raw_format,
-            base,
-            settings.mirror_api_key,
-            cfg,
-        )? }
+    let outcome_res: Result<antra.download.DownloadOutcome, antra.errors.AppError> = try {
+        .Ok { value: antra.download.run_pipeline(settings, track, raw_format, now_s, opts.source)? }
     } catch {
         error => .Err { error: error },
     }
-    let target_opt: Option<antra.resolver.StreamTarget> = match target_res {
+    let outcome: antra.download.DownloadOutcome = match outcome_res {
         .Ok { value } => value,
         .Err { error } => return cli_error(error.message, 1u8),
     }
-    let target: antra.resolver.StreamTarget = match target_opt {
-        .Some(value) => value,
-        .None => return cli_error(
-            "source '${matched.adapter.name}' cannot relay format '${raw_format}' without local ffmpeg transcoding, which is not ported to the Blood-native engine",
-            1u8,
-        ),
-    }
     let output_path: str = match explicit_path {
         .Some(value) => value,
-        .None => match validate_output_path(target.filename.clone()) {
+        .None => match validate_output_path(outcome.filename.clone()) {
             .Ok { value } => value,
             .Err { error } => return cli_usage_error(error, download_usage()),
         },
     }
-    let mut_request: antra.upstream.UpstreamRequest = antra.upstream.UpstreamRequest.get(target.url.clone())
-    for pair in target.headers.clone() {
-        mut_request = mut_request.with_header(pair.0, pair.1)
-    }
-    let stream_res: Result<antra.upstream.UpstreamResponse, antra.errors.AppError> = try {
-        .Ok { value: antra.upstream.UpstreamHttp.send(mut_request)? }
-    } catch {
-        error => .Err { error: error },
-    }
-    let upstream: antra.upstream.UpstreamResponse = match stream_res {
-        .Ok { value } => value,
-        .Err { error } => return cli_error(error.message, 1u8),
-    }
-    if upstream.status != 200u16 && upstream.status != 206u16 {
-        return cli_error("upstream stream returned HTTP ${std.text.show(upstream.status)}", 1u8)
-    }
-    let bytes: Vec<u8> = upstream.body.clone()
+    let bytes: Vec<u8> = outcome.bytes.clone()
     if !ensure_parent_directory(output_path) {
         return cli_error("failed to create output directory", 1u8)
     }
@@ -1021,14 +943,14 @@ priv fn download_command(args: Vec<str>) -> u8 needs { std.sys.Env, std.sys.Stdi
     let byte_count: u64 = bytes.len()
     let output: str = ""
     if opts.json_output {
-        output = "${antra.jsonutil.encode(download_summary_value(opts.url, target, raw_format, output_path, byte_count))}\n"
+        output = "${antra.jsonutil.encode(download_summary_value(opts.url, outcome, output_path, byte_count))}\n"
     } else {
-        output = download_table(target, raw_format, output_path, byte_count)
+        output = download_table(outcome, output_path, byte_count)
     }
     write_stdout(output, 0u8, 1u8)
 }
 
-pub fn serve_port(port: u16) -> u8 needs { std.sys.Env, std.sys.Stdio, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Signals, std.sys.Fs, std.sys.Random, std.sys.Dns, std.sys.TlsRoots } {
+pub fn serve_port(port: u16) -> u8 needs { std.sys.Env, std.sys.Stdio, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Signals, std.sys.Fs, std.sys.Process, std.sys.Random, std.sys.Dns, std.sys.TlsRoots } {
     let listener = try {
         http.listen(port)?
     } catch {
@@ -1048,7 +970,7 @@ pub fn serve_port(port: u16) -> u8 needs { std.sys.Env, std.sys.Stdio, std.sys.N
     }
     defer { std.sys.Signals.close(move signals) ?? () }
     let settings: antra.config.Settings = antra.config.load()
-    let upstream_cfg: antra.upstream.UpstreamConfig = antra.upstream.UpstreamConfig.from_settings(settings)
+    let upstream_cfg: antra.upstream.UpstreamConfig = antra.download.download_upstream_config(settings)
     provide { http.DnsLookup, http.ClientFetch(http.ClientFetchConfig.default()) } {
         provide { antra.upstream.PublicHostLookup } {
             provide { antra.upstream.LiveUpstreamHttp(upstream_cfg) } {
@@ -1073,7 +995,7 @@ pub fn serve_port(port: u16) -> u8 needs { std.sys.Env, std.sys.Stdio, std.sys.N
     0u8
 }
 
-pub fn serve_command(args: Vec<str>) -> u8 needs { std.sys.Env, std.sys.Stdio, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Signals, std.sys.Fs, std.sys.Random, std.sys.Dns, std.sys.TlsRoots } {
+pub fn serve_command(args: Vec<str>) -> u8 needs { std.sys.Env, std.sys.Stdio, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Signals, std.sys.Fs, std.sys.Process, std.sys.Random, std.sys.Dns, std.sys.TlsRoots } {
     if missing_port_value(args) {
         std.sys.Stdio.eprintln("antra: --port requires a value")
         std.sys.Stdio.eprintln(usage())
@@ -1175,7 +1097,7 @@ priv fn p65_reset_cli_env() needs { std.sys.Env.TestControl } {
 }
 
 test "cli search outputs json and table with stub upstream and validates flags" {
-    provide { std.sys.Env.Test, std.sys.Clock.Fixed, std.sys.MemFs, std.sys.Stdio.Capture, antra.upstream.StubUpstreamHttp } {
+    provide { std.sys.Env.Test, std.sys.Clock.Fixed, std.sys.MemFs, std.sys.Process.Test, std.sys.Stdio.Capture, antra.upstream.StubUpstreamHttp } {
         p65_reset_cli_env()
         let json_prefix: Vec<str> = Vec.new()
         json_prefix.push("search")
@@ -1229,7 +1151,7 @@ test "cli search outputs json and table with stub upstream and validates flags" 
 }
 
 test "cli usage errors exit two without upstream calls" {
-    provide { std.sys.Env.Test, std.sys.Clock.Fixed, std.sys.MemFs, std.sys.Stdio.Capture, antra.upstream.StubUpstreamHttp } {
+    provide { std.sys.Env.Test, std.sys.Clock.Fixed, std.sys.MemFs, std.sys.Process.Test, std.sys.Stdio.Capture, antra.upstream.StubUpstreamHttp } {
         p65_reset_cli_env()
         let search_missing: Vec<str> = Vec.new()
         search_missing.push("search")
@@ -1281,7 +1203,7 @@ test "cli usage errors exit two without upstream calls" {
 }
 
 test "cli metadata outputs json and table and reports missing spotify credentials as exit one" {
-    provide { std.sys.Env.Test, std.sys.Clock.Fixed, std.sys.MemFs, std.sys.Stdio.Capture, antra.upstream.StubUpstreamHttp } {
+    provide { std.sys.Env.Test, std.sys.Clock.Fixed, std.sys.MemFs, std.sys.Process.Test, std.sys.Stdio.Capture, antra.upstream.StubUpstreamHttp } {
         p65_reset_cli_env()
         let json_args: Vec<str> = Vec.new()
         json_args.push("metadata")
@@ -1330,7 +1252,7 @@ test "cli metadata outputs json and table and reports missing spotify credential
 }
 
 test "cli download writes atomically with safe headers and rejects unsafe output paths before network" {
-    provide { std.sys.Env.Test, std.sys.Clock.Fixed, std.sys.MemFs, std.sys.Stdio.Capture, antra.upstream.StubUpstreamHttp } {
+    provide { std.sys.Env.Test, std.sys.Clock.Fixed, std.sys.MemFs, std.sys.Process.Test, std.sys.Stdio.Capture, antra.upstream.StubUpstreamHttp } {
         p65_reset_cli_env()
         std.sys.Env.Test.set("ANTRA_MIRROR_API_KEY", "SENTINEL-P65-KEY")
         std.sys.Fs.make_dir_all("/downloads")?
@@ -1364,17 +1286,18 @@ test "cli download writes atomically with safe headers and rejects unsafe output
         json_args.push("/downloads/out.m4a")
         json_args.push("--json")
         json_args.push(P65_APPLE_URL.clone())
+        let aac_bytes: Vec<u8> = antra.download.synthetic_mp4("mp4a", 0u8, 355u64)
         p65_stub_json(200u16, P65_APPLE_LOOKUP_FIXTURE)
         p65_stub_json(200u16, P65_APPLE_MIRROR_SEARCH_FIXTURE)
-        p65_stub_json(200u16, "AUDIO-P65-DATA")
+        antra.upstream.UpstreamStubCtrl.respond(200u16, http.ClientHeaders.new(), aac_bytes)
         std.sys.Stdio.CaptureControl.clear_stdout()
         std.sys.Stdio.CaptureControl.clear_stderr()
         assert cli_command(json_args) == 0u8
         let summary: str = std.sys.Stdio.CaptureControl.stdout_text()?
-        assert summary == "{\"url\":\"${P65_APPLE_URL}\",\"source\":\"apple\",\"format\":\"aac\",\"filename\":\"Bohemian Rhapsody.m4a\",\"content_type\":\"audio/mp4\",\"path\":\"/downloads/out.m4a\",\"bytes\":14}\n"
+        assert summary == "{\"url\":\"${P65_APPLE_URL}\",\"source\":\"apple\",\"format\":\"aac\",\"filename\":\"Bohemian Rhapsody.m4a\",\"content_type\":\"audio/mp4\",\"path\":\"/downloads/out.m4a\",\"bytes\":${std.text.show(aac_bytes.len())}}\n"
         assert !summary.contains("SENTINEL-P65-KEY")
         assert std.sys.Stdio.CaptureControl.stderr_text()? == ""
-        assert std.sys.Fs.read_text("/downloads/out.m4a")? == "AUDIO-P65-DATA"
+        assert std.sys.Fs.read("/downloads/out.m4a")?.len() == aac_bytes.len()
         assert antra.upstream.UpstreamStubCtrl.call_count() == 3u64
         let metadata_call: antra.upstream.UpstreamRequest = antra.upstream.UpstreamStubCtrl.call_at(0u64)
         assert metadata_call.url == "https://itunes.apple.com/lookup?id=6781024437&entity=song&country=us"
@@ -1407,13 +1330,14 @@ test "cli download writes atomically with safe headers and rejects unsafe output
         table_args.push("-o")
         table_args.push(" /downloads/out2.m4a ")
         table_args.push(P65_APPLE_URL.clone())
+        let aac_bytes2: Vec<u8> = antra.download.synthetic_mp4("mp4a", 0u8, 355u64)
         p65_stub_json(200u16, P65_APPLE_LOOKUP_FIXTURE)
         p65_stub_json(200u16, P65_APPLE_MIRROR_SEARCH_FIXTURE)
-        p65_stub_json(200u16, "AUDIO-P65-DATA")
+        antra.upstream.UpstreamStubCtrl.respond(200u16, http.ClientHeaders.new(), aac_bytes2)
         std.sys.Stdio.CaptureControl.clear_stdout()
         assert cli_command(table_args) == 0u8
         let table_summary: str = std.sys.Stdio.CaptureControl.stdout_text()?
-        assert table_summary == "source\tformat\tfilename\tbytes\tpath\napple\taac\tBohemian Rhapsody.m4a\t14\t/downloads/out2.m4a\n"
+        assert table_summary == "source\tformat\tfilename\tbytes\tpath\napple\taac\tBohemian Rhapsody.m4a\t${std.text.show(aac_bytes2.len())}\t/downloads/out2.m4a\n"
 
         let direct: Result<(), str> = write_new_file_exclusive("/downloads/direct.m4a", b"DIRECT")
         assert direct is .Ok
@@ -1427,7 +1351,7 @@ test "cli download writes atomically with safe headers and rejects unsafe output
 }
 
 test "cli download unconfigured mirrors and non-relayable formats exit one without network" {
-    provide { std.sys.Env.Test, std.sys.Clock.Fixed, std.sys.MemFs, std.sys.Stdio.Capture, antra.upstream.StubUpstreamHttp } {
+    provide { std.sys.Env.Test, std.sys.Clock.Fixed, std.sys.MemFs, std.sys.Process.Test, std.sys.Stdio.Capture, antra.upstream.StubUpstreamHttp } {
         p65_reset_cli_env()
         std.sys.Env.Test.set("APPLE_MIRROR_URL", "")
         std.sys.Env.Test.set("QOBUZ_MIRROR_URL", "")
@@ -1448,8 +1372,9 @@ test "cli download unconfigured mirrors and non-relayable formats exit one witho
         default_args.push(P65_APPLE_URL.clone())
         std.sys.Stdio.CaptureControl.clear_stderr()
         assert cli_command(default_args) == 1u8
-        assert std.sys.Stdio.CaptureControl.stderr_text()? == "antra: no streaming mirror is configured; set APPLE_MIRROR_URL, QOBUZ_MIRROR_URL, or TIDAL_MIRROR_URL and allowlist its host\n"
+        assert std.sys.Stdio.CaptureControl.stderr_text()? == "antra: no download source is configured; set APPLE_MIRROR_URL, QOBUZ_MIRROR_URL, TIDAL_MIRROR_URL, or an expanded source URL and allowlist its host\n"
 
+        std.sys.Fs.make_dir_all("/tmp")?
         std.sys.Env.Test.set("APPLE_MIRROR_URL", "https://mirror.example")
         let mp3_args: Vec<str> = Vec.new()
         mp3_args.push("download")
@@ -1460,10 +1385,12 @@ test "cli download unconfigured mirrors and non-relayable formats exit one witho
         mp3_args.push("-o")
         mp3_args.push("/downloads/blocked.mp3")
         mp3_args.push(P65_APPLE_URL.clone())
+        p65_stub_json(200u16, P65_APPLE_LOOKUP_FIXTURE)
+        p65_stub_json(200u16, P65_APPLE_MIRROR_SEARCH_FIXTURE)
+        antra.upstream.UpstreamStubCtrl.respond(200u16, http.ClientHeaders.new(), antra.download.synthetic_mp4("mp4a", 0u8, 355u64))
         std.sys.Stdio.CaptureControl.clear_stderr()
         assert cli_command(mp3_args) == 1u8
-        assert std.sys.Stdio.CaptureControl.stderr_text()? == "antra: requested format 'mp3' requires local ffmpeg transcoding, which is not ported to the Blood-native engine\n"
-        assert antra.upstream.UpstreamStubCtrl.call_count() == 0u64
+        assert std.sys.Stdio.CaptureControl.stderr_text()?.contains("ffmpeg")
         assert !std.sys.Fs.exists("/downloads/blocked.mp3")?
     }
 }
@@ -1509,7 +1436,7 @@ test "trailing --port without a value is a usage error" {
     provide {
         std.sys.Env.Test, std.sys.Stdio.Capture, std.sys.Net.Live, std.sys.Poll.Live,
         std.sys.Clock.Live, std.sys.Signals.Test, std.sys.MemFs, std.sys.Tty.Live,
-        std.sys.Random.Live, std.sys.Dns.Live, std.sys.TlsRoots.Empty,
+        std.sys.Random.Live, std.sys.Dns.Live, std.sys.TlsRoots.Empty, std.sys.Process.Test,
     } {
         let args: Vec<str> = Vec.new()
         args.push("serve")
@@ -1616,7 +1543,7 @@ test "serve reports occupied port without secret output and exits one" {
     provide {
         std.sys.Env.Test, std.sys.Stdio.Capture, std.sys.Net.Live, std.sys.Poll.Live,
         std.sys.Clock.Live, std.sys.Signals.Test, std.sys.MemFs, std.sys.Tty.Live,
-        std.sys.Random.Live, std.sys.Dns.Live, std.sys.TlsRoots.Empty,
+        std.sys.Random.Live, std.sys.Dns.Live, std.sys.TlsRoots.Empty, std.sys.Process.Test,
     } {
         std.sys.Env.Test.set("OPENCODE_SERVER_PASSWORD", "SENTINEL-PASSWORD-16")
         std.sys.Env.Test.set("OLLAMA_API_KEY", "SENTINEL-OLLAMA-16")
@@ -1652,7 +1579,7 @@ test "serve answers health on an ephemeral port and stops cleanly" {
                 fetch_health(port)?
             }
             let serve_ok: bool = try {
-                provide { antra.upstream.StubUpstreamHttp, antra.app.AntraApp } {
+                provide { std.sys.Process.Test, antra.upstream.StubUpstreamHttp, antra.app.AntraApp } {
                     http.serve_on(
                         listener,
                         http.ServeOptions { tick_ms: .Some(2), drain_ms: 100 },
