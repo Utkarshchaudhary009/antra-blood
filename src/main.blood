@@ -1306,10 +1306,16 @@ test "cli download writes atomically with safe headers and rejects unsafe output
         std.sys.Stdio.CaptureControl.clear_stderr()
         assert cli_command(json_args) == 0u8
         let summary: str = std.sys.Stdio.CaptureControl.stdout_text()?
-        assert summary == "{\"url\":\"${P65_APPLE_URL}\",\"source\":\"apple\",\"format\":\"aac\",\"filename\":\"Bohemian Rhapsody.m4a\",\"content_type\":\"audio/mp4\",\"path\":\"/downloads/out.m4a\",\"bytes\":${std.text.show(aac_bytes.len())}}\n"
+        let written_bytes: Vec<u8> = std.sys.Fs.read("/downloads/out.m4a")?
+        assert written_bytes.len() > aac_bytes.len()
+        let written_text: str = std.text.from_utf8_lossy(written_bytes.view_of())
+        assert written_text.contains("Bohemian Rhapsody")
+        assert written_text.contains("Queen")
+        assert written_text.contains("GBUM71029604")
+        assert written_text.contains("ANTRA_PROVENANCE")
+        assert summary == "{\"url\":\"${P65_APPLE_URL}\",\"source\":\"apple\",\"format\":\"aac\",\"filename\":\"Bohemian Rhapsody.m4a\",\"content_type\":\"audio/mp4\",\"path\":\"/downloads/out.m4a\",\"bytes\":${std.text.show(written_bytes.len())}}\n"
         assert !summary.contains("SENTINEL-P65-KEY")
         assert std.sys.Stdio.CaptureControl.stderr_text()? == ""
-        assert std.sys.Fs.read("/downloads/out.m4a")?.len() == aac_bytes.len()
         assert antra.upstream.UpstreamStubCtrl.call_count() == 3u64
         let metadata_call: antra.upstream.UpstreamRequest = antra.upstream.UpstreamStubCtrl.call_at(0u64)
         assert metadata_call.url == "https://itunes.apple.com/lookup?id=6781024437&entity=song&country=us"
@@ -1349,7 +1355,9 @@ test "cli download writes atomically with safe headers and rejects unsafe output
         std.sys.Stdio.CaptureControl.clear_stdout()
         assert cli_command(table_args) == 0u8
         let table_summary: str = std.sys.Stdio.CaptureControl.stdout_text()?
-        assert table_summary == "source\tformat\tfilename\tbytes\tpath\napple\taac\tBohemian Rhapsody.m4a\t${std.text.show(aac_bytes2.len())}\t/downloads/out2.m4a\n"
+        let written2: Vec<u8> = std.sys.Fs.read("/downloads/out2.m4a")?
+        assert written2.len() == written_bytes.len()
+        assert table_summary == "source\tformat\tfilename\tbytes\tpath\napple\taac\tBohemian Rhapsody.m4a\t${std.text.show(written2.len())}\t/downloads/out2.m4a\n"
 
         let direct: Result<(), str> = write_new_file_exclusive("/downloads/direct.m4a", b"DIRECT")
         assert direct is .Ok

@@ -2,7 +2,6 @@ namespace antra.download
 
 pub const DEFAULT_MAX_BYTES: u64 = 134_217_728u64
 pub const DEFAULT_RETRIES: u64 = 2u64
-pub const MAX_TAG_BYTES: u64 = 8192u64
 pub const FINGERPRINT_MATCH_THRESHOLD: f64 = 0.50
 
 pub struct FormatSpec {
@@ -135,24 +134,10 @@ priv fn push_u32_be(mut out: Vec<u8>, value: u64) {
     out.push_byte((value & 255u64).to_u8())
 }
 
-priv fn push_u32_le(mut out: Vec<u8>, value: u64) {
-    out.push_byte((value & 255u64).to_u8())
-    out.push_byte(((value >> 8u64) & 255u64).to_u8())
-    out.push_byte(((value >> 16u64) & 255u64).to_u8())
-    out.push_byte(((value >> 24u64) & 255u64).to_u8())
-}
-
 priv fn push_u24_be(mut out: Vec<u8>, value: u64) {
     out.push_byte(((value >> 16u64) & 255u64).to_u8())
     out.push_byte(((value >> 8u64) & 255u64).to_u8())
     out.push_byte((value & 255u64).to_u8())
-}
-
-priv fn push_syncsafe(mut out: Vec<u8>, value: u64) {
-    out.push_byte(((value >> 21u64) & 127u64).to_u8())
-    out.push_byte(((value >> 14u64) & 127u64).to_u8())
-    out.push_byte(((value >> 7u64) & 127u64).to_u8())
-    out.push_byte((value & 127u64).to_u8())
 }
 
 priv fn syncsafe_value(data: [u8], at: u64) -> u64 {
@@ -955,133 +940,16 @@ pub fn check_fingerprint(
     .Some(score)
 }
 
-priv fn utf8_safe_prefix_len(text: str, max_bytes: u64) -> u64 {
-    if text.len() <= max_bytes { return text.len() }
-    let end: u64 = max_bytes
-    while end > 0u64 && (text.byte(end) & 192u8) == 128u8 {
-        end -= 1u64
-    }
-    end
-}
-
-priv fn tag_flac(move data: Vec<u8>, track: antra.catalog.TrackMetadata) -> (Vec<u8>, bool) {
-    if data.len() < 42u64 || !ascii_at(data.view_of(), 0u64, "fLaC") {
-        return (data, false)
-    }
-    let comments: Vec<str> = Vec.new()
-    if track.title.trim().len() > 0u64 { comments.push("TITLE=${track.title.trim()}") }
-    if track.artist_string.trim().len() > 0u64 { comments.push("ARTIST=${track.artist_string.trim()}") }
-    if track.album.trim().len() > 0u64 { comments.push("ALBUM=${track.album.trim()}") }
-    match track.isrc {
-        .Some(isrc) => if isrc.trim().len() > 0u64 { comments.push("ISRC=${isrc.trim()}") },
-        .None => (),
-    }
-    if comments.len() == 0u64 {
-        return (data, false)
-    }
-    let pos: u64 = 4u64
-    let meta_end: u64 = 0u64
-    let saw_last: bool = false
-    let blocks: u64 = 0u64
-    let kept: Vec<u8> = Vec.new()
-    kept.push_byte(102u8)
-    kept.push_byte(76u8)
-    kept.push_byte(97u8)
-    kept.push_byte(67u8)
-    while pos + 4u64 <= data.len() && blocks < 128u64 {
-        let hdr: u8 = data[pos]
-        let is_last: bool = (hdr & 128u8) != 0u8
-        let btype: u8 = hdr & 127u8
-        let blen: u64 = read_u24_be(data.view_of(), pos + 1u64)
-        let next: u64 = pos + 4u64 + blen
-        if next > data.len() {
-            return (data, false)
-        }
-        // Drop any pre-existing VORBIS_COMMENT block (type 4) so RFC 9639's single-block rule holds.
-        if btype != 4u8 {
-            kept.push_byte(hdr & 127u8)
-            for i in pos + 1u64..next { kept.push_byte(data[i]) }
-        }
-        meta_end = next
-        pos = next
-        blocks += 1u64
-        if is_last {
-            saw_last = true
-            break
-        }
-    }
-    if !saw_last || meta_end == 0u64 || meta_end >= data.len() {
-        return (data, false)
-    }
-    let body: Vec<u8> = Vec.new()
-    let vendor: str = "antra"
-    push_u32_le(mut body, vendor.len())
-    for i in 0..vendor.len() { body.push_byte(vendor.byte(i)) }
-    push_u32_le(mut body, comments.len())
-    for entry in comments {
-        let limit: u64 = utf8_safe_prefix_len(entry, MAX_TAG_BYTES)
-        push_u32_le(mut body, limit)
-        for i in 0..limit { body.push_byte(entry.byte(i)) }
-    }
-    kept.push_byte(132u8)
-    push_u24_be(mut kept, body.len())
-    for i in 0..body.len() { kept.push_byte(body[i]) }
-    for i in meta_end..data.len() { kept.push_byte(data[i]) }
-    (kept, true)
-}
-
-priv fn push_id3_frame(mut body: Vec<u8>, id: str, value: str) {
-    let trimmed: str = value.trim().clone()
-    if trimmed.len() == 0u64 || id.len() != 4u64 { return }
-    let limit: u64 = utf8_safe_prefix_len(trimmed, MAX_TAG_BYTES)
-    for i in 0..4u64 { body.push_byte(id.byte(i)) }
-    push_u32_be(mut body, limit + 1u64)
-    body.push_byte(0u8)
-    body.push_byte(0u8)
-    body.push_byte(3u8)
-    for i in 0..limit { body.push_byte(trimmed.byte(i)) }
-}
-
-priv fn tag_mp3(move data: Vec<u8>, track: antra.catalog.TrackMetadata) -> (Vec<u8>, bool) {
-    if ascii_at(data.view_of(), 0u64, "ID3") {
-        return (data, false)
-    }
-    let frames: Vec<u8> = Vec.new()
-    push_id3_frame(mut frames, "TIT2", track.title)
-    push_id3_frame(mut frames, "TPE1", track.artist_string)
-    push_id3_frame(mut frames, "TALB", track.album)
-    match track.isrc {
-        .Some(isrc) => push_id3_frame(mut frames, "TSRC", isrc),
-        .None => (),
-    }
-    if frames.len() == 0u64 {
-        return (data, false)
-    }
-    let out: Vec<u8> = Vec.new()
-    out.push_byte(73u8)
-    out.push_byte(68u8)
-    out.push_byte(51u8)
-    out.push_byte(3u8)
-    out.push_byte(0u8)
-    out.push_byte(0u8)
-    push_syncsafe(mut out, frames.len())
-    for i in 0..frames.len() { out.push_byte(frames[i]) }
-    for i in 0..data.len() { out.push_byte(data[i]) }
-    (out, true)
-}
-
 pub fn apply_basic_tags(
     move data: Vec<u8>,
     info: AudioInfo,
     track: antra.catalog.TrackMetadata,
 ) -> (Vec<u8>, bool) {
-    if info.container == "flac" {
-        return tag_flac(move data, track)
-    }
-    if info.container == "mp3" {
-        return tag_mp3(move data, track)
-    }
-    (data, false)
+    let tag_data: antra.tagger.TagData = antra.tagger.tag_data_from_track(track)
+    let opts: antra.tagger.TagOptions = antra.tagger.default_tag_options()
+    let (updated, res): (Vec<u8>, antra.tagger.TagResult) = antra.tagger.apply_tags_to_bytes(
+        move data, info.container, tag_data, opts, "")
+    (updated, res.tagged)
 }
 
 pub fn save_to_library(

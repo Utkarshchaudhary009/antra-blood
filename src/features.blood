@@ -17,7 +17,7 @@ pub fn registry() -> Vec<FeatureSpec> {
     out.push(FeatureSpec { key: "cleanup", module: "antra.utils.cleanup", native: true })
     out.push(FeatureSpec { key: "files", module: "antra.utils.inspector", native: false })
     out.push(FeatureSpec { key: "lyrics", module: "antra.utils.lyrics", native: false })
-    out.push(FeatureSpec { key: "tagger", module: "antra.utils.tagger", native: false })
+    out.push(FeatureSpec { key: "tagger", module: "antra.utils.tagger", native: true })
     out.push(FeatureSpec { key: "playlist", module: "antra.utils.playlist_export", native: true })
     out.push(FeatureSpec { key: "loudness", module: "antra.utils.replaygain", native: false })
     out
@@ -107,7 +107,7 @@ test "feature registry matches Antra feature module order and native set" {
         FeatureRegistryCase { key: "cleanup", module: "antra.utils.cleanup", native: true },
         FeatureRegistryCase { key: "files", module: "antra.utils.inspector", native: false },
         FeatureRegistryCase { key: "lyrics", module: "antra.utils.lyrics", native: false },
-        FeatureRegistryCase { key: "tagger", module: "antra.utils.tagger", native: false },
+        FeatureRegistryCase { key: "tagger", module: "antra.utils.tagger", native: true },
         FeatureRegistryCase { key: "playlist", module: "antra.utils.playlist_export", native: true },
         FeatureRegistryCase { key: "loudness", module: "antra.utils.replaygain", native: false },
     ]
@@ -127,12 +127,11 @@ test "feature registry matches Antra feature module order and native set" {
 }
 
 test "feature unavailable reasons distinguish unported partial and unknown keys" {
-    let unported_keys: [str; 6] = [
+    let unported_keys: [str; 5] = [
         "discography",
         "discovery",
         "availability",
         "lyrics",
-        "tagger",
         "loudness",
     ]
     let unported_reason: str = "feature is not yet ported to the Blood-native engine"
@@ -141,6 +140,7 @@ test "feature unavailable reasons distinguish unported partial and unknown keys"
     }
     assert unavailable_reason("files") == "only POST /api/v1/files/inspect is ported; analyze, lyrics and tagging are not"
     assert unavailable_reason("metadata") == "feature is not fully ported to the Blood-native engine"
+    assert unavailable_reason("tagger") == "feature is not fully ported to the Blood-native engine"
     assert unavailable_reason("playlist") == "feature is not fully ported to the Blood-native engine"
     assert unavailable_reason("library") == "feature is not fully ported to the Blood-native engine"
     assert unavailable_reason("cleanup") == "feature is not fully ported to the Blood-native engine"
@@ -153,7 +153,7 @@ test "feature map encodes exact availability and error keys in registry order" {
     let native_on: str = "{\"available\":true}"
     let files: str = "{\"available\":false,\"error\":\"only POST /api/v1/files/inspect is ported; analyze, lyrics and tagging are not\"}"
     let found_engine: str = antra.jsonutil.encode(feature_map("/engine", true))
-    let found_expected: str = "{\"search\":${native_on},\"metadata\":${native_on},\"discography\":${unported},\"discovery\":${unported},\"availability\":${unported},\"library\":${native_on},\"cleanup\":${native_on},\"files\":${files},\"lyrics\":${unported},\"tagger\":${unported},\"playlist\":${native_on},\"loudness\":${unported}}"
+    let found_expected: str = "{\"search\":${native_on},\"metadata\":${native_on},\"discography\":${unported},\"discovery\":${unported},\"availability\":${unported},\"library\":${native_on},\"cleanup\":${native_on},\"files\":${files},\"lyrics\":${unported},\"tagger\":${native_on},\"playlist\":${native_on},\"loudness\":${unported}}"
     assert found_engine == found_expected
 
     let missing_err: str = "{\"available\":false,\"error\":\"engine not found: /missing/../engine\"}"
@@ -167,7 +167,7 @@ test "feature map encodes exact availability and error keys in registry order" {
 
 test "feature flags encode flat booleans matching engine availability" {
     let found: str = antra.jsonutil.encode(feature_flags(true))
-    assert found == "{\"search\":true,\"metadata\":true,\"discography\":false,\"discovery\":false,\"availability\":false,\"library\":true,\"cleanup\":true,\"files\":false,\"lyrics\":false,\"tagger\":false,\"playlist\":true,\"loudness\":false}"
+    assert found == "{\"search\":true,\"metadata\":true,\"discography\":false,\"discovery\":false,\"availability\":false,\"library\":true,\"cleanup\":true,\"files\":false,\"lyrics\":false,\"tagger\":true,\"playlist\":true,\"loudness\":false}"
     let missing: str = antra.jsonutil.encode(feature_flags(false))
     assert missing == "{\"search\":false,\"metadata\":false,\"discography\":false,\"discovery\":false,\"availability\":false,\"library\":false,\"cleanup\":false,\"files\":false,\"lyrics\":false,\"tagger\":false,\"playlist\":false,\"loudness\":false}"
 }
