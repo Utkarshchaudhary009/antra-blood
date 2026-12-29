@@ -746,7 +746,7 @@ of scope; only backend capabilities usable through the HTTP API, CLI, and librar
     provider failover, cache hit/miss, credential gating and secret-free errors, embedded/sidecar
     lyric round-trip into tagged fixtures, plus an opt-in live provider smoke check.
 
-- [ ] P72: Analyzer, ReplayGain, and audio verification (working measurements).
+- [x] P72: Analyzer, ReplayGain, and audio verification (working measurements).
   - Scope: add `src/analyzer.blood` implementing real spectrogram PNG generation, peak/RMS dBFS,
     true peak dBTP, integrated LUFS, loudness range (LRA), frequency cutoff detection, quality
     badges (`Fake Lossless`, `Likely Transcode`, `Suspect Quality`), and batch analysis; add

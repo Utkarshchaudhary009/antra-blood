@@ -59,6 +59,9 @@ Service settings (`src/config.blood`). Secrets are shown by name only and are ne
 | `OLLAMA_TIMEOUT` | `120` (positive only) |
 | `ANTRA_API_ARTWORK_HOSTS` | `mzstatic.com,scdn.co,spotifycdn.com,dzcdn.net,deezer.com,qobuz.com,tidal.com,amazon.com,media-amazon.com` |
 | `ANTRA_JOBS_DIR` | unset (in-memory job history; keep 200, 4 workers) |
+| `ANTRA_ANALYZER_SPECTROGRAM_WIDTH` | `640` (positive only; clamped to `64..2048`) |
+| `ANTRA_ANALYZER_SPECTROGRAM_HEIGHT` | `240` (positive only; clamped to `64..1024`) |
+| `ANTRA_ANALYZER_MAX_FILE_BYTES` | `134217728` (128 MiB, positive only) |
 | `PORT`, `ANTRA_API_PORT` | `8080` fallback when `--port` is absent |
 
 Tunnel settings (`src/tunnel.blood`). `API_BASE` must be `https://`; tokens are never logged.
@@ -127,7 +130,7 @@ ANTRA_LIVE_SMOKE=1 blood test -k "opt-in live Apple"
 | POST | `/api/v1/library/dedupe/songs` | 202/400/403 | Accepted job (dry run by default); non-dry-run requires writes. |
 | POST | `/api/v1/library/cleanup` | 202/400/403 | Accepted job (dry run by default); non-dry-run requires writes. |
 | POST | `/api/v1/files/inspect` | 200/400/404 | Confined stat plus sidecar and embedded FLAC/ID3/MP4 metadata summary. |
-| POST | `/api/v1/files/analyze` | 400/503 | Validates body, then 503 `feature_unavailable` (`files`). |
+| POST | `/api/v1/files/analyze` | 200/400/403/404/503 | Confined audio analysis: peak/RMS dBFS, true peak dBTP, ITU-R BS.1770-4 integrated LUFS, LRA, FFT dominant frequency, cutoff detection, quality badge (`Fake Lossless`, `Likely Transcode`, `Suspect Quality`), ReplayGain 2.0 measurement and optional `REPLAYGAIN_*` tag writing (403 when writes disabled), pure-Blood spectrogram PNG, container/truncation/FLAC decode verification, and optional `fpcalc` preview comparison (503 actionable error when `fpcalc` or `ffmpeg` is absent). |
 | POST | `/api/v1/files/lyrics` | 200/400 | Validates a JSON track payload (title, artist, optional album/duration/ISRC), tries the free synced-first provider waterfall (LRCLIB exact/search/simplified, lrc.red ISRC, LyricsPlus primary/fallback), and returns `plain`, `synced`, `has_timing`, and `line_count` (honest empty result when nothing plausible is found). |
 | POST | `/api/v1/files/tag` | 400/403/503 | Validates body, checks `allow_writes` (403 when disabled), then 503 `feature_unavailable` (`tagger`). |
 | GET | `/api/v1/search` | 200/400/502 | Validates required `q`, `kind` (`song`/`album`/`artist`), `source` (`apple`/`spotify`), and `limit` (1–100, default 25); queries Apple iTunes, or Spotify Web API with env-gated client-credentials OAuth when configured, sorts by `match_score`, and reports `source`; missing credentials and upstream 401/403/429 fall back to Apple (`source: "apple"`). Other upstream HTTP/JSON failures return 502 `upstream_error`. |
@@ -158,9 +161,9 @@ These differences from the Python FastAPI service are intentional and covered by
 
 ## Parity gaps
 
-Native today: system routes, request context/CORS/rate limiting/error envelope, playlist formats/export/import, jobs and SSE, library duplicate/cleanup scans and write jobs, file inspection with embedded FLAC/ID3/MP4 tags, Apple iTunes catalog search, optional Spotify Web API catalog search with cached client-credentials tokens and honest source fallback, Apple/Spotify track metadata resolution, synced-first free lyrics providers, source resolver + mirror searches with raw stream relay for configured Apple/Qobuz/Tidal mirrors, and the CLI `search`, `metadata`, and `download` commands.
+Native today: system routes, request context/CORS/rate limiting/error envelope, playlist formats/export/import, jobs and SSE, library duplicate/cleanup scans and write jobs, file inspection with embedded FLAC/ID3/MP4 tags, audio analyzer with pure-Blood spectrogram PNG generation, ReplayGain 2.0 measurement/tag writing, and verification (`POST /api/v1/files/analyze`), Apple iTunes catalog search, optional Spotify Web API catalog search with cached client-credentials tokens and honest source fallback, Apple/Spotify track metadata resolution, synced-first free lyrics providers, source resolver + mirror searches with raw stream relay for configured Apple/Qobuz/Tidal mirrors, and the CLI `search`, `metadata`, and `download` commands.
 
-Unported behavior returns truthful `503 feature_unavailable` instead of guessing or calling an engine. Artwork, availability, suggest, discography/discovery, files analyze/tag, and tagger stubs validate their inputs where applicable first; the remaining catalog stubs (discography and discovery) return 503 without query validation. Gaps against the reference Antra contract:
+Unported behavior returns truthful `503 feature_unavailable` instead of guessing or calling an engine. Only `GET/POST /api/v1/suggest` remain as 503 stubs (leaving 30 native routes, 2 stubs, and 2 intentionally omitted doc routes). Gaps against the reference Antra contract:
 
 - **Spotify catalog edge cases**: client-credentials search is supported when credentials are configured; calls with missing credentials or upstream 401/403/429 fall back to Apple iTunes and report `source: "apple"`. Spotify `sp_dc` Partner GraphQL and user-scoped flows remain unported.
 - **metadata** (`GET /api/v1/track/metadata`, `GET /api/v1/artwork`): Apple Music/iTunes songs/albums and Spotify tracks/albums/playlists via OAuth are supported; the artwork proxy remains a 503 stub, Apple playlists return 503, and Amazon/Tidal/Qobuz/Deezer/YouTube metadata extraction plus Spotify web-page/`SpotFetch` fallback remain unported.
@@ -171,8 +174,8 @@ Unported behavior returns truthful `503 feature_unavailable` instead of guessing
 - **suggest** (`GET`/`POST /api/v1/suggest`): 503 `feature_unavailable`; no OpenCode/Ollama suggestion call.
 - **lyrics** (`POST /api/v1/files/lyrics`): the free online provider waterfall is native (synced-first); paid/authenticated providers and embedded file lyric extraction are unported.
 - **tagger** (`POST /api/v1/files/tag`): 403 when writes are disabled, otherwise 503 `feature_unavailable`; no tag writing.
-- **files analyze** (`POST /api/v1/files/analyze`): 503 `feature_unavailable`; inspection is limited to `POST /api/v1/files/inspect`.
-- **loudness**: listed as unavailable in system feature maps and flags; no ReplayGain/loudness endpoint.
+- **files analyze** (`POST /api/v1/files/analyze`): native for WAV and verbatim FLAC; compressed FLAC/MP3/M4A decoding requires `ffmpeg` (`ANTRA_DOWNLOAD_FFMPEG`) and preview fingerprint comparison requires `fpcalc` (`ANTRA_DOWNLOAD_FPCALC`), returning explicit actionable 503 `feature_unavailable` errors when absent.
+- **loudness**: native (`REPLAYGAIN_*` measurement and tag writing via `antra.tagger` for FLAC/ID3v2.4/MP4, plus batch album ReplayGain).
 - **multi-worker scaling**: the service has no multi-worker mode. Rate limiter state is in-process, jobs run in one in-process manager (with optional snapshot files under `ANTRA_JOBS_DIR`), and library/job work is synchronous inside the serving process rather than offloaded.
 - **docs/openapi**: `/docs` and `/openapi.json` return 404 even though `/` advertises the paths.
 - **tunnel**: `antra tunnel` and `.github/workflows/afterlife-tunnel.yml` replace the workflow logic, but a live GitHub `workflow_dispatch` dry run remains an operational check.

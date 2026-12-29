@@ -81,6 +81,9 @@ pub struct Settings {
     pub library_conflict_mode: str
     pub library_dedup_mode: str
     pub library_playlist_folder: str
+    pub analyzer_spectrogram_width: i64
+    pub analyzer_spectrogram_height: i64
+    pub analyzer_max_file_bytes: i64
 }
 
 priv fn env_bool(name: str, fallback: bool) -> bool needs { std.sys.Env } {
@@ -320,6 +323,9 @@ pub fn load() -> Settings needs { std.sys.Env } {
         library_conflict_mode: std.text.ascii_lower_str(env_trimmed_or("ANTRA_LIBRARY_CONFLICT_MODE", "rename")),
         library_dedup_mode: std.text.ascii_lower_str(env_trimmed_or("ANTRA_LIBRARY_DEDUP_MODE", "smart")),
         library_playlist_folder: env_trimmed_or("ANTRA_LIBRARY_PLAYLIST_FOLDER", "Playlists"),
+        analyzer_spectrogram_width: env_positive_int("ANTRA_ANALYZER_SPECTROGRAM_WIDTH", 640i64),
+        analyzer_spectrogram_height: env_positive_int("ANTRA_ANALYZER_SPECTROGRAM_HEIGHT", 240i64),
+        analyzer_max_file_bytes: env_positive_int("ANTRA_ANALYZER_MAX_FILE_BYTES", 134217728i64),
     }
 }
 
@@ -894,5 +900,33 @@ test "p71 lyrics provider and cache env settings are parsed and stay secret-free
         assert !snap.contains("genius_api_token")
         assert !snap.contains("musixmatch_api_key")
         assert !snap.contains("lyrics_cache")
+    }
+}
+
+test "p72 analyzer env settings are parsed with positive fallbacks and stay out of snapshots" {
+    provide { std.sys.Env.Test } {
+        let d: Settings = load()
+        assert d.analyzer_spectrogram_width == 640i64
+        assert d.analyzer_spectrogram_height == 240i64
+        assert d.analyzer_max_file_bytes == 134217728i64
+
+        std.sys.Env.Test.set("ANTRA_ANALYZER_SPECTROGRAM_WIDTH", "800")
+        std.sys.Env.Test.set("ANTRA_ANALYZER_SPECTROGRAM_HEIGHT", "320")
+        std.sys.Env.Test.set("ANTRA_ANALYZER_MAX_FILE_BYTES", "67108864")
+        let s: Settings = load()
+        assert s.analyzer_spectrogram_width == 800i64
+        assert s.analyzer_spectrogram_height == 320i64
+        assert s.analyzer_max_file_bytes == 67108864i64
+
+        std.sys.Env.Test.set("ANTRA_ANALYZER_SPECTROGRAM_WIDTH", "0")
+        std.sys.Env.Test.set("ANTRA_ANALYZER_SPECTROGRAM_HEIGHT", "-10")
+        std.sys.Env.Test.set("ANTRA_ANALYZER_MAX_FILE_BYTES", "bad")
+        let fb: Settings = load()
+        assert fb.analyzer_spectrogram_width == 640i64
+        assert fb.analyzer_spectrogram_height == 240i64
+        assert fb.analyzer_max_file_bytes == 134217728i64
+
+        let snap: str = snapshot_json(s)
+        assert !snap.contains("analyzer_")
     }
 }

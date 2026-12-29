@@ -1011,78 +1011,6 @@ priv fn handle_library_write(
     }
 }
 
-@derive(Copy, Eq)
-priv enum FileFeatureKind {
-    Analyze,
-    Lyrics,
-    Tag,
-}
-
-priv fn validate_file_feature_request(body: [u8], kind: FileFeatureKind) fails { antra.errors.AppError } {
-    if body.len() > 65536u64 {
-        fail antra.errors.bad_request("request body exceeds 64 KiB limit")
-    }
-    let text: str = try {
-        std.text.from_utf8_slice(body)?
-    } catch {
-        std.Malformed => fail antra.errors.bad_request("request body must be valid UTF-8"),
-    }
-    if text.trim().len() == 0u64 {
-        fail antra.errors.bad_request("request body must be valid JSON")
-    }
-    let parsed: std.json.Value = try {
-        std.json.Value.parse(text)?
-    } catch {
-        _ => fail antra.errors.bad_request("request body must be valid JSON"),
-    }
-    let path: Option<str> = .None
-    let has_track: bool = false
-    match parsed {
-        .Object { keys, values } => {
-            for i in 0..std.buf.len(keys) {
-                let key: str = keys[i].clone()
-                if key == "path" && kind != .Lyrics {
-                    match values[i].as_str() {
-                        .Some(value) => path = .Some(value.clone()),
-                        .None => fail antra.errors.bad_request("path must be a string"),
-                    }
-                } else if key == "track" && kind != .Analyze {
-                    if !values[i].is_object() {
-                        fail antra.errors.bad_request("track must be an object")
-                    }
-                    has_track = true
-                } else if key == "spectrogram" && kind == .Analyze {
-                    if values[i].as_bool() is .None {
-                        fail antra.errors.bad_request("spectrogram must be a boolean")
-                    }
-                } else if key == "spectrogram_size" && kind == .Analyze {
-                    if values[i].as_str() is .None {
-                        fail antra.errors.bad_request("spectrogram_size must be a string")
-                    }
-                } else if key == "provenance" && kind == .Tag {
-                    if values[i].as_bool() is .None {
-                        fail antra.errors.bad_request("provenance must be a boolean")
-                    }
-                }
-            }
-        },
-        _ => fail antra.errors.bad_request("request body must be a JSON object"),
-    }
-    if kind != .Lyrics {
-        match path {
-            .Some(value) => {
-                if value.trim().len() == 0u64 {
-                    fail antra.errors.bad_request("path is required")
-                }
-            },
-            .None => fail antra.errors.bad_request("path is required"),
-        }
-    }
-    if kind != .Analyze && !has_track {
-        fail antra.errors.bad_request("track is required")
-    }
-}
-
 priv fn feature_unavailable_response(request_id: str, key: str) -> http.Response {
     error_response_with_id(
         antra.errors.feature_unavailable(antra.features.unavailable_reason(key)),
@@ -2033,14 +1961,34 @@ priv fn handle_suggest_post(req: http.Request, request_id: str) -> http.Response
     feature_unavailable_response(request_id, "search")
 }
 
-priv fn handle_file_analyze(req: http.Request, request_id: str) -> http.Response {
-    let _: bool = try {
-        validate_file_feature_request(req.body_bytes(), .Analyze)?
-        true
+priv fn handle_file_analyze(
+    req: http.Request,
+    settings: antra.config.Settings,
+    request_id: str,
+) -> http.Response needs { std.sys.Env, std.sys.Clock, std.sys.Fs, std.sys.Process } {
+    let parsed: antra.analyzer.AnalyzeRequest = try {
+        antra.analyzer.parse_analyze_request(req.body_bytes(), settings)?
     } catch {
         error => return error_response_with_id(error, request_id),
     }
-    feature_unavailable_response(request_id, "files")
+    if parsed.write_replaygain && !settings.allow_writes {
+        return error_response_with_id(
+            antra.errors.forbidden("write operations are disabled; set ANTRA_ALLOW_WRITES=1 to enable"),
+            request_id,
+        )
+    }
+    let resolved: str = try {
+        antra.library.resolve_library_root(settings, .None)?
+    } catch {
+        error => return error_response_with_id(error, request_id),
+    }
+    let now_ns: u64 = std.sys.Clock.now()
+    let result: antra.analyzer.AnalysisResult = try {
+        antra.analyzer.analyze_file(resolved, parsed, settings, now_ns)?
+    } catch {
+        error => return error_response_with_id(error, request_id),
+    }
+    http.Response.json(200u16, antra.analyzer.analysis_result_value(result))
 }
 
 priv fn handle_file_lyrics(
@@ -2254,7 +2202,7 @@ layer AntraApp: http.App needs { std.sys.Env, std.sys.Clock, std.sys.Fs, std.sys
             16u32 => handle_library_write(jobs, req, settings, request_id, "dedupe.songs"),
             17u32 => handle_library_write(jobs, req, settings, request_id, "cleanup"),
             18u32 => handle_file_inspect(req, settings, request_id),
-            19u32 => handle_file_analyze(req, request_id),
+            19u32 => handle_file_analyze(req, settings, request_id),
             20u32 => handle_file_lyrics(req, settings, lyrics_cache, request_id),
             21u32 => handle_file_tag(req, settings, request_id),
             22u32 => handle_search(req, settings, spotify_cache, request_id),
@@ -2685,7 +2633,8 @@ test "health routes report ok and partial native features when engine directory 
         assert body.contains("\"playlist\":{\"available\":true}")
         assert body.contains("\"library\":{\"available\":true}")
         assert body.contains("\"cleanup\":{\"available\":true}")
-        assert body.contains("\"files\":{\"available\":false,\"error\":\"only POST /api/v1/files/inspect is ported; analyze, lyrics and tagging are not\"}")
+        assert body.contains("\"files\":{\"available\":true}")
+        assert body.contains("\"loudness\":{\"available\":true}")
         assert body.ends_with("},\"writes_enabled\":true,\"library_root\":\"/library\"}")
         assert !body.contains("\"available\":true,\"error\"")
     }
@@ -2710,10 +2659,8 @@ test "system status reports partial feature availability with real booleans" {
         std.sys.Fs.make_dir_all("/engine")?
         let resp: http.Response = app_call(.Get, "/api/v1/system/status", "X-Request-ID: status-partial\r\n")
         assert resp.status == 200u16
-        let unported: str = "{\"available\":false,\"error\":\"feature is not yet ported to the Blood-native engine\"}"
         let native_on: str = "{\"available\":true}"
-        let files: str = "{\"available\":false,\"error\":\"only POST /api/v1/files/inspect is ported; analyze, lyrics and tagging are not\"}"
-        let expected: str = "{\"engine_path\":\"/engine\",\"engine_found\":true,\"available\":true,\"features\":{\"search\":${native_on},\"metadata\":${native_on},\"discography\":${native_on},\"discovery\":${native_on},\"availability\":${native_on},\"library\":${native_on},\"cleanup\":${native_on},\"files\":${files},\"lyrics\":${native_on},\"tagger\":${native_on},\"playlist\":${native_on},\"loudness\":${unported}}}"
+        let expected: str = "{\"engine_path\":\"/engine\",\"engine_found\":true,\"available\":true,\"features\":{\"search\":${native_on},\"metadata\":${native_on},\"discography\":${native_on},\"discovery\":${native_on},\"availability\":${native_on},\"library\":${native_on},\"cleanup\":${native_on},\"files\":${native_on},\"lyrics\":${native_on},\"tagger\":${native_on},\"playlist\":${native_on},\"loudness\":${native_on}}}"
         assert response_text(resp) == expected
     }
 }
@@ -3448,22 +3395,79 @@ priv struct FileBodyErrorCase {
     message: str
 }
 
-test "unported analyze returns 503 and lyrics route fetches provider results" {
-    provide { std.sys.Env.Test, std.sys.Clock.Fixed, std.sys.MemFs, std.sys.Process.Test, antra.upstream.StubUpstreamHttp, AntraApp } {
+priv layer P72MissingToolsProcess: std.sys.Process {
+    fn run_status(cmd: std.sys.Command) -> std.sys.Output fails { std.sys.IoError } {
+        fail std.sys.io(std.sys.IoKind.NotFound, "tool not found: ${cmd.program}")
+    }
+    fn self_path() -> str fails { std.sys.IoError } { fail std.sys.io(std.sys.IoKind.NotFound, "") }
+    fn pid() -> u32 { 1u32 }
+    fn kill(pid: u64, sig: i32) fails { std.os.Errno } {
+        let _ = pid
+        let _ = sig
+        fail std.os.Errno { code: std.os.ESRCH }
+    }
+    fn ignore_sigpipe() { () }
+    fn exit(code: u8) { let _ = code }
+}
+
+test "analyze route returns real measurements, PNG spectrogram, ReplayGain writes, and safety errors" {
+    provide { std.sys.Env.Test, std.sys.Clock.Fixed, std.sys.MemFs, P72MissingToolsProcess, antra.upstream.StubUpstreamHttp, AntraApp } {
         std.sys.Env.Test.set("HOME", "/home/tester")
         std.sys.Env.Test.set("ANTRA_ENGINE_PATH", "/missing-engine")
         std.sys.Env.Test.set("ANTRA_LIBRARY_ROOT", "/lib")
-        std.sys.Env.Test.set("ANTRA_API_RATE_LIMIT", "30")
-        let files_reason: str = "only POST /api/v1/files/inspect is ported; analyze, lyrics and tagging are not"
+        std.sys.Env.Test.set("TMPDIR", "/tmp")
+        std.sys.Env.Test.set("ANTRA_ALLOW_WRITES", "0")
+        std.sys.Env.Test.set("ANTRA_API_RATE_LIMIT", "40")
+        std.sys.Env.Test.set("ANTRA_DOWNLOAD_FPCALC", "missing-fpcalc-tool")
+        std.sys.Env.Test.set("ANTRA_DOWNLOAD_FFMPEG", "missing-ffmpeg-tool")
+        std.sys.Fs.make_dir_all("/lib")?
+        std.sys.Fs.make_dir_all("/tmp")?
+        std.sys.Fs.write("/lib/sine.wav", antra.analyzer.synthetic_wav_sine(44100u64, 1000.0, 0.5, 600u64))?
+        std.sys.Fs.write("/lib/song.flac", antra.analyzer.synthetic_flac_verbatim_sine(44100u64, 440.0, 0.5, 500u64))?
 
-        let analyze: http.Response = app_call(.Post, "/api/v1/files/analyze", "Content-Type: application/json\r\nX-Request-ID: fa-ok\r\n", "{\"path\":\"/lib/Missing.flac\"}")
-        assert analyze.status == 503u16
-        assert_error_headers(analyze, "fa-ok")
-        assert response_text(analyze) == "{\"error\":{\"code\":\"feature_unavailable\",\"message\":\"${files_reason}\",\"details\":null},\"request_id\":\"fa-ok\"}"
+        let missing: http.Response = app_call(.Post, "/api/v1/files/analyze", "Content-Type: application/json\r\nX-Request-ID: fa-miss\r\n", "{\"path\":\"/lib/Missing.flac\"}")
+        assert missing.status == 404u16
+        assert_error_headers(missing, "fa-miss")
+        assert response_text(missing).contains("\"code\":\"not_found\"")
 
-        let analyze_full: http.Response = app_call(.Post, "/api/v1/files/analyze", "Content-Type: application/json\r\nX-Request-ID: fa-full\r\n", "{\"path\":\"song.flac\",\"spectrogram\":false,\"spectrogram_size\":\"640x200\",\"ignored\":1}")
-        assert analyze_full.status == 503u16
-        assert response_text(analyze_full) == "{\"error\":{\"code\":\"feature_unavailable\",\"message\":\"${files_reason}\",\"details\":null},\"request_id\":\"fa-full\"}"
+        let traversal: http.Response = app_call(.Post, "/api/v1/files/analyze", "Content-Type: application/json\r\nX-Request-ID: fa-trav\r\n", "{\"path\":\"../etc/passwd\"}")
+        assert traversal.status == 400u16
+        assert_error_headers(traversal, "fa-trav")
+        assert response_text(traversal).contains("\"code\":\"unsafe_request\"")
+
+        let analyze_ok: http.Response = app_call(.Post, "/api/v1/files/analyze", "Content-Type: application/json\r\nX-Request-ID: fa-ok\r\n", "{\"path\":\"/lib/sine.wav\",\"spectrogram\":true,\"spectrogram_size\":\"128x64\",\"ignored\":1}")
+        assert analyze_ok.status == 200u16
+        assert analyze_ok.header(REQUEST_ID_HEADER) == .Some("fa-ok")
+        let ok_body: str = response_text(analyze_ok)
+        assert ok_body.contains("\"container\":\"wav\"")
+        assert ok_body.contains("\"sample_rate\":44100")
+        assert ok_body.contains("\"dominant_freq_hz\":")
+        assert ok_body.contains("\"integrated_lufs\":")
+        assert ok_body.contains("\"loudness_range_lu\":")
+        assert ok_body.contains("\"reference_loudness\":\"-18.00 LUFS\"")
+        assert ok_body.contains("\"width\":128")
+        assert ok_body.contains("\"height\":64")
+        assert ok_body.contains("\"format\":\"png\"")
+        assert ok_body.contains("iVBORw0KGgo")
+
+        let write_denied: http.Response = app_call(.Post, "/api/v1/files/analyze", "Content-Type: application/json\r\nX-Request-ID: fa-deny\r\n", "{\"path\":\"song.flac\",\"spectrogram\":false,\"write_replaygain\":true}")
+        assert write_denied.status == 403u16
+        assert_error_headers(write_denied, "fa-deny")
+
+        std.sys.Env.Test.set("ANTRA_ALLOW_WRITES", "1")
+        let write_ok: http.Response = app_call(.Post, "/api/v1/files/analyze", "Content-Type: application/json\r\nX-Request-ID: fa-write\r\n", "{\"path\":\"song.flac\",\"spectrogram\":false,\"write_replaygain\":true}")
+        assert write_ok.status == 200u16
+        assert response_text(write_ok).contains("\"written\":true")
+        assert response_text(write_ok).contains("\"spectrogram\":null")
+        let flac_after: Vec<u8> = std.sys.Fs.read("/lib/song.flac")?
+        let rg_after: antra.tagger.ReplayGainTags = antra.tagger.read_replaygain_from_bytes(flac_after.view_of(), "flac")
+        assert rg_after.track_gain.ends_with(" dB")
+        assert rg_after.reference_loudness == "-18.00 LUFS"
+
+        let fp_missing: http.Response = app_call(.Post, "/api/v1/files/analyze", "Content-Type: application/json\r\nX-Request-ID: fa-fp\r\n", "{\"path\":\"song.flac\",\"spectrogram\":false,\"fingerprint\":\"123,456\"}")
+        assert fp_missing.status == 503u16
+        assert response_text(fp_missing).contains("fpcalc")
+        assert response_text(fp_missing).contains("ANTRA_DOWNLOAD_FPCALC")
 
         stub_upstream_json(200u16, "{\"plainLyrics\":\"Hello world\\nLine two\\nLine three\",\"syncedLyrics\":\"[00:01.00]Hello world\\n[00:02.00]Line two\\n[00:03.00]Line three\"}")
         let lyrics: http.Response = app_call(.Post, "/api/v1/files/lyrics", "Content-Type: application/json\r\nX-Request-ID: fl-ok\r\n", "{\"track\":{\"title\":\"Song\",\"artists\":[\"Artist\"]}}")
@@ -4437,7 +4441,7 @@ test "route inventory matches Antra contract with native, stub, 405, and omitted
     provide { std.sys.Env.Test, std.sys.Clock.Fixed, std.sys.MemFs, std.sys.Process.Test, antra.upstream.StubUpstreamHttp, AntraApp } {
         let root: str = "/music-p45"
         std.sys.Fs.make_dir_all(root)?
-        std.sys.Fs.write("${root}/a.flac", antra.download.synthetic_flac(44100u64, 16u64, 44100u64))?
+        std.sys.Fs.write("${root}/a.flac", antra.analyzer.synthetic_flac_verbatim_sine(44100u64, 440.0, 0.5, 200u64))?
         std.sys.Env.Test.set("ANTRA_ENGINE_PATH", "/missing-engine")
         std.sys.Env.Test.set("ANTRA_LIBRARY_ROOT", root)
         std.sys.Env.Test.set("ANTRA_ALLOW_WRITES", "1")
@@ -4497,7 +4501,7 @@ test "route inventory matches Antra contract with native, stub, 405, and omitted
             RouteInventoryCase { method: .Post, path: "/api/v1/library/dedupe/songs", target: "/api/v1/library/dedupe/songs", body: "{\"dry_run\":true}", content_type: "application/json", kind: "native", expected_status: 202u16, expected_allow: "POST" },
             RouteInventoryCase { method: .Post, path: "/api/v1/library/cleanup", target: "/api/v1/library/cleanup", body: "{\"dry_run\":true}", content_type: "application/json", kind: "native", expected_status: 202u16, expected_allow: "POST" },
             RouteInventoryCase { method: .Post, path: "/api/v1/files/inspect", target: "/api/v1/files/inspect", body: "{\"path\":\"absent.flac\"}", content_type: "application/json", kind: "native", expected_status: 404u16, expected_allow: "POST" },
-            RouteInventoryCase { method: .Post, path: "/api/v1/files/analyze", target: "/api/v1/files/analyze", body: "{\"path\":\"a.flac\"}", content_type: "application/json", kind: "stub", expected_status: 503u16, expected_allow: "POST" },
+            RouteInventoryCase { method: .Post, path: "/api/v1/files/analyze", target: "/api/v1/files/analyze", body: "{\"path\":\"a.flac\",\"spectrogram\":false}", content_type: "application/json", kind: "native", expected_status: 200u16, expected_allow: "POST" },
             RouteInventoryCase { method: .Post, path: "/api/v1/files/lyrics", target: "/api/v1/files/lyrics", body: "{\"track\":{}}", content_type: "application/json", kind: "native", expected_status: 200u16, expected_allow: "POST" },
             RouteInventoryCase { method: .Post, path: "/api/v1/files/tag", target: "/api/v1/files/tag", body: "{\"path\":\"a.flac\",\"track\":{}}", content_type: "application/json", kind: "native", expected_status: 200u16, expected_allow: "POST" },
             RouteInventoryCase { method: .Get, path: "/api/v1/search", target: "/api/v1/search?q=test", body: "", content_type: "", kind: "native", expected_status: 200u16, expected_allow: "GET, HEAD" },
