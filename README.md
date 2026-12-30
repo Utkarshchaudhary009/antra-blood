@@ -115,7 +115,7 @@ ANTRA_LIVE_SMOKE=1 blood test -k "opt-in live Apple"
 | Method | Path | Status | Behavior |
 | --- | --- | --- | --- |
 | GET | `/` | 200 | Service discovery: `name`, `version`, `health`. |
-| GET | `/health` | 200 | Health payload: `status` (`ok` when engine path is an accessible directory, else `degraded`), `version`, `engine`, `writes_enabled`, `library_configured` (non-sensitive boolean; does not expose host filesystem paths). Unlimited. |
+| GET | `/health` | 200 | Health payload: `status` (`ok` when engine path is an accessible directory, else `degraded`), `version`, `engine`, `writes_enabled`, `library_configured` (non-sensitive boolean indicating `ANTRA_LIBRARY_ROOT` is non-empty; does not verify existence/readability or expose host filesystem paths). Unlimited. |
 | GET | `/api/v1/system/health` | 200 | Same payload as `/health`. Unlimited. |
 | GET | `/api/v1/system/status` | 200 | `engine_path`, `engine_found`, `available`, and 12-key per-feature map. |
 | GET | `/api/v1/system/config` | 200 | Non-secret config snapshot. |

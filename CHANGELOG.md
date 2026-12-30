@@ -5,14 +5,14 @@ All notable changes to `antra-blood` are documented here.
 ## Unreleased
 
 ### Changed
-- Aligned reported version across `package.blood`, `antra version`, `/`, `/health`, and HTTP user-agent/provenance headers to `0.1.0`.
+- Aligned reported version across `package.blood`, `antra version`, `/`, `/health`, `lyrics.USER_AGENT`, MusicBrainz default user-agent, and tagger provenance to `0.1.0` (`resolver.MIRROR_USER_AGENT` remains `"Antra/1.0"`).
 - Removed dead `"docs"` and `"openapi"` links from `GET /` (both routes return `404`).
 - Replaced `"library_root"` with non-sensitive boolean `"library_configured"` on unauthenticated `GET /health` and `GET /api/v1/system/health`.
 - Removed hardcoded deployment defaults (`API_BASE`, `TUNNEL_SLOT`, and `OLLAMA_MODEL`) so deployment-specific values must be configured explicitly via environment variables.
 - Renamed internal `failed_placeholder()` helper in `src/jobs.blood` to `empty_failed_job()`.
-- Added MIT `LICENSE`, `CHANGELOG.md`, Dependabot config, GitHub issue templates, and refreshed `AGENTS.md` / `README.md`.
+- Added MIT `LICENSE`, `CHANGELOG.md`, and refreshed `AGENTS.md` / `README.md` (Dependabot config and GitHub issue templates added in companion PR #84).
 
-### Fixed
+### Fixed (companion PR #84)
 - Fixed `.github/workflows/afterlife-tunnel.yml` schema failure caused by referencing `runner.temp` in job-level `env:`.
 - Hardened `.github/workflows/ci.yml` with explicit permissions, SHA-pinned actions, Blood installer SHA-256 verification, and simplified test timeout configuration.
 - Removed unsafe `pull_request_target` + `secrets.PAT` cross-repo workflow coupling.
