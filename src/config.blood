@@ -1,6 +1,6 @@
 namespace antra.config
 
-pub const VERSION: str = "1.0.0"
+pub const VERSION: str = "0.1.0"
 
 pub struct Settings {
     pub engine_path: str
@@ -260,7 +260,7 @@ pub fn load() -> Settings needs { std.sys.Env } {
         opencode_timeout_seconds: env_positive_int("OPENCODE_TIMEOUT", 90i64),
         ollama_base_url: env_url("OLLAMA_BASE_URL", "http://127.0.0.1:11434/v1"),
         ollama_api_key: env_trimmed("OLLAMA_API_KEY", ""),
-        ollama_model: env_trimmed_or("OLLAMA_MODEL", "qwen3.5:0.8b-mlx"),
+        ollama_model: env_trimmed("OLLAMA_MODEL", ""),
         ollama_timeout_seconds: env_positive_int("OLLAMA_TIMEOUT", 120i64),
         artwork_hosts: env_list("ANTRA_API_ARTWORK_HOSTS", default_artwork_hosts()),
         artwork_cache_ttl_seconds: env_nonnegative_int("ANTRA_API_ARTWORK_CACHE_TTL_SECONDS", 86400i64),
@@ -277,7 +277,7 @@ pub fn load() -> Settings needs { std.sys.Env } {
         spotify_sp_dc: env_trimmed("SPOTIFY_SP_DC", ""),
         musicbrainz_user_agent: env_trimmed_or(
             "ANTRA_MUSICBRAINZ_USER_AGENT",
-            "Antra/1.0.0 (+https://github.com/Utkarshchaudhary009/antra-blood)",
+            "Antra/0.1.0 (+https://github.com/Utkarshchaudhary009/antra-blood)",
         ),
         metadata_max_pages: env_positive_int("ANTRA_METADATA_MAX_PAGES", 20i64),
         metadata_max_tracks: env_positive_int("ANTRA_METADATA_MAX_TRACKS", 2000i64),
@@ -388,7 +388,7 @@ test "defaults match the reference contract" {
         assert s.opencode_timeout_seconds == 90i64
         assert s.ollama_base_url == "http://127.0.0.1:11434/v1"
         assert s.ollama_api_key.len() == 0u64
-        assert s.ollama_model == "qwen3.5:0.8b-mlx"
+        assert s.ollama_model.len() == 0u64
         assert s.ollama_timeout_seconds == 120i64
         assert s.artwork_hosts.len() == 9u64
         assert s.artwork_hosts[0u64] == "mzstatic.com"
@@ -420,7 +420,7 @@ test "empty and whitespace env parsing follows the reference" {
         assert s.allow_writes == false
         assert s.rate_limit_per_minute == 120i64
         assert s.opencode_base_url == "http://127.0.0.1:4096"
-        assert s.ollama_model == "qwen3.5:0.8b-mlx"
+        assert s.ollama_model.len() == 0u64
         assert s.artwork_hosts.len() == 0u64
         std.sys.Env.Test.set("ANTRA_API_ARTWORK_HOSTS", "")
         assert load().artwork_hosts.len() == 9u64
@@ -550,8 +550,8 @@ test "tilde expands only for the current user prefix" {
     }
 }
 
-test "version matches the reference package" {
-    assert VERSION == "1.0.0"
+test "version matches package manifest" {
+    assert VERSION == "0.1.0"
 }
 
 test "config snapshot has exact non-secret fields and no credentials" {

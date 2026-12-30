@@ -1011,7 +1011,7 @@ priv fn persist_and_sync(manager: JobManager, job: Job) -> bool needs { std.sys.
     pruned
 }
 
-priv fn failed_placeholder() -> Job {
+priv fn empty_failed_job() -> Job {
     Job {
         id: "failed",
         name: "failed",
@@ -1029,9 +1029,9 @@ priv fn joined_submit(outcome: Option<std.Result<Job, str>>) -> Job {
     match outcome {
         .Some(result) => match result {
             .Ok(job) => job.clone(),
-            .Err(_) => failed_placeholder(),
+            .Err(_) => empty_failed_job(),
         },
-        .None => failed_placeholder(),
+        .None => empty_failed_job(),
     }
 }
 
@@ -1228,7 +1228,7 @@ test "job manager records success and failure results with event history" {
             },
         ) {
             .Ok(job) => job,
-            .Err(_) => failed_placeholder(),
+            .Err(_) => empty_failed_job(),
         }
         assert success.status == .Succeeded
         assert success.result.as_i64() == .Some(42i64)
@@ -1251,7 +1251,7 @@ test "job manager records success and failure results with event history" {
             },
         ) {
             .Ok(job) => job,
-            .Err(_) => failed_placeholder(),
+            .Err(_) => empty_failed_job(),
         }
         assert failed.status == .Failed
         assert failed.result.is_null()
@@ -1287,7 +1287,7 @@ test "job manager evicts oldest terminal jobs and preserves order" {
                 },
             ) {
                 .Ok(job) => job,
-                .Err(_) => failed_placeholder(),
+                .Err(_) => empty_failed_job(),
             }
             ids.push(job.id)
         }
@@ -1324,7 +1324,7 @@ test "job manager ids are non-empty alphanumeric and unique" {
                 },
             ) {
                 .Ok(job) => job,
-                .Err(_) => failed_placeholder(),
+                .Err(_) => empty_failed_job(),
             }
             assert job.id.len() > 0u64
             assert job.id != previous
@@ -1346,7 +1346,7 @@ test "job manager ids are non-empty alphanumeric and unique" {
             },
         ) {
             .Ok(job) => job,
-            .Err(_) => failed_placeholder(),
+            .Err(_) => empty_failed_job(),
         }
         assert other_job.id != previous
         release_manager(move other)
@@ -1379,7 +1379,7 @@ test "job manager rejects saturation and nested submission without deadlock" {
             },
         ) {
             .Ok(job) => job,
-            .Err(_) => failed_placeholder(),
+            .Err(_) => empty_failed_job(),
         }
         assert outer.status == .Succeeded
         assert outer.result.as_i64() == .Some(7i64)
@@ -1539,7 +1539,7 @@ test "job snapshots persist reload and clean temporary files" {
             },
         ) {
             .Ok(value) => value,
-            .Err(_) => failed_placeholder(),
+            .Err(_) => empty_failed_job(),
         }
         assert job.status == .Succeeded
         let path: str = snapshot_file_path("/jobs", job.id)
@@ -1701,7 +1701,7 @@ test "disabled jobs directory leaves no files" {
             },
         ) {
             .Ok(value) => value,
-            .Err(_) => failed_placeholder(),
+            .Err(_) => empty_failed_job(),
         }
         assert job.status == .Succeeded
         assert list_jobs(manager).len() == 1u64
@@ -1792,7 +1792,7 @@ test "long persistent run keeps snapshot count and removes evicted files" {
                 },
             ) {
                 .Ok(value) => value,
-                .Err(_) => failed_placeholder(),
+                .Err(_) => empty_failed_job(),
             }
             ids.push(job.id)
         }
@@ -1834,7 +1834,7 @@ test "two persistent workers share one keep policy and retained set" {
                 },
             ) {
                 .Ok(value) => value,
-                .Err(_) => failed_placeholder(),
+                .Err(_) => empty_failed_job(),
             }
             all_ids.push(job.id)
         }
@@ -1847,7 +1847,7 @@ test "two persistent workers share one keep policy and retained set" {
                 },
             ) {
                 .Ok(value) => value,
-                .Err(_) => failed_placeholder(),
+                .Err(_) => empty_failed_job(),
             }
             all_ids.push(job.id)
         }
@@ -1999,7 +1999,7 @@ test "get value returns public job JSON for memory and snapshot-only jobs" {
             },
         ) {
             .Ok(value) => value,
-            .Err(_) => failed_placeholder(),
+            .Err(_) => empty_failed_job(),
         }
         match get_value(manager, job.id, 5000000000i64) {
             .Some(value) => assert antra.jsonutil.encode(value)
@@ -2040,7 +2040,7 @@ test "manager from env loads configured directory and disables on blank" {
             || -> std.Result<std.json.Value, str> { Result.Ok { value: std.json.Value.Null } },
         ) {
             .Ok(value) => value,
-            .Err(_) => failed_placeholder(),
+            .Err(_) => empty_failed_job(),
         }
         assert list_jobs(memory).len() == 1u64
         assert memory_job.status == .Succeeded
@@ -2054,7 +2054,7 @@ test "manager from env loads configured directory and disables on blank" {
             || -> std.Result<std.json.Value, str> { Result.Ok { value: std.json.Value.Null } },
         ) {
             .Ok(value) => value,
-            .Err(_) => failed_placeholder(),
+            .Err(_) => empty_failed_job(),
         }
         assert file_exists("/envjobs/${persisted.id}.json")
         release_manager(move persistent)

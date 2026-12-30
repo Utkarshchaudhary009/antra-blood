@@ -1432,11 +1432,11 @@ test "no args and help forms print usage and exit zero" {
 test "version forms print version and exit zero" {
     provide { std.sys.Env.Test, std.sys.Stdio.Capture } {
         assert run(one_arg("version")) == 0u8
-        assert std.sys.Stdio.CaptureControl.stdout_text()? == "1.0.0\n"
+        assert std.sys.Stdio.CaptureControl.stdout_text()? == "0.1.0\n"
 
         std.sys.Stdio.CaptureControl.clear_stdout()
         assert run(one_arg("--version")) == 0u8
-        assert std.sys.Stdio.CaptureControl.stdout_text()? == "1.0.0\n"
+        assert std.sys.Stdio.CaptureControl.stdout_text()? == "0.1.0\n"
     }
 }
 
@@ -1485,7 +1485,16 @@ test "trailing --port without a value is a usage error" {
 test "tunnel missing required env exits two with actionable message" {
     provide { std.sys.Host } {
         provide { std.sys.Env.Test, std.sys.Stdio.Capture } {
+            std.sys.Env.Test.unset("API_BASE")
+            std.sys.Env.Test.unset("TUNNEL_SLOT")
             std.sys.Env.Test.unset("TUNNEL_UPDATE_TOKEN")
+            std.sys.Stdio.CaptureControl.clear_stderr()
+            assert tunnel_command() == 2u8
+            let base_err: str = std.sys.Stdio.CaptureControl.stderr_text()?
+            assert base_err.contains("API_BASE")
+
+            std.sys.Env.Test.set("API_BASE", "https://api.example.test")
+            std.sys.Env.Test.set("TUNNEL_SLOT", "primary")
             std.sys.Stdio.CaptureControl.clear_stderr()
             assert tunnel_command() == 2u8
             let err: str = std.sys.Stdio.CaptureControl.stderr_text()?
@@ -1630,6 +1639,7 @@ test "serve answers health on an ephemeral port and stops cleanly" {
         assert reply.starts_with("HTTP/1.1 200 OK\r\n")
         assert reply.contains("\"status\":\"degraded\"")
         assert reply.contains("\"engine\":{\"engine_path\":\"/missing-engine\",\"engine_found\":false,\"available\":false")
-        assert reply.contains("\"library_root\":\"/srv/music\"")
+        assert reply.contains("\"library_configured\":true")
+        assert !reply.contains("/srv/music")
     }
 }

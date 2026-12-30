@@ -23,7 +23,7 @@ Checks used on every change: `blood check`, `blood lint`, `blood test`, `blood b
 | `antra search [--source apple\|spotify] [--kind song\|album\|artist] [--limit 1..100] [--format table\|json] [--json] <query>` | Query Apple iTunes or Spotify Web API (with client-credentials credentials and Apple fallback), print a table or JSON, and exit 2 on usage/validation errors or 1 on runtime/upstream errors. |
 | `antra metadata [--format table\|json] [--json] <url>` | Resolve Apple Music/iTunes or Spotify track/album/playlist metadata; exit 2 on unsupported or malformed URLs and 1 on runtime/missing-credential errors. |
 | `antra download [--source apple\|qobuz_mirror\|tidal_mirror] [--format FORMAT] [-o PATH] [--json] <url>` | Resolve metadata, search configured mirrors, and relay the raw stream into a new file (exclusive create, no overwrite, rejects traversal/unresolved `-o` paths). Non-streaming, non-relayable formats, and unconfigured mirrors exit 1 before writing; `--format` defaults to `source`. |
-| `antra version`, `antra --version` | Print `1.0.0` and exit 0. |
+| `antra version`, `antra --version` | Print `0.1.0` and exit 0. |
 | `antra help`, `antra --help`, `antra -h`, no arguments | Print usage and exit 0. |
 | unknown command | Print an error and usage to stderr and exit 2. |
 
@@ -33,7 +33,7 @@ Service settings (`src/config.blood`). Secrets are shown by name only and are ne
 
 | Variable | Default |
 | --- | --- |
-| `ANTRA_ENGINE_PATH` | `/tmp/antra` |
+| `ANTRA_ENGINE_PATH` | `/tmp/antra` (legacy compatibility gate; native Blood routes do not shell out to a Python engine, so `/health` reports `degraded` if this directory is absent) |
 | `ANTRA_LIBRARY_ROOT` | `~/Music` (`~` expanded) |
 | `ANTRA_ALLOW_WRITES` | `false` (`1`/`true`/`yes`/`on` enable) |
 | `ANTRA_API_CORS_ORIGINS` | `*` (comma-separated allowlist) |
@@ -57,7 +57,7 @@ Service settings (`src/config.blood`). Secrets are shown by name only and are ne
 | `OPENCODE_SERVER_USERNAME` | `opencode` |
 | `OPENCODE_TIMEOUT` | `90` (positive only) |
 | `OLLAMA_BASE_URL` | `http://127.0.0.1:11434/v1` |
-| `OLLAMA_MODEL` | `qwen3.5:0.8b-mlx` |
+| `OLLAMA_MODEL` | empty (must be set explicitly when using Ollama) |
 | `OLLAMA_TIMEOUT` | `120` (positive only) |
 | `ANTRA_API_ARTWORK_HOSTS` | `mzstatic.com,scdn.co,spotifycdn.com,dzcdn.net,deezer.com,qobuz.com,tidal.com,amazon.com,media-amazon.com` |
 | `ANTRA_JOBS_DIR` | unset (in-memory job history; keep 200, 4 workers) |
@@ -70,8 +70,8 @@ Tunnel settings (`src/tunnel.blood`). `API_BASE` must be `https://`; tokens are 
 
 | Variable | Default |
 | --- | --- |
-| `API_BASE` | `https://tubelens-neon.vercel.app` |
-| `TUNNEL_SLOT` | `afterlife` |
+| `API_BASE` | empty (required; e.g. `https://api.example.com`) |
+| `TUNNEL_SLOT` | empty (required; e.g. `primary`) |
 | `TUNNEL_URL_FILE` | `tunnel-url.txt` |
 | `CLOUDFLARED_BIN` | `cloudflared` |
 | `CLOUDFLARED_LOG` | `/tmp/cloudflared.log` |
@@ -114,8 +114,8 @@ ANTRA_LIVE_SMOKE=1 blood test -k "opt-in live Apple"
 
 | Method | Path | Status | Behavior |
 | --- | --- | --- | --- |
-| GET | `/` | 200 | Service discovery: `name`, `version`, `docs`, `openapi`, `health`. |
-| GET | `/health` | 200 | Health payload: `status` (`ok` when engine path is an accessible directory, else `degraded`), `version`, `engine`, `writes_enabled`, `library_root`. Unlimited. |
+| GET | `/` | 200 | Service discovery: `name`, `version`, `health`. |
+| GET | `/health` | 200 | Health payload: `status` (`ok` when engine path is an accessible directory, else `degraded`), `version`, `engine`, `writes_enabled`, `library_configured` (non-sensitive boolean; does not expose host filesystem paths). Unlimited. |
 | GET | `/api/v1/system/health` | 200 | Same payload as `/health`. Unlimited. |
 | GET | `/api/v1/system/status` | 200 | `engine_path`, `engine_found`, `available`, and 12-key per-feature map. |
 | GET | `/api/v1/system/config` | 200 | Non-secret config snapshot. |
@@ -147,7 +147,7 @@ ANTRA_LIVE_SMOKE=1 blood test -k "opt-in live Apple"
 | GET | `/api/v1/suggest` | 400/503 | Validates `artist` and `song`, then 503 `feature_unavailable` (not yet ported). |
 | POST | `/api/v1/suggest` | 400/503 | Validates JSON string input, then 503 `feature_unavailable` (not yet ported). |
 
-Unregistered paths return 404 `not_found`; wrong methods on registered paths return 405 `method_not_allowed` with `Allow` and `details: null`. `/docs` and `/openapi.json` are advertised by `/` but intentionally not served (404).
+Unregistered paths return 404 `not_found`; wrong methods on registered paths return 405 `method_not_allowed` with `Allow` and `details: null`. `/docs` and `/openapi.json` are not served (404) and are not advertised by `/`.
 
 ## Contract differences from reference Antra
 
@@ -179,3 +179,5 @@ Unported behavior returns truthful `503 feature_unavailable` instead of guessing
 
 - Contributing: [`CONTRIBUTING.md`](CONTRIBUTING.md)
 - Security: [`SECURITY.md`](SECURITY.md)
+- Changelog: [`CHANGELOG.md`](CHANGELOG.md)
+- License: [`LICENSE`](LICENSE) (MIT)
