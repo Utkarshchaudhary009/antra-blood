@@ -5,18 +5,26 @@ on:
     branches: [main]
   pull_request:
 
+permissions:
+  contents: read
+
 jobs:
   gate:
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
         with:
           fetch-depth: 0
 
       - name: Install Blood 0.0.22
         run: |
-          curl -fsSLO https://raw.githubusercontent.com/anomalyco/blood/v0.0.22/tools/install/install.sh
-          sh install.sh --version 0.0.22
+          set -euo pipefail
+          curl -fsSL --retry 3 --max-time 120 \
+            https://raw.githubusercontent.com/anomalyco/blood/v0.0.22/tools/install/install.sh \
+            -o /tmp/blood-install.sh
+          echo "1ea6e84a721766502bac2cdcb22c96eb5157e161f321ef13d95f656d68ffc6cd  /tmp/blood-install.sh" | sha256sum -c -
+          sh /tmp/blood-install.sh --version 0.0.22
+          rm -f /tmp/blood-install.sh
           echo "$HOME/.blood/bin" >> "$GITHUB_PATH"
 
       - name: Fetch dependencies
@@ -29,14 +37,15 @@ jobs:
         run: blood lint
 
       - name: Test
-        run: blood test --timeout='antra.smoke.live binary smoke covers system routes, 404, and 429 with exact assertions=120'
+        run: blood test --timeout 120
 
       - name: Build
         run: blood build --release -o ./antra
 
       - name: Diff check PR range
+        env:
+          BASE: ${{ github.event.pull_request.base.sha }}
         run: |
-          BASE="${{ github.event.pull_request.base.sha }}"
           if [ -z "$BASE" ]; then
             BASE="$(git rev-parse HEAD~1)"
           fi
