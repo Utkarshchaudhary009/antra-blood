@@ -1,19 +1,19 @@
 # antra-blood
 
-Blood-native rewrite of the Antra API (TubeLens `afterlife/`) and its tunnel workflow.
+Blood-native rewrite of the Antra API and its Cloudflare quick-tunnel workflow.
 
 ## Rules
 
 - Use Blood for the service, scripts, and tests. Never add a Python or Node runtime for the service.
-- Work only on planned work in `TODO/plan.md`. Unplanned ideas go to `TODO/ideas.md`.
-- Never push red or unverified work. `blood check`, `blood lint`, `blood test` and `blood build` must pass.
-- One task is one PR off up-to-date `main`; tick its checkbox in `TODO/plan.md` in the same PR.
-- The PR body states the problem, the fix, and a `Verification:` line with the exact commands run.
-- `main` is protected by convention: only bootstrap the empty repository; every later change lands by PR.
-- Keep secrets out of the repository and out of logs. `/api/v1/system/config` never returns credentials.
-- Record choices and verification evidence in `decisions.tsv` (TSV: step, decision, why, evidence, verdict).
+- Keep pull requests focused off up-to-date `main`. Never push directly to `main`.
+- Never push red or unverified work. `blood check`, `blood lint`, `blood test`, and `blood build` must pass before pushing.
+- Follow `.github/PULL_REQUEST_TEMPLATE.md`: state the problem, the fix, and a `Verification:` line with the exact commands run.
+- Update `README.md` when changing API routes, CLI flags, environment variables, or known limitations.
+- Keep secrets out of the repository, tests, and logs. `/api/v1/system/config` never returns credentials, and `/health` must not leak host filesystem paths.
 
-## Toolchain
+## Toolchain & lint notes
 
-- Blood toolchain docs: `blood guide`, `blood guide std`, `blood --help`.
-- The `.blood` store is local and ignored; `package.lock` pins the `http` dependency.
+- Pinned toolchain: Blood `0.0.22` (matching CI and `package.lock`).
+- Toolchain docs: `blood guide`, `blood guide std`, `blood --help`.
+- The `.blood` store is local and ignored; `package.lock` pins the `http` dependency graph.
+- `blood-lint.json` keeps `{"allow": ["unwired_export"]}` because library/API helpers and inline test fixtures are currently exported in single-file modules (`src/*.blood`). Narrow this suppression only after separating inline tests and test fixtures from production exports.

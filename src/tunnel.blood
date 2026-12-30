@@ -100,8 +100,8 @@ priv fn env_github_token() -> str needs { std.sys.Env } {
 
 pub fn load_config() -> TunnelConfig needs { std.sys.Env } {
     TunnelConfig {
-        api_base: env_url("API_BASE", "https://tubelens-neon.vercel.app"),
-        slot: env_trimmed_or("TUNNEL_SLOT", "afterlife"),
+        api_base: env_url("API_BASE", ""),
+        slot: env_trimmed("TUNNEL_SLOT"),
         tunnel_update_token: env_trimmed("TUNNEL_UPDATE_TOKEN"),
         github_token: env_github_token(),
         github_repository: env_trimmed("GITHUB_REPOSITORY"),
@@ -1151,12 +1151,12 @@ priv fn clear_tunnel_env() needs { std.sys.Env.TestControl } {
     }
 }
 
-test "tunnel config defaults match afterlife-tunnel workflow" {
+test "tunnel config defaults require explicit deployment env" {
     provide { std.sys.Env.Test } {
         clear_tunnel_env()
         let cfg: TunnelConfig = load_config()
-        assert cfg.api_base == "https://tubelens-neon.vercel.app"
-        assert cfg.slot == "afterlife"
+        assert cfg.api_base == ""
+        assert cfg.slot == ""
         assert cfg.tunnel_update_token == ""
         assert cfg.github_token == ""
         assert cfg.github_repository == ""
@@ -1247,7 +1247,7 @@ test "tunnel config invalid and out-of-bounds numerics fall back to defaults" {
         std.sys.Env.Test.set("API_BASE", "///")
 
         let cfg: TunnelConfig = load_config()
-        assert cfg.api_base == "https://tubelens-neon.vercel.app"
+        assert cfg.api_base == ""
         assert cfg.local_port == 9012u16
         assert cfg.start_attempts == 6u64
         assert cfg.url_poll_attempts == 45u64
@@ -1484,7 +1484,7 @@ test "publish_slot_once sends expected request and publishes only once" {
     provide { std.sys.Env.Test, FakeTunnelNet } {
         clear_tunnel_env()
         std.sys.Env.Test.set("API_BASE", "https://api.example.test/")
-        std.sys.Env.Test.set("TUNNEL_SLOT", "afterlife")
+        std.sys.Env.Test.set("TUNNEL_SLOT", "primary")
         std.sys.Env.Test.set("TUNNEL_UPDATE_TOKEN", "SENTINEL-PUB-49")
         std.sys.Env.Test.set("GITHUB_RUN_ID", "4242")
         let cfg: TunnelConfig = load_config()
@@ -1500,7 +1500,7 @@ test "publish_slot_once sends expected request and publishes only once" {
         assert req.url == "https://api.example.test/api/v1/tunnel-url"
         assert req.auth_bearer == "SENTINEL-PUB-49"
         assert req.content_type == "application/json"
-        assert req.body == "{\"name\":\"afterlife\",\"url\":\"https://cool.trycloudflare.com\",\"runId\":\"4242\"}"
+        assert req.body == "{\"name\":\"primary\",\"url\":\"https://cool.trycloudflare.com\",\"runId\":\"4242\"}"
         assert req.timeout_secs == 30u64
 
         let second: PublishOutcome = publish_slot_once(cfg, "https://cool.trycloudflare.com", mut state)
@@ -1856,7 +1856,7 @@ test "cloudflared lifecycle spawns fake binary, checks args, extracts URL, and c
 
         let cfg: TunnelConfig = TunnelConfig {
             api_base: "https://api.example.test",
-            slot: "afterlife",
+            slot: "primary",
             tunnel_update_token: "",
             github_token: "",
             github_repository: "",
@@ -1914,7 +1914,7 @@ test "cloudflared lifecycle detects 429 throttle, retries, and cleans up failed 
 
         let cfg: TunnelConfig = TunnelConfig {
             api_base: "https://api.example.test",
-            slot: "afterlife",
+            slot: "primary",
             tunnel_update_token: "",
             github_token: "",
             github_repository: "",
@@ -1977,7 +1977,7 @@ test "cloudflared lifecycle stops polling early when child exits before emitting
 
         let cfg: TunnelConfig = TunnelConfig {
             api_base: "https://api.example.test",
-            slot: "afterlife",
+            slot: "primary",
             tunnel_update_token: "",
             github_token: "",
             github_repository: "",
@@ -2030,6 +2030,16 @@ test "tunnel_client_config enables HTTP and private IPs only for tunnel policy" 
 test "validate_required_tunnel_env rejects missing token or invalid fields with actionable errors" {
     provide { std.sys.Env.Test } {
         clear_tunnel_env()
+        match validate_required_tunnel_env(load_config()) {
+            .Some(msg) => assert msg.contains("API_BASE"),
+            .None => assert false,
+        }
+        std.sys.Env.Test.set("API_BASE", "https://api.example.test")
+        match validate_required_tunnel_env(load_config()) {
+            .Some(msg) => assert msg.contains("TUNNEL_SLOT"),
+            .None => assert false,
+        }
+        std.sys.Env.Test.set("TUNNEL_SLOT", "primary")
         let missing_tok: TunnelConfig = load_config()
         match validate_required_tunnel_env(missing_tok) {
             .Some(msg) => assert msg.contains("TUNNEL_UPDATE_TOKEN"),
@@ -2123,7 +2133,7 @@ test "run_tunnel_session E2E captures URL, publishes once, dispatches, and clean
         let gh_secret: str = "SENTINEL-GH-54"
         let cfg: TunnelConfig = TunnelConfig {
             api_base: "https://api.example.test",
-            slot: "afterlife",
+            slot: "primary",
             tunnel_update_token: pub_secret,
             github_token: gh_secret,
             github_repository: "Utkarshchaudhary009/antra-blood",
