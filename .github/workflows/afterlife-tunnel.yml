@@ -35,7 +35,6 @@ jobs:
     runs-on: ubuntu-latest
     timeout-minutes: 350
     env:
-      ANTRA_LIBRARY_ROOT: ${{ runner.temp }}/antra-library
       ANTRA_ALLOW_WRITES: "0"
       API_BASE: ${{ vars.TUNNEL_API_BASE }}
       TUNNEL_SLOT: ${{ vars.TUNNEL_SLOT }}
@@ -98,6 +97,8 @@ jobs:
           antra version
 
       - name: Start Antra API
+        env:
+          ANTRA_LIBRARY_ROOT: ${{ runner.temp }}/antra-library
         run: |
           set -euo pipefail
           mkdir -p "$ANTRA_LIBRARY_ROOT"
