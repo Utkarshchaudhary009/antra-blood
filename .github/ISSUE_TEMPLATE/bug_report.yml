@@ -1,0 +1,39 @@
+name: Bug report
+description: Report a crash, wrong HTTP response, or CLI bug in antra-blood
+title: "bug: "
+labels: ["bug"]
+body:
+  - type: textarea
+    id: problem
+    attributes:
+      label: What happened?
+      description: Describe the expected vs actual behavior (redact tokens, API keys, and credentials).
+    validations:
+      required: true
+  - type: textarea
+    id: repro
+    attributes:
+      label: Steps or command to reproduce
+      render: shell
+      placeholder: |
+        ./antra version
+        curl -i http://127.0.0.1:8080/health
+    validations:
+      required: true
+  - type: input
+    id: version
+    attributes:
+      label: Version & platform
+      placeholder: "antra 0.1.0, linux-x86_64, blood 0.0.22"
+    validations:
+      required: true
+  - type: input
+    id: route_or_cmd
+    attributes:
+      label: Endpoint or CLI command
+      placeholder: "GET /api/v1/search or antra metadata"
+  - type: textarea
+    id: logs
+    attributes:
+      label: Relevant response or stderr (redacted)
+      description: Include status code, X-Request-ID, or exit code. Never paste secrets.

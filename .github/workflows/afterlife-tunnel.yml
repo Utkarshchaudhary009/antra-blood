@@ -1,12 +1,17 @@
 # afterlife-tunnel — keep the Blood-native Antra API reachable at a steady
-# TubeLens URL through a free Cloudflare quick tunnel.
+# public URL through a free Cloudflare quick tunnel.
 #
 # Flow: build and run the Blood service on the runner -> expose it with
-# cloudflared -> publish the tunnel root to the `afterlife` slot of
-# POST /api/v1/tunnel-url. The Next.js route /afterlife/* reads that slot and
-# 307-redirects callers to the saved tunnel (subpath + query preserved), so
-# clients use https://tubelens-neon.vercel.app/afterlife/... instead of the
-# random host.
+# cloudflared -> publish the tunnel root to the configured slot of
+# POST {API_BASE}/api/v1/tunnel-url. A reverse proxy or redirect route can read
+# that slot and forward callers to the saved tunnel URL.
+#
+# Configure repository variables before dispatching:
+#   TUNNEL_API_BASE  (required, e.g. https://api.example.com)
+#   TUNNEL_SLOT      (required, e.g. primary)
+#   TUNNEL_REF       (optional, defaults to main)
+# Configure repository secret:
+#   TUNNEL_UPDATE_TOKEN (required)
 #
 # The Blood `antra tunnel` command publishes the URL once, then keeps the
 # session alive for ~5h (10 x 29 min keepalive) without re-publishing. This
@@ -30,14 +35,33 @@ jobs:
     runs-on: ubuntu-latest
     timeout-minutes: 350
     env:
-      ANTRA_LIBRARY_ROOT: ${{ runner.temp }}/afterlife-library
+      ANTRA_LIBRARY_ROOT: ${{ runner.temp }}/antra-library
       ANTRA_ALLOW_WRITES: "0"
-      API_BASE: https://tubelens-neon.vercel.app
-      TUNNEL_SLOT: afterlife
+      API_BASE: ${{ vars.TUNNEL_API_BASE }}
+      TUNNEL_SLOT: ${{ vars.TUNNEL_SLOT }}
+      TUNNEL_REF: ${{ vars.TUNNEL_REF || 'main' }}
       TUNNEL_URL_FILE: tunnel-url.txt
       TUNNEL_HANDOFF_AFTER_SECONDS: "16500"
       LOCAL_PORT: "8080"
     steps:
+      - name: Validate tunnel configuration
+        env:
+          TUNNEL_UPDATE_TOKEN: ${{ secrets.TUNNEL_UPDATE_TOKEN }}
+        run: |
+          set -euo pipefail
+          if [ -z "${API_BASE:-}" ]; then
+            echo "error: repository variable TUNNEL_API_BASE is required (e.g. https://api.example.com)"
+            exit 1
+          fi
+          if [ -z "${TUNNEL_SLOT:-}" ]; then
+            echo "error: repository variable TUNNEL_SLOT is required (e.g. primary)"
+            exit 1
+          fi
+          if [ -z "${TUNNEL_UPDATE_TOKEN:-}" ]; then
+            echo "error: repository secret TUNNEL_UPDATE_TOKEN is required"
+            exit 1
+          fi
+
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
 
       - name: Install cloudflared
@@ -56,6 +80,7 @@ jobs:
           curl -fsSL --retry 3 --max-time 120 \
             https://raw.githubusercontent.com/anomalyco/blood/v0.0.22/tools/install/install.sh \
             -o /tmp/blood-install.sh
+          echo "1ea6e84a721766502bac2cdcb22c96eb5157e161f321ef13d95f656d68ffc6cd  /tmp/blood-install.sh" | sha256sum -c -
           sh /tmp/blood-install.sh --version 0.0.22
           rm -f /tmp/blood-install.sh
           echo "$HOME/.blood/bin" >> "$GITHUB_PATH"
@@ -72,7 +97,7 @@ jobs:
           sudo mv /tmp/antra /usr/local/bin/antra
           antra version
 
-      - name: Start Antra API (127.0.0.1:${{ env.LOCAL_PORT }})
+      - name: Start Antra API
         run: |
           set -euo pipefail
           mkdir -p "$ANTRA_LIBRARY_ROOT"
@@ -120,7 +145,7 @@ jobs:
       - name: Upload tunnel URL (artifact fallback)
         uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
         with:
-          name: afterlife-tunnel-url
+          name: antra-tunnel-url
           path: tunnel-url.txt
           if-no-files-found: error
           retention-days: 1

@@ -1,0 +1,22 @@
+name: Feature request
+description: Propose a new endpoint, CLI option, or enhancement for antra-blood
+title: "feat: "
+labels: ["enhancement"]
+body:
+  - type: textarea
+    id: goal
+    attributes:
+      label: What problem does this solve?
+      description: Explain the workflow and what is missing today.
+    validations:
+      required: true
+  - type: textarea
+    id: proposal
+    attributes:
+      label: Proposed API or CLI behavior
+      description: Describe the expected route, query/body fields, flags, or error cases.
+  - type: textarea
+    id: acceptance
+    attributes:
+      label: Verification
+      description: How should this be tested or verified offline with `blood test`?
