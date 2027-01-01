@@ -144,8 +144,6 @@ ANTRA_LIVE_SMOKE=1 blood test -k "opt-in live Apple"
 | GET | `/api/v1/artwork` | 200/400/502 | Allowlisted HTTPS artwork proxy with Apple thumbnail size rewrite, image content-type check, bounded bytes, timeout, and 24-hour cache. |
 | GET | `/api/v1/track/download` | 200/206/400/502/503 | Resolves metadata, searches configured mirror adapters (`apple`, `qobuz_mirror`, `tidal_mirror`), and with `stream=true` relays Range-capable raw bytes from an allowlisted HTTPS mirror with sanitized filename and safe forwarded headers. Non-streaming, non-relayable formats, and unconfigured mirrors return 503; mirror/upstream failures return 502. |
 | GET | `/api/v1/availability` | 200/400/502 | Checks regional album availability (markets, label, UPC, confirmed track counts). |
-| GET | `/api/v1/suggest` | 400/503 | Validates `artist` and `song`, then 503 `feature_unavailable` (not yet ported). |
-| POST | `/api/v1/suggest` | 400/503 | Validates JSON string input, then 503 `feature_unavailable` (not yet ported). |
 
 Unregistered paths return 404 `not_found`; wrong methods on registered paths return 405 `method_not_allowed` with `Allow` and `details: null`. `/docs` and `/openapi.json` are not served (404) and are not advertised by `/`.
 
@@ -165,9 +163,8 @@ These differences from the Python FastAPI service are intentional and covered by
 
 All 12 registered feature modules are Blood-native: system routes, request context/CORS/rate limiting/error envelope, playlist formats/export/import, jobs and SSE, library organizer/templates/duplicate & cleanup scans and write jobs, file inspection and tagging (FLAC/ID3v2.4/MP4), lyrics waterfall with TTML/LRC parsing and embedding, audio analyzer with pure-Blood spectrogram PNG generation, ReplayGain 2.0 measurement/tag writing, audio verification (`POST /api/v1/files/analyze`), catalog search/discography/discovery/availability/artwork proxy, source resolver + mirror stream relay, and CLI `search`, `metadata`, and `download`.
 
-Unported behavior returns truthful `503 feature_unavailable` instead of guessing or calling a Python engine. Only `GET/POST /api/v1/suggest` remain as 503 stubs (30 native routes, 2 stubs, and 2 intentionally omitted doc routes).
+Unported behavior returns truthful `503 feature_unavailable` instead of guessing or calling a Python engine. All 30 registered routes are Blood-native (30 native routes, 0 stubs, and 2 intentionally omitted doc routes).
 
-- **suggest** (`GET`/`POST /api/v1/suggest`): 503 `feature_unavailable`; OpenCode/Ollama suggestions are not ported.
 - **Spotify user-scoped flows**: client-credentials OAuth and `sp_dc` fallback are supported where wired; missing credentials or upstream 401/403/429 on search fall back to Apple iTunes (`source: "apple"`).
 - **stream/download** (`GET /api/v1/track/download`): raw relay works for `stream=true` with configured mirrors; Deezer decryption and unconfigured sources return 503.
 - **files analyze** (`POST /api/v1/files/analyze`): native for WAV and verbatim FLAC; compressed FLAC/MP3/M4A decoding requires `ffmpeg` (`ANTRA_DOWNLOAD_FFMPEG`) and preview fingerprint comparison requires `fpcalc` (`ANTRA_DOWNLOAD_FPCALC`), returning explicit actionable 503 `feature_unavailable` errors when absent.
