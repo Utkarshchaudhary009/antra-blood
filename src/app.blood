@@ -224,39 +224,47 @@ pub fn cors_config_from_settings(settings: antra.config.Settings) -> http.CorsCo
     cors_config(settings.cors_origins)
 }
 
-priv fn expose_list_has_request_id(value: str) -> bool {
+priv fn expose_list_has(value: str, name: str) -> bool {
     for part in std.text.split(value.trim(), ",") {
-        if std.text.eq_ignore_ascii_case(part.trim(), "X-Request-ID") {
+        if std.text.eq_ignore_ascii_case(part.trim(), name) {
             return true
         }
     }
     false
 }
 
-pub fn expose_x_request_id(move response: http.Response) -> http.Response {
+priv fn expose_header_in_cors(move response: http.Response, name: str) -> http.Response {
     if response.header("Access-Control-Allow-Origin") == .None {
         return response
     }
     match response.header("Access-Control-Expose-Headers") {
-        .None => response.with_header("Access-Control-Expose-Headers", "X-Request-ID"),
+        .None => response.with_header("Access-Control-Expose-Headers", name),
         .Some(existing) => {
-            if expose_list_has_request_id(existing) {
+            if expose_list_has(existing, name) {
                 response
             } else if existing.trim().len() == 0u64 {
-                response.with_header("Access-Control-Expose-Headers", "X-Request-ID")
+                response.with_header("Access-Control-Expose-Headers", name)
             } else {
                 let merged: str = existing.trim()
-                std.text.push(mut merged, ", X-Request-ID")
+                std.text.push(mut merged, ", ${name}")
                 response.with_header("Access-Control-Expose-Headers", merged)
             }
         },
     }
 }
 
+pub fn expose_x_request_id(move response: http.Response) -> http.Response {
+    expose_header_in_cors(move response, "X-Request-ID")
+}
+
 pub fn apply_cors_response(move response: http.Response, req: http.Request, config: http.CorsConfig) -> http.Response {
     let ans: http.Response = response
     req.apply_cors(mut ans, config)
-    expose_x_request_id(move ans)
+    let ans: http.Response = expose_header_in_cors(move ans, "X-Request-ID")
+    if ans.header("Retry-After") != .None {
+        return expose_header_in_cors(move ans, "Retry-After")
+    }
+    ans
 }
 
 pub fn cors_preflight_response(req: http.Request, config: http.CorsConfig) -> Option<http.Response> {
@@ -376,6 +384,16 @@ test "cors merges X-Request-ID into existing expose headers without duplicates" 
     let already_there: http.Response = http.Response.ok("ok").with_header("Access-Control-Expose-Headers", "etag, x-request-id")
     let kept: http.Response = apply_cors_response(already_there, req, cfg)
     assert kept.header("Access-Control-Expose-Headers") == .Some("etag, x-request-id")
+
+    let with_retry_after: http.Response = http.Response.status(429u16).with_header("Retry-After", "30")
+    let exposed: http.Response = apply_cors_response(with_retry_after, req, cfg)
+    assert exposed.header("Access-Control-Expose-Headers") == .Some("X-Request-ID, Retry-After")
+
+    let retry_already_there: http.Response = http.Response.status(429u16)
+        .with_header("Retry-After", "30")
+        .with_header("Access-Control-Expose-Headers", "Retry-After")
+    let deduped: http.Response = apply_cors_response(retry_already_there, req, cfg)
+    assert deduped.header("Access-Control-Expose-Headers") == .Some("Retry-After, X-Request-ID")
 }
 
 test "cors exposes X-Request-ID on error responses" {
@@ -651,7 +669,7 @@ test "rate limit middleware enforces limit plus one on api paths with 429 envelo
                 assert resp.header("Retry-After") == .Some("60")
                 assert resp.header("Content-Type") == .Some("application/json")
                 assert resp.header("Access-Control-Allow-Origin") == .Some("*")
-                assert resp.header("Access-Control-Expose-Headers") == .Some("X-Request-ID")
+                assert resp.header("Access-Control-Expose-Headers") == .Some("X-Request-ID, Retry-After")
                 let expected: str = "{\"error\":{\"code\":\"rate_limited\",\"message\":\"rate limit exceeded (2/min)\",\"details\":{\"retry_after_seconds\":60}},\"request_id\":\"rl-3\"}"
                 assert response_text(resp) == expected
             },
@@ -742,6 +760,7 @@ test "rate limit 429 Retry-After header rounds up and matches retry_after_second
                 assert resp.status == 429u16
                 assert resp.header("Retry-After") == .Some("48")
                 assert resp.header("Access-Control-Allow-Origin") == .None
+                assert resp.header("Access-Control-Expose-Headers") == .None
                 assert response_text(resp) == "{\"error\":{\"code\":\"rate_limited\",\"message\":\"rate limit exceeded (1/min)\",\"details\":{\"retry_after_seconds\":48}},\"request_id\":\"ra-2\"}"
             },
             .None => assert false,

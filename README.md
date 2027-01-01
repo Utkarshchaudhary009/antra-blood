@@ -103,7 +103,7 @@ ANTRA_LIVE_SMOKE=1 blood test -k "opt-in live Apple"
 
 ## HTTP contract
 
-- CORS: configured origins, `X-Request-ID` exposed, all methods and headers allowed, no credentials. `OPTIONS` preflight returns 204 with an empty body.
+- CORS: configured origins, `X-Request-ID` exposed (plus `Retry-After` on responses that include it), all methods and headers allowed, no credentials. `OPTIONS` preflight returns 204 with an empty body.
 - Request IDs: a non-blank `X-Request-ID` up to 128 bytes without CR/LF is echoed; otherwise a fresh id is generated. Every response, including errors, carries `X-Request-ID`.
 - Rate limits: `/api/v1/*` is limited per client key except health routes; `/health`, `/`, and preflight are unlimited. A limited request returns 429 with `Retry-After` and `details.retry_after_seconds` (matching positive integer seconds, rounded up, at least 1).
 - Errors use `{"error":{"code":"code","message":"message","details":null},"request_id":"id"}`. `details` is `null` unless supplied (for example the rate-limit retry seconds).
