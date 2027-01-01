@@ -186,6 +186,7 @@ test "live binary smoke covers system routes, 404, and 429 with exact assertions
         assert limited_reply.status_line == "HTTP/1.1 429 Too Many Requests"
         assert smoke_header(limited_reply, "Content-Type") == .Some("application/json")
         assert smoke_header(limited_reply, "X-Request-ID") == .Some("smoke-429")
+        assert smoke_header(limited_reply, "Retry-After") == .Some("60")
         assert smoke_header(limited_reply, "Vary") == .Some("Origin")
         assert smoke_header(limited_reply, "Access-Control-Allow-Origin") == .Some("https://one.example")
         assert smoke_header(limited_reply, "Access-Control-Expose-Headers") == .Some("X-Request-ID")
