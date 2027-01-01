@@ -1071,13 +1071,6 @@ priv fn handle_library_write(
     }
 }
 
-priv fn feature_unavailable_response(request_id: str, key: str) -> http.Response {
-    error_response_with_id(
-        antra.errors.feature_unavailable(antra.features.unavailable_reason(key)),
-        request_id,
-    )
-}
-
 priv fn required_query_raw(req: http.Request, name: str, message: str) -> str fails { antra.errors.AppError } {
     match query_param(req.query(), name)? {
         .Some(value) => value,
@@ -1112,17 +1105,6 @@ priv fn download_format_supported(raw: str) -> bool {
     antra.download.is_supported_format(raw)
 }
 
-priv fn unicode_char_count(s: str) -> u64 {
-    let count: u64 = 0u64
-    for i in 0..s.len() {
-        let b: u8 = s.byte(i)
-        if b & 192u8 != 128u8 {
-            count = count + 1u64
-        }
-    }
-    count
-}
-
 priv fn validate_track_metadata_query(req: http.Request) -> bool fails { antra.errors.AppError } {
     let _url: str = required_query_trimmed(req, "url", "url is required")?
     let _: bool = validate_optional_bool_query(req, "fetch_lyrics")?
@@ -1142,52 +1124,6 @@ priv fn validate_track_download_query(req: http.Request) -> bool fails { antra.e
                 fail antra.errors.bad_request("format is not supported")
             }
         },
-    }
-    true
-}
-
-priv fn validate_suggest_get_query(req: http.Request) -> bool fails { antra.errors.AppError } {
-    let artist_raw: str = required_query_raw(req, "artist", "artist and song must not be blank")?
-    let song_raw: str = required_query_raw(req, "song", "artist and song must not be blank")?
-    let artist: str = artist_raw.trim()
-    let song: str = song_raw.trim()
-    if artist.len() == 0u64 || song.len() == 0u64 {
-        fail antra.errors.bad_request("artist and song must not be blank")
-    }
-    if unicode_char_count(artist) > 200u64 || unicode_char_count(song) > 200u64 {
-        fail antra.errors.bad_request("artist and song must be at most 200 characters")
-    }
-    true
-}
-
-priv fn validate_suggest_post(body: [u8]) -> bool fails { antra.errors.AppError } {
-    if body.len() > 65536u64 {
-        fail antra.errors.bad_request("request body exceeds 64 KiB limit")
-    }
-    let text: str = try {
-        std.text.from_utf8_slice(body)?
-    } catch {
-        std.Malformed => fail antra.errors.bad_request("request body must be valid UTF-8"),
-    }
-    if text.trim().len() == 0u64 {
-        fail antra.errors.bad_request("request body must be valid JSON")
-    }
-    let parsed: std.json.Value = try {
-        std.json.Value.parse(text)?
-    } catch {
-        _ => fail antra.errors.bad_request("request body must be valid JSON"),
-    }
-    match parsed.as_str() {
-        .Some(value) => {
-            let input: str = value.trim()
-            if input.len() == 0u64 {
-                fail antra.errors.bad_request("input must not be blank")
-            }
-            if unicode_char_count(input) > 2000u64 {
-                fail antra.errors.bad_request("input must be at most 2000 characters")
-            }
-        },
-        .None => fail antra.errors.bad_request("input must be a string"),
     }
     true
 }
@@ -2003,24 +1939,6 @@ priv fn handle_availability(
     http.Response.json(200u16, antra.discovery.availability_response_value(res))
 }
 
-priv fn handle_suggest_get(req: http.Request, request_id: str) -> http.Response {
-    let _: bool = try {
-        validate_suggest_get_query(req)?
-    } catch {
-        error => return error_response_with_id(error, request_id),
-    }
-    feature_unavailable_response(request_id, "search")
-}
-
-priv fn handle_suggest_post(req: http.Request, request_id: str) -> http.Response {
-    let _: bool = try {
-        validate_suggest_post(req.body_bytes())?
-    } catch {
-        error => return error_response_with_id(error, request_id),
-    }
-    feature_unavailable_response(request_id, "search")
-}
-
 priv fn handle_file_analyze(
     req: http.Request,
     settings: antra.config.Settings,
@@ -2206,8 +2124,6 @@ layer AntraApp: http.App needs { std.sys.Env, std.sys.Clock, std.sys.Fs, std.sys
         b.add(.Get, "/api/v1/artwork", 28u32)?
         b.add(.Get, "/api/v1/track/download", 29u32)?
         b.add(.Get, "/api/v1/availability", 30u32)?
-        b.add(.Get, "/api/v1/suggest", 31u32)?
-        b.add(.Post, "/api/v1/suggest", 32u32)?
     }
 
     fn handle(mut req: http.Request) -> http.Response {
@@ -2271,8 +2187,6 @@ layer AntraApp: http.App needs { std.sys.Env, std.sys.Clock, std.sys.Fs, std.sys
             28u32 => handle_artwork(req, settings, artwork_cache, request_id),
             29u32 => handle_track_download(req, settings, spotify_cache, isrc_cache, request_id),
             30u32 => handle_availability(req, settings, spotify_cache, request_id),
-            31u32 => handle_suggest_get(req, request_id),
-            32u32 => handle_suggest_post(req, request_id),
             _ => error_response_with_id(antra.errors.not_found("route not found"), request_id),
         }
         response_with_context(req, move response, request_id, cors)
@@ -3863,11 +3777,6 @@ test "library and file routes reject confinement escapes and null or empty roots
     }
 }
 
-priv struct StubRouteCase {
-    target: str
-    request_id: str
-}
-
 priv struct StubErrorCase {
     target: str
     request_id: str
@@ -4051,103 +3960,6 @@ test "artwork proxy streams validated image bytes with cache and enforces SSRF a
         let blocked: http.Response = app_call(.Get, "/api/v1/artwork?url=https%3A%2F%2Fmzstatic.com%2Fa.jpg", "X-Request-ID: p44-art-blocked\r\n")
         assert blocked.status == 400u16
         assert response_text(blocked) == "{\"error\":{\"code\":\"unsafe_request\",\"message\":\"artwork host 'mzstatic.com' is not allowlisted\",\"details\":null},\"request_id\":\"p44-art-blocked\"}"
-    }
-}
-
-test "suggest GET and POST stubs validate inputs before feature unavailability" {
-    provide { std.sys.Env.Test, std.sys.Clock.Fixed, std.sys.MemFs, std.sys.Process.Test, antra.upstream.StubUpstreamHttp, AntraApp } {
-        std.sys.Env.Test.set("ANTRA_ENGINE_PATH", "/missing-engine")
-        std.sys.Env.Test.set("ANTRA_API_RATE_LIMIT", "100")
-        let reason: str = "feature is not fully ported to the Blood-native engine"
-        let unicode_artist: str = std.text.repeat("%C3%A9", 200u64)
-        let padded_artist: str = "%20${std.text.repeat("a", 200u64)}%20"
-        let success_get: [StubRouteCase; 4] = [
-            StubRouteCase { target: "/api/v1/suggest?artist=Radiohead&song=Creep", request_id: "p44-sg-ok" },
-            StubRouteCase { target: "/api/v1/suggest?artist=%20Radiohead%20&song=%20Creep%20", request_id: "p44-sg-trim" },
-            StubRouteCase { target: "/api/v1/suggest?artist=${unicode_artist}&song=Creep", request_id: "p44-sg-unicode" },
-            StubRouteCase { target: "/api/v1/suggest?artist=${padded_artist}&song=Creep", request_id: "p44-sg-padded" },
-        ]
-        for c in success_get {
-            let resp: http.Response = app_call(.Get, c.target, "X-Request-ID: ${c.request_id}\r\n")
-            assert resp.status == 503u16
-            assert_error_headers(resp, c.request_id)
-            assert response_text(resp) == "{\"error\":{\"code\":\"feature_unavailable\",\"message\":\"${reason}\",\"details\":null},\"request_id\":\"${c.request_id}\"}"
-        }
-        let post_ok: http.Response = app_call(.Post, "/api/v1/suggest", "Content-Type: application/json\r\nX-Request-ID: p44-sp-ok\r\n", "\"late night drive\"")
-        assert post_ok.status == 503u16
-        assert_error_headers(post_ok, "p44-sp-ok")
-        assert response_text(post_ok) == "{\"error\":{\"code\":\"feature_unavailable\",\"message\":\"${reason}\",\"details\":null},\"request_id\":\"p44-sp-ok\"}"
-        let post_trim: http.Response = app_call(.Post, "/api/v1/suggest", "Content-Type: application/json\r\nX-Request-ID: p44-sp-trim\r\n", "\"  ambient  \"")
-        assert post_trim.status == 503u16
-        let unicode_2000: str = std.text.repeat("\\u00e9", 2000u64)
-        let post_unicode_body: str = "\"${unicode_2000}\""
-        let post_unicode: http.Response = app_call(.Post, "/api/v1/suggest", "Content-Type: application/json\r\nX-Request-ID: p44-sp-unicode\r\n", post_unicode_body)
-        assert post_unicode.status == 503u16
-        let post_padded_body: str = "\"  ${unicode_2000}  \""
-        let post_padded: http.Response = app_call(.Post, "/api/v1/suggest", "Content-Type: application/json\r\nX-Request-ID: p44-sp-padded\r\n", post_padded_body)
-        assert post_padded.status == 503u16
-
-        let get_errors: [StubErrorCase; 4] = [
-            StubErrorCase { target: "/api/v1/suggest", request_id: "p44-sg-missing", code: "bad_request", message: "artist and song must not be blank" },
-            StubErrorCase { target: "/api/v1/suggest?artist=A", request_id: "p44-sg-nosong", code: "bad_request", message: "artist and song must not be blank" },
-            StubErrorCase { target: "/api/v1/suggest?artist=%20&song=Creep", request_id: "p44-sg-blankartist", code: "bad_request", message: "artist and song must not be blank" },
-            StubErrorCase { target: "/api/v1/suggest?artist=A&song=%20", request_id: "p44-sg-blanksong", code: "bad_request", message: "artist and song must not be blank" },
-        ]
-        for c in get_errors {
-            let resp: http.Response = app_call(.Get, c.target, "X-Request-ID: ${c.request_id}\r\n")
-            assert resp.status == 400u16
-            assert_error_headers(resp, c.request_id)
-            assert response_text(resp) == "{\"error\":{\"code\":\"${c.code}\",\"message\":\"${c.message}\",\"details\":null},\"request_id\":\"${c.request_id}\"}"
-        }
-        let long_artist: str = std.text.repeat("a", 201u64)
-        let long_artist_resp: http.Response = app_call(.Get, "/api/v1/suggest?artist=${long_artist}&song=Creep", "X-Request-ID: p44-sg-long-a\r\n")
-        assert long_artist_resp.status == 400u16
-        assert response_text(long_artist_resp) == "{\"error\":{\"code\":\"bad_request\",\"message\":\"artist and song must be at most 200 characters\",\"details\":null},\"request_id\":\"p44-sg-long-a\"}"
-        let long_song_resp: http.Response = app_call(.Get, "/api/v1/suggest?artist=A&song=${long_artist}", "X-Request-ID: p44-sg-long-s\r\n")
-        assert long_song_resp.status == 400u16
-        assert response_text(long_song_resp) == "{\"error\":{\"code\":\"bad_request\",\"message\":\"artist and song must be at most 200 characters\",\"details\":null},\"request_id\":\"p44-sg-long-s\"}"
-        let unicode_201: str = std.text.repeat("%C3%A9", 201u64)
-        let long_unicode_resp: http.Response = app_call(.Get, "/api/v1/suggest?artist=${unicode_201}&song=Creep", "X-Request-ID: p44-sg-long-unicode\r\n")
-        assert long_unicode_resp.status == 400u16
-        assert response_text(long_unicode_resp) == "{\"error\":{\"code\":\"bad_request\",\"message\":\"artist and song must be at most 200 characters\",\"details\":null},\"request_id\":\"p44-sg-long-unicode\"}"
-        let unicode_2001: str = std.text.repeat("\\u00e9", 2001u64)
-        let post_long_unicode_body: str = "\"${unicode_2001}\""
-        let long_unicode_post: http.Response = app_call(.Post, "/api/v1/suggest", "Content-Type: application/json\r\nX-Request-ID: p44-sp-long-unicode\r\n", post_long_unicode_body)
-        assert long_unicode_post.status == 400u16
-        assert response_text(long_unicode_post) == "{\"error\":{\"code\":\"bad_request\",\"message\":\"input must be at most 2000 characters\",\"details\":null},\"request_id\":\"p44-sp-long-unicode\"}"
-
-        let post_errors: [StubErrorCase; 9] = [
-            StubErrorCase { target: "", request_id: "p44-sp-empty", code: "bad_request", message: "request body must be valid JSON" },
-            StubErrorCase { target: "   ", request_id: "p44-sp-space", code: "bad_request", message: "request body must be valid JSON" },
-            StubErrorCase { target: "{not-json", request_id: "p44-sp-badjson", code: "bad_request", message: "request body must be valid JSON" },
-            StubErrorCase { target: "42", request_id: "p44-sp-number", code: "bad_request", message: "input must be a string" },
-            StubErrorCase { target: "[]", request_id: "p44-sp-array", code: "bad_request", message: "input must be a string" },
-            StubErrorCase { target: "{}", request_id: "p44-sp-object", code: "bad_request", message: "input must be a string" },
-            StubErrorCase { target: "\"\"", request_id: "p44-sp-blank", code: "bad_request", message: "input must not be blank" },
-            StubErrorCase { target: "\"   \"", request_id: "p44-sp-blankspace", code: "bad_request", message: "input must not be blank" },
-            StubErrorCase { target: "", request_id: "p44-sp-too-long", code: "bad_request", message: "input must be at most 2000 characters" },
-        ]
-        for c in post_errors {
-            let body: str = if c.request_id == "p44-sp-too-long" {
-                let long_input: str = std.text.repeat("a", 2001u64)
-                "\"${long_input}\""
-            } else {
-                c.target.clone()
-            }
-            let resp: http.Response = app_call(.Post, "/api/v1/suggest", "Content-Type: application/json\r\nX-Request-ID: ${c.request_id}\r\n", body)
-            assert resp.status == 400u16
-            assert_error_headers(resp, c.request_id)
-            assert response_text(resp) == "{\"error\":{\"code\":\"${c.code}\",\"message\":\"${c.message}\",\"details\":null},\"request_id\":\"${c.request_id}\"}"
-        }
-        let huge_body: str = std.text.repeat("a", 70000u64)
-        let huge: http.Response = app_call(.Post, "/api/v1/suggest", "Content-Type: application/json\r\nX-Request-ID: p44-sp-huge\r\n", huge_body)
-        assert huge.status == 400u16
-        assert response_text(huge) == "{\"error\":{\"code\":\"bad_request\",\"message\":\"request body exceeds 64 KiB limit\",\"details\":null},\"request_id\":\"p44-sp-huge\"}"
-
-        let wrong_method: http.Response = app_call(.Delete, "/api/v1/suggest", "X-Request-ID: p44-sg-method\r\n")
-        assert wrong_method.status == 405u16
-        assert wrong_method.header("Allow") == .Some("GET, HEAD, POST")
-        assert response_text(wrong_method).contains("\"code\":\"method_not_allowed\"")
     }
 }
 
@@ -4544,7 +4356,7 @@ test "route inventory matches Antra contract with native, stub, 405, and omitted
         // 8. availability (single market probe)
         stub_upstream_json(200u16, "{\"resultCount\":0,\"results\":[]}")
 
-        let inventory: [RouteInventoryCase; 34] = [
+        let inventory: [RouteInventoryCase; 32] = [
             RouteInventoryCase { method: .Get, path: "/", target: "/", body: "", content_type: "", kind: "native", expected_status: 200u16, expected_allow: "GET, HEAD" },
             RouteInventoryCase { method: .Get, path: "/health", target: "/health", body: "", content_type: "", kind: "native", expected_status: 200u16, expected_allow: "GET, HEAD" },
             RouteInventoryCase { method: .Get, path: "/api/v1/system/health", target: "/api/v1/system/health", body: "", content_type: "", kind: "native", expected_status: 200u16, expected_allow: "GET, HEAD" },
@@ -4575,8 +4387,6 @@ test "route inventory matches Antra contract with native, stub, 405, and omitted
             RouteInventoryCase { method: .Get, path: "/api/v1/artwork", target: "/api/v1/artwork?url=https%3A%2F%2Fis1-ssl.mzstatic.com%2Fa.jpg", body: "", content_type: "", kind: "native", expected_status: 200u16, expected_allow: "GET, HEAD" },
             RouteInventoryCase { method: .Get, path: "/api/v1/track/download", target: "/api/v1/track/download?url=https%3A%2F%2Fmusic.apple.com%2Fus%2Fsong%2Fbohemian-rhapsody%2F6781024437&stream=true", body: "", content_type: "", kind: "native", expected_status: 200u16, expected_allow: "GET, HEAD" },
             RouteInventoryCase { method: .Get, path: "/api/v1/availability", target: "/api/v1/availability?url=https%3A%2F%2Fmusic.apple.com%2Fus%2Falbum%2Fa%2F1&markets=us", body: "", content_type: "", kind: "native", expected_status: 200u16, expected_allow: "GET, HEAD" },
-            RouteInventoryCase { method: .Get, path: "/api/v1/suggest", target: "/api/v1/suggest?artist=A&song=B", body: "", content_type: "", kind: "stub", expected_status: 503u16, expected_allow: "GET, HEAD, POST" },
-            RouteInventoryCase { method: .Post, path: "/api/v1/suggest", target: "/api/v1/suggest", body: "\"night\"", content_type: "application/json", kind: "stub", expected_status: 503u16, expected_allow: "GET, HEAD, POST" },
             RouteInventoryCase { method: .Get, path: "/docs", target: "/docs", body: "", content_type: "", kind: "omitted", expected_status: 404u16, expected_allow: "" },
             RouteInventoryCase { method: .Get, path: "/openapi.json", target: "/openapi.json", body: "", content_type: "", kind: "omitted", expected_status: 404u16, expected_allow: "" },
         ]
@@ -4587,10 +4397,7 @@ test "route inventory matches Antra contract with native, stub, 405, and omitted
             assert resp.status == c.expected_status
             assert resp.header(REQUEST_ID_HEADER) == .Some(req_id.clone())
             let body: str = response_text(resp)
-            if c.kind == "stub" {
-                assert body.contains("\"code\":\"feature_unavailable\"")
-                assert body.contains("\"details\":null")
-            } else if c.kind == "omitted" {
+            if c.kind == "omitted" {
                 assert body == "{\"error\":{\"code\":\"not_found\",\"message\":\"route not found\",\"details\":null},\"request_id\":\"${req_id}\"}"
             } else {
                 assert !body.contains("\"code\":\"feature_unavailable\"")
@@ -4609,6 +4416,16 @@ test "route inventory matches Antra contract with native, stub, 405, and omitted
         assert unknown.status == 404u16
         assert_error_headers(unknown, "p45-unknown")
         assert response_text(unknown) == "{\"error\":{\"code\":\"not_found\",\"message\":\"route not found\",\"details\":null},\"request_id\":\"p45-unknown\"}"
+
+        let suggest_get: http.Response = app_call(.Get, "/api/v1/suggest?artist=Queen&song=Bohemian", "X-Request-ID: p45-suggest-get\r\n")
+        assert suggest_get.status == 404u16
+        assert_error_headers(suggest_get, "p45-suggest-get")
+        assert response_text(suggest_get) == "{\"error\":{\"code\":\"not_found\",\"message\":\"route not found\",\"details\":null},\"request_id\":\"p45-suggest-get\"}"
+
+        let suggest_post: http.Response = app_call(.Post, "/api/v1/suggest", "Content-Type: application/json\r\nX-Request-ID: p45-suggest-post\r\n", "\"rock\"")
+        assert suggest_post.status == 404u16
+        assert_error_headers(suggest_post, "p45-suggest-post")
+        assert response_text(suggest_post) == "{\"error\":{\"code\":\"not_found\",\"message\":\"route not found\",\"details\":null},\"request_id\":\"p45-suggest-post\"}"
     }
 }
 
