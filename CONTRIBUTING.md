@@ -42,5 +42,4 @@ git diff --check origin/main...HEAD
 
 ## Pull requests
 
-Use `.github/PULL_REQUEST_TEMPLATE.md`: state the problem, the fix, and a
-`Verification:` line with the exact commands run.
+State the problem, the fix, and a `Verification:` line with the exact commands run.
