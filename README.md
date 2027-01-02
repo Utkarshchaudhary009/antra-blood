@@ -4,6 +4,19 @@
 
 Blood-native rewrite of the Antra API (TubeLens `afterlife/`) and its tunnel workflow. The service, scripts, and tests are Blood; no Python or Node runtime is used.
 
+## Install
+
+```sh
+curl -fsSL https://raw.githubusercontent.com/Utkarshchaudhary009/antra-blood/main/scripts/install.sh | sh
+```
+
+The installer downloads the SHA-256-verified prebuilt `linux-x86_64` archive from [GitHub Releases](https://github.com/Utkarshchaudhary009/antra-blood/releases/latest) and installs `antra` into `$HOME/.local/bin`. On other platforms, build from source below.
+
+| Variable | Default | Description |
+| --- | --- | --- |
+| `ANTRA_BLOOD_VERSION` | `latest` | Release tag to install (e.g. `vX.Y.Z`). |
+| `ANTRA_BLOOD_INSTALL_DIR` | `$HOME/.local/bin` | Destination directory for the `antra` binary. |
+
 ## Build and run
 
 ```sh
