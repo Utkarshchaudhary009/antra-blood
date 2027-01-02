@@ -31,7 +31,7 @@ if [ "$INSTALL_DIR" != "/" ]; then
 fi
 
 if [ "$VERSION" = "latest" ]; then
-  latest_url="$(curl -fsSL --proto '=https' --tlsv1.2 -o /dev/null -w '%{url_effective}' "https://github.com/${REPO}/releases/latest")" || {
+  latest_url="$(curl -fsSL --proto '=https' --proto-redir '=https' --tlsv1.2 --retry 3 --connect-timeout 15 --max-time 120 -o /dev/null -w '%{url_effective}' "https://github.com/${REPO}/releases/latest")" || {
     echo "error: failed to resolve latest release tag for ${REPO}" >&2
     exit 1
   }
@@ -60,13 +60,20 @@ ARCHIVE="antra-${TAG}-${TARGET}.tar.gz"
 BASE_URL="https://github.com/${REPO}/releases/download/${TAG}"
 
 TMP_DIR="$(mktemp -d)"
-trap 'rm -rf "$TMP_DIR"' EXIT
+STAGED_BIN=""
+cleanup() {
+  rm -rf "$TMP_DIR"
+  if [ -n "$STAGED_BIN" ]; then
+    rm -f "$STAGED_BIN"
+  fi
+}
+trap cleanup EXIT
 trap 'exit 130' INT
 trap 'exit 143' TERM
 
 echo "Downloading ${ARCHIVE} (${TAG})..."
-curl -fsSL --proto '=https' --tlsv1.2 "${BASE_URL}/SHA256SUMS.txt" -o "${TMP_DIR}/SHA256SUMS.txt"
-curl -fsSL --proto '=https' --tlsv1.2 "${BASE_URL}/${ARCHIVE}" -o "${TMP_DIR}/${ARCHIVE}"
+curl -fsSL --proto '=https' --proto-redir '=https' --tlsv1.2 --retry 3 --connect-timeout 15 --max-time 120 "${BASE_URL}/SHA256SUMS.txt" -o "${TMP_DIR}/SHA256SUMS.txt"
+curl -fsSL --proto '=https' --proto-redir '=https' --tlsv1.2 --retry 3 --connect-timeout 15 --max-time 120 "${BASE_URL}/${ARCHIVE}" -o "${TMP_DIR}/${ARCHIVE}"
 
 checksum_line="$(awk -v f="$ARCHIVE" 'NF == 2 && length($1) == 64 && $1 ~ /^[0-9a-fA-F]+$/ && $2 == f { print $1 "  " $2; n++ } END { if (n != 1) exit 1 }' "${TMP_DIR}/SHA256SUMS.txt")" || {
   echo "error: missing or ambiguous SHA-256 entry for ${ARCHIVE} in SHA256SUMS.txt" >&2
@@ -83,9 +90,11 @@ fi
 
 tar -C "$TMP_DIR" -xzf "${TMP_DIR}/${ARCHIVE}" antra
 mkdir -p "$INSTALL_DIR"
-install -m 0755 "${TMP_DIR}/antra" "${INSTALL_DIR}/antra"
-
-installed_version="$("${INSTALL_DIR}/antra" --version)"
+STAGED_BIN="$(mktemp "${INSTALL_DIR}/.antra.tmp.XXXXXX")"
+install -m 0755 "${TMP_DIR}/antra" "$STAGED_BIN"
+installed_version="$("$STAGED_BIN" --version)"
+mv -f "$STAGED_BIN" "${INSTALL_DIR}/antra"
+STAGED_BIN=""
 echo "Installed ${INSTALL_DIR}/antra (${installed_version})"
 case ":${PATH}:" in
   *":${INSTALL_DIR}:"*) ;;

@@ -4,7 +4,7 @@ Blood-native rewrite of the Antra API and its Cloudflare quick-tunnel workflow.
 
 ## Rules
 
-- Use Blood for the service, scripts, and tests. Never add a Python or Node runtime for the service.
+- Use Blood for the service, scripts, and tests (except the POSIX `scripts/install.sh` bootstrap installer). Never add a Python or Node runtime for the service.
 - Never push red or unverified work. `blood check`, `blood lint`, `blood test`, and `blood build` must pass before pushing.
 - Update `README.md` when changing API routes, CLI flags, environment variables, or known limitations.
 - Keep secrets out of the repository, tests, and logs. `/api/v1/system/config` never returns credentials, and `/health` must not leak host filesystem paths.
