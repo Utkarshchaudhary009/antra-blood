@@ -36,6 +36,7 @@ pub struct Settings {
     pub spotify_client_secret: str
     pub spotify_market: str
     pub spotify_sp_dc: str
+    pub odesli_api_key: str
     pub musicbrainz_user_agent: str
     pub metadata_max_pages: i64
     pub metadata_max_tracks: i64
@@ -223,6 +224,7 @@ priv fn default_upstream_hosts() -> Vec<str> {
     out.push("lyrics-api.boidu.dev")
     out.push("api.musixmatch.com")
     out.push("api.genius.com")
+    out.push("www.youtube.com")
     out
 }
 
@@ -275,6 +277,7 @@ pub fn load() -> Settings needs { std.sys.Env } {
         spotify_client_secret: env_trimmed("SPOTIFY_CLIENT_SECRET", ""),
         spotify_market: env_trimmed_or("SPOTIFY_MARKET", "US"),
         spotify_sp_dc: env_trimmed("SPOTIFY_SP_DC", ""),
+        odesli_api_key: env_trimmed("ODESLI_API_KEY", ""),
         musicbrainz_user_agent: env_trimmed_or(
             "ANTRA_MUSICBRAINZ_USER_AGENT",
             "Antra/0.1.0 (+https://github.com/Utkarshchaudhary009/antra-blood)",
@@ -360,7 +363,7 @@ test "defaults match the reference contract" {
         assert s.rate_limit_per_minute == 120i64
         assert s.max_artwork_bytes == 8388608i64
         assert s.request_timeout_seconds == 60i64
-        assert s.upstream_hosts.len() == 17u64
+        assert s.upstream_hosts.len() == 18u64
         assert s.upstream_hosts[0u64] == "itunes.apple.com"
         assert s.upstream_hosts[1u64] == "api.spotify.com"
         assert s.upstream_hosts[2u64] == "accounts.spotify.com"
@@ -378,6 +381,7 @@ test "defaults match the reference contract" {
         assert s.upstream_hosts[14u64] == "lyrics-api.boidu.dev"
         assert s.upstream_hosts[15u64] == "api.musixmatch.com"
         assert s.upstream_hosts[16u64] == "api.genius.com"
+        assert s.upstream_hosts[17u64] == "www.youtube.com"
         assert s.upstream_timeout_seconds == 20i64
         assert s.upstream_max_response_bytes == 8388608i64
         assert s.upstream_max_redirects == 3i64
@@ -749,19 +753,23 @@ test "p68c metadata enrichment env settings parse safely and keep sp_dc secret" 
     provide { std.sys.Env.Test } {
         let d: Settings = load()
         assert d.spotify_sp_dc.len() == 0u64
+        assert d.odesli_api_key.len() == 0u64
         assert d.musicbrainz_user_agent.starts_with("Antra/")
         assert d.metadata_max_pages == 20i64
         assert d.metadata_max_tracks == 2000i64
         assert d.isrc_cache_max_entries == 1024i64
 
         let sentinel: str = "SP_DC_SENTINEL_8842_DO_NOT_LEAK"
+        let odesli_sentinel: str = "ODESLI_KEY_SENTINEL_9911_DO_NOT_LEAK"
         std.sys.Env.Test.set("SPOTIFY_SP_DC", " ${sentinel} ")
+        std.sys.Env.Test.set("ODESLI_API_KEY", " ${odesli_sentinel} ")
         std.sys.Env.Test.set("ANTRA_MUSICBRAINZ_USER_AGENT", " CustomAgent/2.0 ")
         std.sys.Env.Test.set("ANTRA_METADATA_MAX_PAGES", "12")
         std.sys.Env.Test.set("ANTRA_METADATA_MAX_TRACKS", "500")
         std.sys.Env.Test.set("ANTRA_ISRC_CACHE_MAX_ENTRIES", "256")
         let s: Settings = load()
         assert s.spotify_sp_dc == sentinel
+        assert s.odesli_api_key == odesli_sentinel
         assert s.musicbrainz_user_agent == "CustomAgent/2.0"
         assert s.metadata_max_pages == 12i64
         assert s.metadata_max_tracks == 500i64
@@ -777,7 +785,9 @@ test "p68c metadata enrichment env settings parse safely and keep sp_dc secret" 
 
         let snap: str = snapshot_json(s)
         assert !snap.contains(sentinel)
+        assert !snap.contains(odesli_sentinel)
         assert !snap.contains("sp_dc")
+        assert !snap.contains("odesli")
         assert !snap.contains("CustomAgent")
     }
 }
