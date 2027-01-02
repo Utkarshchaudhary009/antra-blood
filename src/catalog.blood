@@ -5517,7 +5517,13 @@ priv fn parse_apple_playlist_json_ld(
         }
         let t_art: Option<str> = match itunes_metadata_artwork(json_string(item, "image")) {
             .Some(u) => .Some(u),
-            .None => cover.clone(),
+            .None => match json_field(item, "audio") {
+                .Some(audio) => match itunes_metadata_artwork(json_string(audio, "thumbnailUrl")) {
+                    .Some(u) => .Some(u),
+                    .None => cover.clone(),
+                },
+                .None => cover.clone(),
+            },
         }
         tracks.push(MetadataTrack {
             title,
@@ -5557,8 +5563,190 @@ priv fn parse_apple_playlist_json_ld(
 }
 
 priv fn apple_artwork_template_url(raw: str) -> str {
-    let out: str = raw.replace("{w}", "1200").replace("{h}", "1200")
+    raw.replace("{w}", "1200").replace("{h}", "1200").replace("{f}", "jpg")
+}
+
+priv fn parse_apple_non_empty_string(node: std.json.Value, key: str) -> Option<str> {
+    match json_string(node, key) {
+        .Some(v) => {
+            let trimmed: str = v.trim().clone()
+            if trimmed.len() > 0u64 { .Some(trimmed) } else { .None }
+        },
+        .None => .None,
+    }
+}
+
+priv fn apple_lockup_artwork_url(node: std.json.Value) -> Option<str> {
+    match json_field(node, "artwork") {
+        .Some(a) => {
+            let dict_url: Option<str> = match json_field(a, "dictionary") {
+                .Some(dict) => parse_apple_non_empty_string(dict, "url"),
+                .None => .None,
+            }
+            let picked: Option<str> = match dict_url {
+                .Some(u) => .Some(u),
+                .None => parse_apple_non_empty_string(a, "url"),
+            }
+            match picked {
+                .Some(u) => .Some(apple_artwork_template_url(u)),
+                .None => .None,
+            }
+        },
+        .None => .None,
+    }
+}
+
+priv fn apple_link_titles(node: std.json.Value, key: str) -> Vec<str> {
+    let out: Vec<str> = Vec.new()
+    match json_list(node, key) {
+        .Some(items) => {
+            for i in 0..std.buf.len(items) {
+                match parse_apple_non_empty_string(std.buf.get(items, i), "title") {
+                    .Some(t) => out.push(t),
+                    .None => (),
+                }
+            }
+        },
+        .None => (),
+    }
     out
+}
+
+priv fn parse_apple_serialized_lockup_playlist(
+    raw_url: str,
+    root: std.json.Value,
+    max_tracks: u64,
+) -> Option<MetadataResponse> {
+    let data_entries: buf<std.json.Value> = match json_list(root, "data") {
+        .Some(entries) => entries,
+        .None => return .None,
+    }
+    let pl_name: Option<str> = .None
+    let pl_owner: Option<str> = .None
+    let pl_cover: Option<str> = .None
+    let track_nodes: Vec<std.json.Value> = Vec.new()
+    for ei in 0..std.buf.len(data_entries) {
+        let entry: std.json.Value = std.buf.get(data_entries, ei)
+        let inner: std.json.Value = match json_field(entry, "data") {
+            .Some(d) => d,
+            .None => continue,
+        }
+        let sections: buf<std.json.Value> = match json_list(inner, "sections") {
+            .Some(s) => s,
+            .None => continue,
+        }
+        for si in 0..std.buf.len(sections) {
+            let section: std.json.Value = std.buf.get(sections, si)
+            let kind: str = (json_string(section, "itemKind") ?? "").trim().clone()
+            let items: buf<std.json.Value> = match json_list(section, "items") {
+                .Some(it) => it,
+                .None => continue,
+            }
+            if kind == "containerDetailHeaderLockup" && std.buf.len(items) > 0u64 {
+                let hdr: std.json.Value = std.buf.get(items, 0u64)
+                if pl_name is .None {
+                    pl_name = parse_apple_non_empty_string(hdr, "title")
+                }
+                if pl_owner is .None {
+                    let owner_links: Vec<str> = apple_link_titles(hdr, "subtitleLinks")
+                    if owner_links.len() > 0u64 {
+                        pl_owner = .Some(owner_links[0u64].clone())
+                    }
+                }
+                if pl_cover is .None {
+                    pl_cover = apple_lockup_artwork_url(hdr)
+                }
+            } else if kind == "trackLockup" {
+                for ti in 0..std.buf.len(items) {
+                    if track_nodes.len() >= max_tracks {
+                        break
+                    }
+                    let candidate: std.json.Value = std.buf.get(items, ti)
+                    if parse_apple_non_empty_string(candidate, "title") is .Some(_) {
+                        track_nodes.push(candidate.clone())
+                    }
+                }
+            }
+        }
+    }
+    let tracks: Vec<MetadataTrack> = Vec.new()
+    for item in track_nodes {
+        let title: str = match parse_apple_non_empty_string(item, "title") {
+            .Some(t) => t,
+            .None => continue,
+        }
+        let artists: Vec<str> = apple_link_titles(item, "subtitleLinks")
+        if artists.len() == 0u64 {
+            match parse_apple_non_empty_string(item, "artistName") {
+                .Some(raw_artist) => {
+                    for a in split_apple_artists(raw_artist) {
+                        artists.push(a.clone())
+                    }
+                },
+                .None => (),
+            }
+        }
+        let album_links: Vec<str> = apple_link_titles(item, "tertiaryLinks")
+        let album_name: str = if album_links.len() > 0u64 {
+            album_links[0u64].clone()
+        } else {
+            ""
+        }
+        let duration_ms: Option<i64> = match json_i64(item, "duration") {
+            .Some(d) => if d > 0i64 && d <= MAX_DURATION_SECONDS_SAFE * 1000i64 {
+                .Some(d)
+            } else {
+                .None
+            },
+            .None => .None,
+        }
+        let track_number: Option<i64> = match json_i64(item, "trackNumber") {
+            .Some(n) => if n > 0i64 { .Some(n) } else { .Some((tracks.len() + 1u64).to_i64()) },
+            .None => .Some((tracks.len() + 1u64).to_i64()),
+        }
+        let artwork_url: Option<str> = match apple_lockup_artwork_url(item) {
+            .Some(u) => .Some(u),
+            .None => pl_cover.clone(),
+        }
+        tracks.push(MetadataTrack {
+            title,
+            artist_string: join_strings(artists, ", "),
+            artists,
+            album: album_name,
+            isrc: .None,
+            duration_ms,
+            track_number,
+            disc_number: .None,
+            release_date: .None,
+            genres: Vec.new(),
+            composer: parse_apple_non_empty_string(item, "composer"),
+            spotify_url: .None,
+            artwork_url,
+            source: "apple",
+            total_tracks: .None,
+            total_discs: .None,
+            album_artist: .None,
+            label: .None,
+            barcode: .None,
+            lyrics_plain: .None,
+            lyrics_synced: .None,
+        })
+    }
+    if tracks.len() == 0u64 {
+        return .None
+    }
+    let cover: Option<str> = match pl_cover {
+        .Some(u) => .Some(u),
+        .None => tracks[0u64].artwork_url.clone(),
+    }
+    .Some(MetadataResponse {
+        url: raw_url.clone(),
+        track_count: tracks.len().to_i64(),
+        playlist_name: pl_name,
+        playlist_owner: pl_owner,
+        cover_art_url: cover,
+        tracks,
+    })
 }
 
 priv fn collect_apple_serialized_tracks(
@@ -5595,15 +5783,8 @@ priv fn collect_apple_serialized_tracks(
                                 },
                                 .None => (),
                             }
-                            let artwork: Option<str> = match json_field(attrs, "artwork") {
-                                .Some(a) => match json_string(a, "url") {
-                                    .Some(u) => if u.trim().len() > 0u64 {
-                                        .Some(apple_artwork_template_url(u.trim().clone()))
-                                    } else {
-                                        fallback_cover.clone()
-                                    },
-                                    .None => fallback_cover.clone(),
-                                },
+                            let artwork: Option<str> = match apple_lockup_artwork_url(attrs) {
+                                .Some(u) => .Some(u),
                                 .None => fallback_cover.clone(),
                             }
                             let isrc: Option<str> = match json_string(attrs, "isrc") {
@@ -5685,6 +5866,10 @@ priv fn resolve_apple_playlist_metadata(
             }
             match parsed_res {
                 .Some(parsed) => {
+                    match parse_apple_serialized_lockup_playlist(raw_url, parsed, max_tracks) {
+                        .Some(resp_out) => return resp_out,
+                        .None => (),
+                    }
                     let tracks: Vec<MetadataTrack> = Vec.new()
                     let visited: u64 = 0u64
                     collect_apple_serialized_tracks(parsed, mut tracks, .None, max_tracks, 0u64, mut visited)
@@ -7274,6 +7459,75 @@ test "p68c apple playlist supports serialized-server-data and fails truthfully w
         assert resp.tracks[0u64].title == "Nightcall"
         assert resp.tracks[0u64].genres.len() == 1u64 && resp.tracks[0u64].genres[0u64] == "Electronic"
         assert resp.tracks[0u64].artwork_url == .Some("https://is1-ssl.mzstatic.com/1200x1200bb.jpg")
+
+        // Modern Apple Music web serialized-server-data uses containerDetailHeaderLockup + trackLockup
+        let lockup_html: str = "<script type=\"application/json\" id=\"serialized-server-data\">{\"data\":[{\"data\":{\"sections\":[{\"itemKind\":\"containerDetailHeaderLockup\",\"items\":[{\"title\":\"Today's Hits\",\"subtitleLinks\":[{\"title\":\"Apple Music Hits\"}],\"artwork\":{\"dictionary\":{\"url\":\"https://is1-ssl.mzstatic.com/image/thumb/Features/cover.png/{w}x{h}bb.{f}\"}}}]},{\"itemKind\":\"trackLockup\",\"items\":[{\"title\":\"   \",\"artistName\":\"Ignored\"},{\"title\":\"BbY WOW\",\"trackNumber\":null,\"duration\":225835,\"artistName\":\"KAROL G, Judeline & rusowsky\",\"composer\":\"Carolina Giraldo Navarro\",\"subtitleLinks\":[{\"title\":\"KAROL G\"},{\"title\":\"Tyler, The Creator\"},{\"title\":\"Florence & The Machine\"}],\"tertiaryLinks\":[{\"title\":\"NO ME ARREPIENTO DE SENTIR TANTO\"}],\"artwork\":{\"dictionary\":{\"url\":\"https://is1-ssl.mzstatic.com/image/thumb/Music221/track1.jpg/{w}x{h}bb.{f}\"}}},{\"title\":\"Fallback Song\",\"trackNumber\":7,\"duration\":195000,\"artistName\":\"Alice & Bob\",\"subtitleLinks\":[],\"tertiaryLinks\":[],\"artwork\":{\"dictionary\":{\"url\":\"   \"},\"url\":\"https://is1-ssl.mzstatic.com/image/thumb/Music221/fb.jpg/{w}x{h}bb.{f}\"}},{\"title\":\"Minimal Song\",\"duration\":99999999,\"subtitleLinks\":[],\"tertiaryLinks\":[]}]}]}}]}</script>"
+        stub_json_response(200u16, lockup_html)
+        let lockup_resp: MetadataResponse = resolve_metadata("https://music.apple.com/us/playlist/today-s-hits/pl.f4d106fed2bd41149aaacabb233eb5eb", settings, cache, 0u64)?
+        assert lockup_resp.track_count == 3i64
+        assert lockup_resp.playlist_name == .Some("Today's Hits")
+        assert lockup_resp.playlist_owner == .Some("Apple Music Hits")
+        assert lockup_resp.cover_art_url == .Some("https://is1-ssl.mzstatic.com/image/thumb/Features/cover.png/1200x1200bb.jpg")
+        // Track 0: preserves subtitleLinks verbatim (even names containing comma or ampersand)
+        let t0: MetadataTrack = lockup_resp.tracks[0u64]
+        assert t0.title == "BbY WOW"
+        assert t0.artists.len() == 3u64
+        assert t0.artists[0u64] == "KAROL G"
+        assert t0.artists[1u64] == "Tyler, The Creator"
+        assert t0.artists[2u64] == "Florence & The Machine"
+        assert t0.artist_string == "KAROL G, Tyler, The Creator, Florence & The Machine"
+        assert t0.album == "NO ME ARREPIENTO DE SENTIR TANTO"
+        assert t0.duration_ms == .Some(225835i64)
+        assert t0.track_number == .Some(1i64)
+        assert t0.composer == .Some("Carolina Giraldo Navarro")
+        assert t0.artwork_url == .Some("https://is1-ssl.mzstatic.com/image/thumb/Music221/track1.jpg/1200x1200bb.jpg")
+        assert t0.isrc is .None
+        assert t0.release_date is .None
+        assert t0.disc_number is .None
+        assert t0.genres.len() == 0u64
+        assert t0.source == "apple"
+        // Track 1: falls back to artistName split, artwork.url when dictionary.url is blank, explicit trackNumber, empty album
+        let t1: MetadataTrack = lockup_resp.tracks[1u64]
+        assert t1.title == "Fallback Song"
+        assert t1.artists.len() == 2u64 && t1.artists[0u64] == "Alice" && t1.artists[1u64] == "Bob"
+        assert t1.artist_string == "Alice, Bob"
+        assert t1.album == ""
+        assert t1.duration_ms == .Some(195000i64)
+        assert t1.track_number == .Some(7i64)
+        assert t1.composer is .None
+        assert t1.artwork_url == .Some("https://is1-ssl.mzstatic.com/image/thumb/Music221/fb.jpg/1200x1200bb.jpg")
+        // Track 2: missing artists/album/artwork fall back cleanly (no fabrication); over-cap duration dropped
+        let t2: MetadataTrack = lockup_resp.tracks[2u64]
+        assert t2.title == "Minimal Song"
+        assert t2.artists.len() == 0u64
+        assert t2.artist_string == ""
+        assert t2.album == ""
+        assert t2.artwork_url == .Some("https://is1-ssl.mzstatic.com/image/thumb/Features/cover.png/1200x1200bb.jpg")
+        assert t2.duration_ms is .None
+        assert t2.track_number == .Some(3i64)
+
+        // Header without artwork falls back to first track artwork
+        let no_hdr_art_html: str = "<script type=\"application/json\" id=\"serialized-server-data\">{\"data\":[{\"data\":{\"sections\":[{\"itemKind\":\"containerDetailHeaderLockup\",\"items\":[{\"title\":\"No Cover PL\"}]},{\"itemKind\":\"trackLockup\",\"items\":[{\"title\":\"T1\",\"duration\":120000,\"artwork\":{\"dictionary\":{\"url\":\"https://is1-ssl.mzstatic.com/t1/{w}x{h}bb.{f}\"}}},{\"title\":\"T2\",\"duration\":120000}]}]}}]}</script>"
+        stub_json_response(200u16, no_hdr_art_html)
+        let no_hdr_art_resp: MetadataResponse = resolve_metadata("https://music.apple.com/us/playlist/no-cover/pl.u-456", settings, cache, 0u64)?
+        assert no_hdr_art_resp.cover_art_url == .Some("https://is1-ssl.mzstatic.com/t1/1200x1200bb.jpg")
+        assert no_hdr_art_resp.playlist_owner is .None
+
+        // JSON-LD fallback extracts audio.thumbnailUrl when item.image is absent
+        let ld_thumb_html: str = "<script id=schema:music-playlist type=\"application/ld+json\">{\"@type\":\"MusicPlaylist\",\"name\":\"LD Hits\",\"author\":{\"name\":\"Curator\"},\"track\":[{\"name\":\"LD Song\",\"duration\":\"PT3M45S\",\"audio\":{\"thumbnailUrl\":\"https://is1-ssl.mzstatic.com/image/thumb/ld/1200x630bb.jpg\"}}]}</script>"
+        stub_json_response(200u16, ld_thumb_html)
+        let ld_resp: MetadataResponse = resolve_metadata("https://music.apple.com/us/playlist/ld-hits/pl.u-789", settings, cache, 0u64)?
+        assert ld_resp.track_count == 1i64
+        assert ld_resp.tracks[0u64].artwork_url == .Some("https://is1-ssl.mzstatic.com/image/thumb/ld/1200x1200bb.jpg")
+        assert ld_resp.tracks[0u64].duration_ms == .Some(225000i64)
+
+        // max_tracks cap is respected for trackLockup playlists (blank title at index 0 must not consume quota)
+        let capped_settings: antra.config.Settings = test_settings()
+        capped_settings.metadata_max_tracks = 1i64
+        stub_json_response(200u16, lockup_html)
+        let capped_resp: MetadataResponse = resolve_metadata("https://music.apple.com/us/playlist/today-s-hits/pl.f4d106fed2bd41149aaacabb233eb5eb", capped_settings, cache, 0u64)?
+        assert capped_resp.track_count == 1i64
+        assert capped_resp.tracks[0u64].title == "BbY WOW"
 
         stub_json_response(200u16, "<html><body>no playlist here</body></html>")
         let bad: Result<MetadataResponse, antra.errors.AppError> = try {
