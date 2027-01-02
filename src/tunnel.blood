@@ -1007,6 +1007,9 @@ pub layer LiveTunnelSleep: TunnelSleep needs { std.sys.Clock } {
 }
 
 pub fn validate_required_tunnel_env(cfg: TunnelConfig) -> Option<str> {
+    if cfg.api_base.len() == 0u64 {
+        return .Some("missing required env: API_BASE (must start with https://)")
+    }
     let api_lower: str = std.text.ascii_lower_str(cfg.api_base)
     if !api_lower.starts_with("https://") || api_lower.len() <= 8u64 {
         return .Some("API_BASE must start with https://")
