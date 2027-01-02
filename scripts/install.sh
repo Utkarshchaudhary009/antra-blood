@@ -90,6 +90,10 @@ fi
 
 tar -C "$TMP_DIR" -xzf "${TMP_DIR}/${ARCHIVE}" antra
 mkdir -p "$INSTALL_DIR"
+if [ -d "${INSTALL_DIR}/antra" ]; then
+  echo "error: ${INSTALL_DIR}/antra exists and is a directory; refusing to overwrite" >&2
+  exit 1
+fi
 STAGED_BIN="$(mktemp "${INSTALL_DIR}/.antra.tmp.XXXXXX")"
 install -m 0755 "${TMP_DIR}/antra" "$STAGED_BIN"
 installed_version="$("$STAGED_BIN" --version)"
