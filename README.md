@@ -33,7 +33,7 @@ Service settings (`src/config.blood`). Secrets are shown by name only and are ne
 
 | Variable | Default |
 | --- | --- |
-| `ANTRA_ENGINE_PATH` | `/tmp/antra` (legacy compatibility gate; native Blood routes do not shell out to a Python engine, so `/health` reports `degraded` if this directory is absent) |
+| `ANTRA_ENGINE_PATH` | `/tmp/antra` (legacy compatibility setting checked for `engine_found`; native Blood routes do not shell out to a Python engine and remain healthy when this directory is absent) |
 | `ANTRA_LIBRARY_ROOT` | `~/Music` (`~` expanded) |
 | `ANTRA_ALLOW_WRITES` | `false` (`1`/`true`/`yes`/`on` enable) |
 | `ANTRA_API_CORS_ORIGINS` | `*` (comma-separated allowlist) |
@@ -126,7 +126,7 @@ ANTRA_LIVE_SMOKE=1 blood test -k "opt-in live Apple"
 | Method | Path | Status | Behavior |
 | --- | --- | --- | --- |
 | GET | `/` | 200 | Service discovery: `name`, `version`, `health`. |
-| GET | `/health` | 200 | Health payload: `status` (`ok` when engine path is an accessible directory, else `degraded`), `version`, `engine`, `writes_enabled`, `library_configured` (non-sensitive boolean indicating `ANTRA_LIBRARY_ROOT` is non-empty; does not verify existence/readability or expose host filesystem paths). Unlimited. |
+| GET | `/health` | 200 | Health payload: `status` (`ok` when Blood-native features are registered, else `degraded`), `version`, `engine`, `writes_enabled`, `library_configured` (non-sensitive boolean indicating `ANTRA_LIBRARY_ROOT` is non-empty; does not verify existence/readability or expose host filesystem paths). Unlimited. |
 | GET | `/api/v1/system/health` | 200 | Same payload as `/health`. Unlimited. |
 | GET | `/api/v1/system/status` | 200 | `engine_path`, `engine_found`, `available`, and 12-key per-feature map. |
 | GET | `/api/v1/system/config` | 200 | Non-secret config snapshot. |
@@ -168,7 +168,7 @@ These differences from the Python FastAPI service are intentional and covered by
 - **Malformed job IDs**: IDs outside 1–128 alphanumerics return 400 before lookup; the reference passes any path segment to job lookup and returns 404 when absent.
 - **Synchronous jobs**: library write endpoints execute their work before responding, so `status` in the 202 body is already terminal and the SSE stream replays recorded events and closes. The reference returns `queued` immediately and runs work in a background thread pool.
 - **Library writes when disabled**: non-dry-run library writes with `ANTRA_ALLOW_WRITES` unset return immediate 403 `forbidden`; the reference accepts 202 and fails the background job.
-- **Engine and feature detection**: `/health` and `/api/v1/system/status` treat the configured engine path as an accessible directory and report only Blood-native features as available; Python feature-module imports are never performed. `ANTRA_ENGINE_PATH` therefore does not change which features are marked available beyond the `engine_found` gate.
+- **Engine and feature detection**: `/health` and `/api/v1/system/status` keep `engine_path` and `engine_found` (whether the configured legacy directory exists) for shape compatibility, while reporting `available: true` and all Blood-native features as available regardless of `ANTRA_ENGINE_PATH`; Python feature-module imports are never performed.
 
 ## Capabilities & limitations
 
