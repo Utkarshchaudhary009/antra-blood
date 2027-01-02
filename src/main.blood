@@ -538,6 +538,7 @@ priv fn cli_search_value(
 }
 
 priv fn metadata_table(resp: antra.catalog.MetadataResponse) -> str {
+    let single_track: bool = resp.tracks.len() == 1u64 && resp.playlist_name is .None
     let out: str = "track_number\ttitle\tartists\talbum\tduration_ms\trelease_date\tisrc\tsource\turl\n"
     for track in resp.tracks {
         match track.track_number {
@@ -570,7 +571,11 @@ priv fn metadata_table(resp: antra.catalog.MetadataResponse) -> str {
         out.push("\t")
         match track.spotify_url {
             .Some(value) => out.push(table_cell(value)),
-            .None => (),
+            .None => {
+                if single_track {
+                    out.push(table_cell(resp.url))
+                }
+            },
         }
         out.push("\n")
     }
@@ -683,6 +688,9 @@ priv fn search_command(args: Vec<str>) -> u8 needs { std.sys.Env, std.sys.Stdio,
         .Err { error } => return cli_report_error(error, true),
     }
     let antra.catalog.CatalogSearchOutcome { source, items } = outcome
+    if opts.source == "spotify" && source == "apple" {
+        std.sys.Stdio.eprintln("antra: spotify unavailable; fell back to apple")
+    }
     let output: str = ""
     if opts.output_format == "json" {
         output = "${antra.jsonutil.encode(cli_search_value(opts.query, opts.kind, source, items))}\n"
@@ -1170,8 +1178,10 @@ test "cli search outputs json and table with stub upstream and validates flags" 
         table_prefix.push("2")
         p65_stub_json(200u16, P65_APPLE_SEARCH_FIXTURE)
         std.sys.Stdio.CaptureControl.clear_stdout()
+        std.sys.Stdio.CaptureControl.clear_stderr()
         assert cli_command(p65_args_search(table_prefix, "bohemian rhapsody")) == 0u8
         let table_out: str = std.sys.Stdio.CaptureControl.stdout_text()?
+        assert std.sys.Stdio.CaptureControl.stderr_text()? == ""
         assert table_out.starts_with("source\tkind\tid\ttitle\tartists\talbum\tduration_ms\tmatch_score\turl\n")
         assert table_out.contains("apple\tsong\t6781024437\tBohemian Rhapsody\tQueen\tA Night At The Opera\t355155\t1.0\t")
         assert table_cell("a\tb\nc") == "a b c"
@@ -1183,9 +1193,11 @@ test "cli search outputs json and table with stub upstream and validates flags" 
         fallback_prefix.push("--json")
         p65_stub_json(200u16, P65_APPLE_SEARCH_FIXTURE)
         std.sys.Stdio.CaptureControl.clear_stdout()
+        std.sys.Stdio.CaptureControl.clear_stderr()
         assert cli_command(p65_args_search(fallback_prefix, "bohemian rhapsody")) == 0u8
         let fallback_out: str = std.sys.Stdio.CaptureControl.stdout_text()?
         assert fallback_out.starts_with("{\"query\":\"bohemian rhapsody\",\"kind\":\"song\",\"source\":\"apple\",\"count\":2,")
+        assert std.sys.Stdio.CaptureControl.stderr_text()? == "antra: spotify unavailable; fell back to apple\n"
         assert antra.upstream.UpstreamStubCtrl.call_count() == 3u64
         let fallback_call: antra.upstream.UpstreamRequest = antra.upstream.UpstreamStubCtrl.call_at(2u64)
         assert fallback_call.url == "https://itunes.apple.com/search?term=bohemian%20rhapsody&entity=song&limit=25&media=music"
@@ -1281,7 +1293,7 @@ test "cli metadata outputs json and table and reports missing spotify credential
         assert cli_command(table_args) == 0u8
         let table_out: str = std.sys.Stdio.CaptureControl.stdout_text()?
         assert table_out.starts_with("track_number\ttitle\tartists\talbum\tduration_ms\trelease_date\tisrc\tsource\turl\n")
-        assert table_out.contains("11\tBohemian Rhapsody\tQueen\tA Night At The Opera\t355155\t1975-10-31\tGBUM71029604\tapple\t\n")
+        assert table_out.contains("11\tBohemian Rhapsody\tQueen\tA Night At The Opera\t355155\t1975-10-31\tGBUM71029604\tapple\t${P65_APPLE_URL}\n")
 
         let spotify_args: Vec<str> = Vec.new()
         spotify_args.push("metadata")

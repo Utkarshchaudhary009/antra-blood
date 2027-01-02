@@ -843,6 +843,7 @@ pub fn start_cloudflared_once(cfg: TunnelConfig) -> Result<CloudflaredHandle, st
     }
 }
 
+@derive(Copy)
 priv enum ChildPollState {
     Running
     Exited
