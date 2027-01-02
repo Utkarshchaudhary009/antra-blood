@@ -24,7 +24,7 @@ body:
     id: version
     attributes:
       label: Version & platform
-      placeholder: "antra 0.1.1, linux-x86_64, blood 0.0.30"
+      placeholder: "antra 0.2.0, linux-x86_64, blood 0.0.30"
     validations:
       required: true
   - type: input

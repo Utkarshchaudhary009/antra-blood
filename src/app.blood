@@ -2817,7 +2817,7 @@ test "root route returns exact service discovery JSON and stays unrated" {
         assert first.status == 200u16
         assert first.header("Content-Type") == .Some("application/json")
         assert first.header(REQUEST_ID_HEADER) == .Some("root-1")
-        let expected: str = "{\"name\":\"Antra API\",\"version\":\"0.1.1\",\"health\":\"/health\"}"
+        let expected: str = "{\"name\":\"Antra API\",\"version\":\"0.2.0\",\"health\":\"/health\"}"
         assert response_text(first) == expected
 
         let second: http.Response = app_call(.Get, "/", "X-Request-ID: root-2\r\n")
@@ -2853,7 +2853,7 @@ test "health routes report ok with native features when legacy engine path is mi
 
         let body: str = response_text(direct)
         assert body == response_text(api)
-        assert body.starts_with("{\"status\":\"ok\",\"version\":\"0.1.1\",\"engine\":{\"engine_path\":\"/missing-engine\",\"engine_found\":false,\"available\":true,\"features\":{")
+        assert body.starts_with("{\"status\":\"ok\",\"version\":\"0.2.0\",\"engine\":{\"engine_path\":\"/missing-engine\",\"engine_found\":false,\"available\":true,\"features\":{")
         assert body.ends_with("},\"writes_enabled\":false,\"library_configured\":true}")
         assert body.contains("\"search\":{\"available\":true}")
         assert body.contains("\"playlist\":{\"available\":true}")
@@ -2878,7 +2878,7 @@ test "health routes report ok and native features when engine directory exists" 
         assert api.status == 200u16
         let body: str = response_text(direct)
         assert body == response_text(api)
-        assert body.starts_with("{\"status\":\"ok\",\"version\":\"0.1.1\",\"engine\":{\"engine_path\":\"/engine\",\"engine_found\":true,\"available\":true,\"features\":{")
+        assert body.starts_with("{\"status\":\"ok\",\"version\":\"0.2.0\",\"engine\":{\"engine_path\":\"/engine\",\"engine_found\":true,\"available\":true,\"features\":{")
         assert body.contains("\"search\":{\"available\":true}")
         assert body.contains("\"metadata\":{\"available\":true}")
         assert body.contains("\"playlist\":{\"available\":true}")

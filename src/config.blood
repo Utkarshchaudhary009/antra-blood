@@ -1,6 +1,6 @@
 namespace antra.config
 
-pub const VERSION: str = "0.1.1"
+pub const VERSION: str = "0.2.0"
 
 pub struct Settings {
     pub engine_path: str
@@ -281,7 +281,7 @@ pub fn load() -> Settings needs { std.sys.Env } {
         odesli_api_key: env_trimmed("ODESLI_API_KEY", ""),
         musicbrainz_user_agent: env_trimmed_or(
             "ANTRA_MUSICBRAINZ_USER_AGENT",
-            "Antra/0.1.1 (+https://github.com/Utkarshchaudhary009/antra-blood)",
+            "Antra/0.2.0 (+https://github.com/Utkarshchaudhary009/antra-blood)",
         ),
         metadata_max_pages: env_positive_int("ANTRA_METADATA_MAX_PAGES", 20i64),
         metadata_max_tracks: env_positive_int("ANTRA_METADATA_MAX_TRACKS", 2000i64),
@@ -557,7 +557,7 @@ test "tilde expands only for the current user prefix" {
 }
 
 test "version matches package manifest" {
-    assert VERSION == "0.1.1"
+    assert VERSION == "0.2.0"
 }
 
 test "config snapshot has exact non-secret fields and no credentials" {

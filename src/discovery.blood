@@ -2608,7 +2608,7 @@ priv fn p70_test_settings() -> antra.config.Settings {
         spotify_market: "US",
         spotify_sp_dc: "",
         odesli_api_key: "",
-        musicbrainz_user_agent: "Antra/0.1.1",
+        musicbrainz_user_agent: "Antra/0.2.0",
         metadata_max_pages: 20i64,
         metadata_max_tracks: 2000i64,
         isrc_cache_max_entries: 1024i64,

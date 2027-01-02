@@ -1485,11 +1485,11 @@ test "no args and help forms print usage and exit zero" {
 test "version forms print version and exit zero" {
     provide { std.sys.Env.Test, std.sys.Stdio.Capture } {
         assert run(one_arg("version")) == 0u8
-        assert std.sys.Stdio.CaptureControl.stdout_text()? == "0.1.1\n"
+        assert std.sys.Stdio.CaptureControl.stdout_text()? == "0.2.0\n"
 
         std.sys.Stdio.CaptureControl.clear_stdout()
         assert run(one_arg("--version")) == 0u8
-        assert std.sys.Stdio.CaptureControl.stdout_text()? == "0.1.1\n"
+        assert std.sys.Stdio.CaptureControl.stdout_text()? == "0.2.0\n"
     }
 }
 
