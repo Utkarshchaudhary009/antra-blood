@@ -21,7 +21,7 @@ Checks used on every change: `blood check`, `blood lint`, `blood test`, `blood b
 | `antra serve [--port N]` | Bind `127.0.0.1` and serve HTTP. Port precedence: `--port N`, then `PORT`, then `ANTRA_API_PORT`, then `8080`. Invalid or out-of-range values fall through; a trailing `--port` without a value exits 2. Bind failure prints one stderr line and exits 1. |
 | `antra tunnel` | Read tunnel config, wait for local health, spawn cloudflared, extract and verify the public URL, write `tunnel-url.txt`, publish once to `POST {API_BASE}/api/v1/tunnel-url`, run keepalive, and request the next workflow run. Missing required env exits 2 with an actionable message. |
 | `antra search [--source apple\|spotify] [--kind song\|album\|artist] [--limit 1..100] [--format table\|json] [--json] <query>` | Query Apple iTunes or Spotify Web API (with client-credentials credentials and Apple fallback), print a table or JSON, and exit 2 on usage/validation errors or 1 on runtime/upstream errors. |
-| `antra metadata [--format table\|json] [--json] <url>` | Resolve Apple Music/iTunes or Spotify track/album/playlist metadata; exit 2 on unsupported or malformed URLs and 1 on runtime/missing-credential errors. |
+| `antra metadata [--format table\|json] [--json] <url>` | Resolve track/album/playlist metadata (Apple Music/iTunes, Spotify, Deezer, MusicBrainz, SoundCloud, YouTube tracks via oEmbed; Tidal, Qobuz, Amazon, and Odesli links require `ODESLI_API_KEY`); exit 2 on unsupported or malformed URLs and 1 on runtime/missing-credential errors. |
 | `antra download [--source apple\|qobuz_mirror\|tidal_mirror] [--format FORMAT] [-o PATH] [--json] <url>` | Resolve metadata, search configured mirrors, and relay the raw stream into a new file (exclusive create, no overwrite, rejects traversal/unresolved `-o` paths). Non-streaming, non-relayable formats, and unconfigured mirrors exit 1 before writing; `--format` defaults to `source`. |
 | `antra version`, `antra --version` | Print `0.1.0` and exit 0. |
 | `antra help`, `antra --help`, `antra -h`, no arguments | Print usage and exit 0. |
@@ -40,13 +40,14 @@ Service settings (`src/config.blood`). Secrets are shown by name only and are ne
 | `ANTRA_API_RATE_LIMIT` | `120` requests per 60-second sliding window per client |
 | `ANTRA_API_MAX_ARTWORK_BYTES` | `8388608` |
 | `ANTRA_API_REQUEST_TIMEOUT` | `60` |
-| `ANTRA_API_UPSTREAM_HOSTS` | `itunes.apple.com,api.spotify.com,accounts.spotify.com,lrclib.net,lrc.red,lyricsplus.binimum.org,lyricsplus.prjktla.my.id` (exact HTTPS host allowlist) |
+| `ANTRA_API_UPSTREAM_HOSTS` | `itunes.apple.com,api.spotify.com,accounts.spotify.com,lrclib.net,lrc.red,lyricsplus.binimum.org,lyricsplus.prjktla.my.id,api.deezer.com,musicbrainz.org,api.song.link,open.spotify.com,api-partner.spotify.com,music.apple.com,soundcloud.com,lyrics-api.boidu.dev,api.musixmatch.com,api.genius.com,www.youtube.com` (exact HTTPS host allowlist) |
 | `ANTRA_API_UPSTREAM_TIMEOUT` | `20` (positive only) |
 | `ANTRA_API_UPSTREAM_MAX_BYTES` | `8388608` (positive only) |
 | `ANTRA_API_UPSTREAM_MAX_REDIRECTS` | `3` (non-negative; `0` disables redirects) |
 | `SPOTIFY_CLIENT_ID` | empty (optional Spotify catalog search; absent values use Apple fallback) |
 | `SPOTIFY_CLIENT_SECRET` | empty (never logged or included in `/api/v1/system/config`) |
 | `SPOTIFY_MARKET` | `US` (trimmed; blank falls back to `US`) |
+| `ODESLI_API_KEY` | empty (optional Odesli/song.link API key for Amazon, Tidal, Qobuz, and `song.link`/`album.link`/`odesli.co` track metadata, Amazon discography, and availability lookups; public unauthenticated access was deprecated; never logged or included in `/api/v1/system/config`) |
 | `APPLE_MIRROR_URL` | empty (optional HTTPS Apple streaming mirror base; add its host to the upstream allowlist) |
 | `QOBUZ_MIRROR_URL` | empty (optional HTTPS Qobuz mirror base) |
 | `TIDAL_MIRROR_URL` | empty (optional HTTPS Tidal mirror base) |
@@ -59,7 +60,7 @@ Service settings (`src/config.blood`). Secrets are shown by name only and are ne
 | `OLLAMA_BASE_URL` | `http://127.0.0.1:11434/v1` |
 | `OLLAMA_MODEL` | empty (must be set explicitly when using Ollama) |
 | `OLLAMA_TIMEOUT` | `120` (positive only) |
-| `ANTRA_API_ARTWORK_HOSTS` | `mzstatic.com,scdn.co,spotifycdn.com,dzcdn.net,deezer.com,qobuz.com,tidal.com,amazon.com,media-amazon.com` |
+| `ANTRA_API_ARTWORK_HOSTS` | `mzstatic.com,scdn.co,spotifycdn.com,dzcdn.net,deezer.com,qobuz.com,tidal.com,amazon.com,media-amazon.com,i.ytimg.com` |
 | `ANTRA_JOBS_DIR` | unset (in-memory job history; keep 200, 4 workers) |
 | `ANTRA_ANALYZER_SPECTROGRAM_WIDTH` | `640` (positive only; clamped to `64..2048`) |
 | `ANTRA_ANALYZER_SPECTROGRAM_HEIGHT` | `240` (positive only; clamped to `64..1024`) |
@@ -93,7 +94,7 @@ Tunnel settings (`src/tunnel.blood`). `API_BASE` must be `https://`; tokens are 
 | `TUNNEL_PUBLISH_MAX_RETRIES` | `3` (bounds `1..10`) |
 | `TUNNEL_REQUEST_TIMEOUT_S` | `30` (bounds `1..300`) |
 
-Credential variables are read only when their feature runs and have no committed value: `SPOTIFY_CLIENT_ID`, `SPOTIFY_CLIENT_SECRET`, `ANTRA_MIRROR_API_KEY`, `ANTRA_API_KEY`, `OPENCODE_SERVER_PASSWORD`, `OLLAMA_API_KEY`, `TUNNEL_UPDATE_TOKEN`, `GH_TOKEN`, `GITHUB_TOKEN`.
+Credential variables are read only when their feature runs and have no committed value: `SPOTIFY_CLIENT_ID`, `SPOTIFY_CLIENT_SECRET`, `ODESLI_API_KEY`, `ANTRA_MIRROR_API_KEY`, `ANTRA_API_KEY`, `OPENCODE_SERVER_PASSWORD`, `OLLAMA_API_KEY`, `TUNNEL_UPDATE_TOKEN`, `GH_TOKEN`, `GITHUB_TOKEN`.
 
 Optional live network smoke check (skipped unless explicitly enabled):
 
@@ -137,13 +138,13 @@ ANTRA_LIVE_SMOKE=1 blood test -k "opt-in live Apple"
 | POST | `/api/v1/files/tag` | 200/400/403/502/503 | Validates body, checks `allow_writes` (403 when disabled), and writes embedded tags (FLAC/ID3v2.4/MP4) and optional lyric sidecars within `ANTRA_LIBRARY_ROOT`. |
 | GET | `/api/v1/search` | 200/400/502 | Validates required `q`, `kind` (`song`/`album`/`artist`), `source` (`apple`/`spotify`), and `limit` (1–100, default 25); queries Apple iTunes, or Spotify Web API with env-gated client-credentials OAuth when configured, sorts by `match_score`, and reports `source`; missing credentials and upstream 401/403/429 fall back to Apple (`source: "apple"`). Other upstream HTTP/JSON failures return 502 `upstream_error`. |
 | GET | `/api/v1/artists/search` | 200/400/502 | Validates required `q` and `source` (`apple`/`spotify`, default `spotify`); queries Spotify or Apple iTunes artists (limit 8), sorts by `match_score`, and reports `source` with the same OAuth caching, Apple fallback, and 502 mapping. |
-| GET | `/api/v1/discography` | 200/400/502 | Fetches artist discography grouped by release type with paging (Apple, Amazon, Spotify with `sp_dc` fallback). |
+| GET | `/api/v1/discography` | 200/400/502/503 | Fetches artist discography grouped by release type with paging (Apple, Spotify with `sp_dc` fallback, and Amazon via Odesli when `ODESLI_API_KEY` is configured; returns 503 `feature_unavailable` if absent). |
 | GET | `/api/v1/discovery` | 200/400/502 | Returns storefront discovery charts and home feed (Apple, optional Spotify). |
 | GET | `/api/v1/discovery/genres` | 200/400/502 | Lists discovery genre facets. |
-| GET | `/api/v1/track/metadata` | 200/400/502/503 | Resolves `url` for Apple Music/iTunes, Spotify, Amazon, Tidal, Qobuz, Deezer, and YouTube hosts. Unsupported hosts return 400; missing credentials or unported edge cases return 503 `feature_unavailable`; upstream failures return 502 `upstream_error`. |
+| GET | `/api/v1/track/metadata` | 200/400/502/503 | Resolves `url` for Apple Music/iTunes, Spotify, Deezer, MusicBrainz, SoundCloud, and YouTube track hosts without Odesli; Amazon, Tidal, Qobuz, and Odesli links require `ODESLI_API_KEY` because Odesli deprecated public unauthenticated access. Unsupported hosts return 400; missing credentials or album/playlist expansion on oEmbed/Odesli return 503 `feature_unavailable`; upstream failures return 502 `upstream_error`. |
 | GET | `/api/v1/artwork` | 200/400/502 | Allowlisted HTTPS artwork proxy with Apple thumbnail size rewrite, image content-type check, bounded bytes, timeout, and 24-hour cache. |
 | GET | `/api/v1/track/download` | 200/206/400/502/503 | Resolves metadata, searches configured mirror adapters (`apple`, `qobuz_mirror`, `tidal_mirror`), and with `stream=true` relays Range-capable raw bytes from an allowlisted HTTPS mirror with sanitized filename and safe forwarded headers. Non-streaming, non-relayable formats, and unconfigured mirrors return 503; mirror/upstream failures return 502. |
-| GET | `/api/v1/availability` | 200/400/502 | Checks regional album availability (markets, label, UPC, confirmed track counts). |
+| GET | `/api/v1/availability` | 200/400/502/503 | Checks regional album availability (markets, label, UPC, confirmed track counts). Amazon, Tidal, Qobuz, YouTube, and Odesli links require `ODESLI_API_KEY` (503 `feature_unavailable` if absent). |
 
 Unregistered paths return 404 `not_found`; wrong methods on registered paths return 405 `method_not_allowed` with `Allow` and `details: null`. `/docs` and `/openapi.json` are not served (404) and are not advertised by `/`.
 

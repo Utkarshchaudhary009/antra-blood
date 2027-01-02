@@ -2179,6 +2179,7 @@ priv fn test_settings() -> antra.config.Settings {
         spotify_client_secret: "",
         spotify_market: "US",
         spotify_sp_dc: "",
+        odesli_api_key: "",
         musicbrainz_user_agent: "Antra/0.1.0 (+https://github.com/Utkarshchaudhary009/antra-blood)",
         metadata_max_pages: 20i64,
         metadata_max_tracks: 2000i64,
@@ -2724,11 +2725,12 @@ pub const ITUNES_LOOKUP_URL: str = "https://itunes.apple.com/lookup"
 pub const SPOTIFY_API_BASE_URL: str = "https://api.spotify.com/v1"
 pub const DEEZER_API_BASE_URL: str = "https://api.deezer.com"
 pub const MUSICBRAINZ_API_BASE_URL: str = "https://musicbrainz.org/ws/2"
-pub const ODESLI_API_BASE_URL: str = "https://api.song.link/v1-alpha.1/links"
+priv const ODESLI_API_BASE_URL: str = "https://api.song.link/v1-alpha.1/links"
 pub const SPOTIFY_WEB_TOKEN_URL: str = "https://open.spotify.com/get_access_token?reason=transport&productType=web_player"
 pub const SPOTIFY_PARTNER_GRAPHQL_URL: str = "https://api-partner.spotify.com/pathfinder/v1/query"
 pub const SPOTIFY_OEMBED_URL: str = "https://open.spotify.com/oembed"
 pub const SOUNDCLOUD_OEMBED_URL: str = "https://soundcloud.com/oembed"
+pub const YOUTUBE_OEMBED_URL: str = "https://www.youtube.com/oembed"
 pub const APPLE_MUSIC_WEB_BASE: str = "https://music.apple.com"
 priv const MAX_SPOTIFY_METADATA_PAGES: u64 = 20u64
 priv const MAX_METADATA_PAGES_CAP: u64 = 100u64
@@ -4636,20 +4638,9 @@ priv fn musicbrainz_ua(settings: antra.config.Settings) -> str {
     sanitize_header_value(settings.musicbrainz_user_agent, DEFAULT_MUSICBRAINZ_UA)
 }
 
-priv fn metadata_get_json_with_ua(
-    url: str,
-    user_agent: str,
-) -> std.json.Value needs { antra.upstream.UpstreamHttp } fails { antra.errors.AppError } {
-    let req: antra.upstream.UpstreamRequest = antra.upstream.UpstreamRequest.get(url)
-    if user_agent.len() > 0u64 {
-        req = req.with_header("User-Agent", user_agent)
-    }
-    req = req.with_header("Accept", "application/json")
-    let response: antra.upstream.UpstreamResponse = antra.upstream.UpstreamHttp.send(req)?
-    if response.status < 200u16 || response.status >= 300u16 {
-        fail antra.errors.upstream_error(
-            "upstream metadata request failed with HTTP ${response.status}")
-    }
+priv fn parse_metadata_json_response(
+    response: antra.upstream.UpstreamResponse,
+) -> std.json.Value fails { antra.errors.AppError } {
     let text: str = response.text()?
     if text.trim().len() == 0u64 {
         fail antra.errors.upstream_error("upstream metadata response was empty")
@@ -4664,6 +4655,23 @@ priv fn metadata_get_json_with_ua(
         fail antra.errors.upstream_error("upstream metadata response must be a JSON object")
     }
     parsed
+}
+
+priv fn metadata_get_json_with_ua(
+    url: str,
+    user_agent: str,
+) -> std.json.Value needs { antra.upstream.UpstreamHttp } fails { antra.errors.AppError } {
+    let req: antra.upstream.UpstreamRequest = antra.upstream.UpstreamRequest.get(url)
+    if user_agent.len() > 0u64 {
+        req = req.with_header("User-Agent", user_agent)
+    }
+    req = req.with_header("Accept", "application/json")
+    let response: antra.upstream.UpstreamResponse = antra.upstream.UpstreamHttp.send(req)?
+    if response.status < 200u16 || response.status >= 300u16 {
+        fail antra.errors.upstream_error(
+            "upstream metadata request failed with HTTP ${response.status}")
+    }
+    parse_metadata_json_response(response)?
 }
 
 pub fn metadata_get_json(
@@ -6537,6 +6545,69 @@ priv struct OdesliRequest {
     source_label: str
     expected_kind: str
     expected_id: str
+    api_key: str
+}
+
+priv fn odesli_error_code(response: antra.upstream.UpstreamResponse) -> str {
+    let text: str = try {
+        response.text()?
+    } catch {
+        antra.errors.AppError { .. } => return "",
+    }
+    let parsed: std.json.Value = try {
+        std.json.Value.parse(text)?
+    } catch {
+        std.json.Bad { .. } => return "",
+    }
+    if !parsed.is_object() {
+        return ""
+    }
+    (json_string(parsed, "code") ?? "").trim().clone()
+}
+
+priv fn odesli_get_json(
+    url: str,
+    purpose: str,
+) -> std.json.Value needs { antra.upstream.UpstreamHttp } fails { antra.errors.AppError } {
+    let req: antra.upstream.UpstreamRequest =
+        antra.upstream.UpstreamRequest.get(url).with_header("Accept", "application/json")
+    let response: antra.upstream.UpstreamResponse = antra.upstream.UpstreamHttp.send(req)?
+    if response.status == 401u16 {
+        let code: str = odesli_error_code(response)
+        if code == "PUBLIC_API_ACCESS_DEPRECATED" {
+            fail antra.errors.feature_unavailable(
+                "Odesli public API access is deprecated; configure a valid ODESLI_API_KEY to resolve ${purpose}")
+        }
+        fail antra.errors.upstream_error(
+            "Odesli API rejected ODESLI_API_KEY (HTTP 401)")
+    }
+    if response.status < 200u16 || response.status >= 300u16 {
+        fail antra.errors.upstream_error(
+            "upstream metadata request failed with HTTP ${response.status}")
+    }
+    parse_metadata_json_response(response)?
+}
+
+priv fn odesli_fetch_links(
+    canonical_url: str,
+    purpose: str,
+    raw_api_key: str,
+) -> std.json.Value needs { antra.upstream.UpstreamHttp } fails { antra.errors.AppError } {
+    let api_key: str = raw_api_key.trim().clone()
+    if api_key.len() == 0u64 {
+        fail antra.errors.feature_unavailable(
+            "Odesli public API access is deprecated; set ODESLI_API_KEY to resolve ${purpose}")
+    }
+    let api_url: str = "${ODESLI_API_BASE_URL}?url=${url_encode_value(canonical_url)}&key=${url_encode_value(api_key)}"
+    odesli_get_json(api_url, purpose)?
+}
+
+pub fn odesli_get_links(
+    canonical_url: str,
+    purpose: str,
+    settings: antra.config.Settings,
+) -> std.json.Value needs { antra.upstream.UpstreamHttp } fails { antra.errors.AppError } {
+    odesli_fetch_links(canonical_url, purpose, settings.odesli_api_key)?
 }
 
 priv fn resolve_odesli_metadata(
@@ -6551,8 +6622,11 @@ priv fn resolve_odesli_metadata(
         fail antra.errors.feature_unavailable(
             "album and playlist expansion are not supported via Odesli link lookup")
     }
-    let api_url: str = "${ODESLI_API_BASE_URL}?url=${url_encode_value(canonical_url)}"
-    let parsed: std.json.Value = metadata_get_json(api_url)?
+    let parsed: std.json.Value = odesli_fetch_links(
+        canonical_url,
+        "${source_label} metadata",
+        req.api_key,
+    )?
     let best_title: str = ""
     let best_artist: str = ""
     let best_thumb: Option<str> = .None
@@ -6573,9 +6647,6 @@ priv fn resolve_odesli_metadata(
                     let ent: std.json.Value = values[i].clone()
                     let ent_type: str = std.text.ascii_lower_str((json_string(ent, "type") ?? "").trim())
                     if expected_kind == "track" && ent_type.len() > 0u64 && ent_type != "song" {
-                        continue
-                    }
-                    if expected_kind == "album" && ent_type.len() > 0u64 && ent_type != "album" {
                         continue
                     }
                     let title: str = (json_string(ent, "title") ?? "").trim().clone()
@@ -6652,19 +6723,9 @@ priv fn resolve_odesli_metadata(
     }
 }
 
-priv fn resolve_soundcloud_metadata(
-    raw_url: str,
-    canonical_url: str,
-) -> MetadataResponse needs { antra.upstream.UpstreamHttp } fails { antra.errors.AppError } {
-    let api_url: str = "${SOUNDCLOUD_OEMBED_URL}?format=json&url=${url_encode_value(canonical_url)}"
-    let parsed: std.json.Value = metadata_get_json(api_url)?
-    let raw_title: str = (json_string(parsed, "title") ?? "").trim().clone()
-    if raw_title.len() == 0u64 {
-        fail antra.errors.upstream_error("upstream SoundCloud response contained no title")
-    }
-    let author: str = (json_string(parsed, "author_name") ?? "").trim().clone()
+priv fn split_oembed_artist_title(raw_title: str, fallback_artist: str) -> (str, str) {
     let title: str = raw_title.clone()
-    let artist_text: str = author.clone()
+    let artist_text: str = fallback_artist.clone()
     let dash: u64 = raw_title.find(" - ") ?? raw_title.len()
     if dash < raw_title.len() && dash > 0u64 && dash + 3u64 < raw_title.len() {
         let left: str = raw_title[0..dash].trim().clone()
@@ -6674,6 +6735,27 @@ priv fn resolve_soundcloud_metadata(
             title = right
         }
     }
+    (artist_text, title)
+}
+
+priv struct OembedRequest {
+    raw_url: str
+    api_url: str
+    source_label: str
+    provider_name: str
+    include_owner: bool
+}
+
+priv fn resolve_oembed_metadata(
+    req: OembedRequest,
+) -> MetadataResponse needs { antra.upstream.UpstreamHttp } fails { antra.errors.AppError } {
+    let parsed: std.json.Value = metadata_get_json(req.api_url)?
+    let raw_title: str = (json_string(parsed, "title") ?? "").trim().clone()
+    if raw_title.len() == 0u64 {
+        fail antra.errors.upstream_error("upstream ${req.provider_name} response contained no title")
+    }
+    let author: str = (json_string(parsed, "author_name") ?? "").trim().clone()
+    let (artist_text, title) = split_oembed_artist_title(raw_title, author)
     let artists: Vec<str> = if artist_text.len() > 0u64 {
         split_apple_artists(artist_text)
     } else {
@@ -6698,7 +6780,7 @@ priv fn resolve_soundcloud_metadata(
         composer: .None,
         spotify_url: .None,
         artwork_url: cover.clone(),
-        source: "soundcloud",
+        source: req.source_label.clone(),
         total_tracks: .None,
         total_discs: .None,
         album_artist: .None,
@@ -6708,13 +6790,46 @@ priv fn resolve_soundcloud_metadata(
         lyrics_synced: .None,
     })
     MetadataResponse {
-        url: raw_url.clone(),
+        url: req.raw_url.clone(),
         track_count: 1i64,
         playlist_name: .None,
-        playlist_owner: if author.len() > 0u64 { .Some(author) } else { .None },
+        playlist_owner: if req.include_owner && author.len() > 0u64 { .Some(author) } else { .None },
         cover_art_url: cover,
         tracks,
     }
+}
+
+priv fn resolve_youtube_metadata(
+    raw_url: str,
+    kind: str,
+    canonical_url: str,
+) -> MetadataResponse needs { antra.upstream.UpstreamHttp } fails { antra.errors.AppError } {
+    if kind == "playlist" || kind == "album" {
+        fail antra.errors.feature_unavailable(
+            "album and playlist expansion are not supported via YouTube oEmbed lookup")
+    }
+    let api_url: str = "${YOUTUBE_OEMBED_URL}?format=json&url=${url_encode_value(canonical_url)}"
+    resolve_oembed_metadata(OembedRequest {
+        raw_url: raw_url.clone(),
+        api_url,
+        source_label: "youtube_music",
+        provider_name: "YouTube",
+        include_owner: false,
+    })?
+}
+
+priv fn resolve_soundcloud_metadata(
+    raw_url: str,
+    canonical_url: str,
+) -> MetadataResponse needs { antra.upstream.UpstreamHttp } fails { antra.errors.AppError } {
+    let api_url: str = "${SOUNDCLOUD_OEMBED_URL}?format=json&url=${url_encode_value(canonical_url)}"
+    resolve_oembed_metadata(OembedRequest {
+        raw_url: raw_url.clone(),
+        api_url,
+        source_label: "soundcloud",
+        provider_name: "SoundCloud",
+        include_owner: true,
+    })?
 }
 
 priv fn isrc_lookup_key(track: MetadataTrack) -> str {
@@ -7104,6 +7219,7 @@ pub fn resolve_metadata(
                 source_label: "amazon",
                 expected_kind: kind,
                 expected_id: id,
+                api_key: settings.odesli_api_key.clone(),
             })?
         },
         .TidalItem { kind, id, canonical_url } => {
@@ -7113,6 +7229,7 @@ pub fn resolve_metadata(
                 source_label: "tidal",
                 expected_kind: kind,
                 expected_id: id,
+                api_key: settings.odesli_api_key.clone(),
             })?
         },
         .QobuzItem { kind, id, canonical_url } => {
@@ -7122,19 +7239,14 @@ pub fn resolve_metadata(
                 source_label: "qobuz",
                 expected_kind: kind,
                 expected_id: id,
+                api_key: settings.odesli_api_key.clone(),
             })?
         },
         .DeezerTrack { id } => resolve_deezer_track_metadata(raw_url, id)?,
         .DeezerAlbum { id } => resolve_deezer_album_metadata(raw_url, id, max_pages, max_tracks)?,
         .DeezerPlaylist { id } => resolve_deezer_playlist_metadata(raw_url, id, max_pages, max_tracks)?,
-        .YouTubeMusicItem { kind, id, canonical_url } => {
-            resolve_odesli_metadata(OdesliRequest {
-                raw_url: raw_url.clone(),
-                canonical_url,
-                source_label: "youtube_music",
-                expected_kind: kind,
-                expected_id: id,
-            })?
+        .YouTubeMusicItem { kind, id: _, canonical_url } => {
+            resolve_youtube_metadata(raw_url, kind, canonical_url)?
         },
         .SoundCloudItem { canonical_url } => resolve_soundcloud_metadata(raw_url, canonical_url)?,
         .OdesliLink { canonical_url } => resolve_odesli_metadata(OdesliRequest {
@@ -7143,6 +7255,7 @@ pub fn resolve_metadata(
             source_label: "odesli",
             expected_kind: "",
             expected_id: "",
+            api_key: settings.odesli_api_key.clone(),
         })?,
         .MusicBrainzRecording { mbid } => resolve_musicbrainz_recording(raw_url, mbid, settings)?,
         .MusicBrainzRelease { mbid } => resolve_musicbrainz_release(raw_url, mbid, settings, max_tracks)?,
@@ -7581,25 +7694,41 @@ test "p68c deezer musicbrainz odesli and soundcloud resolve metadata safely" {
         assert mbr.tracks[0u64].genres[0u64] == "Progressive Rock"
         assert upstream_header_value(antra.upstream.UpstreamStubCtrl.call_at(2u64), "User-Agent").starts_with("Antra/")
 
-        // Amazon / Tidal / Qobuz / YouTube Music / Odesli route exclusively via api.song.link
+        // Amazon / Tidal / Qobuz / Odesli route via api.song.link when ODESLI_API_KEY is configured
+        let odesli_settings: antra.config.Settings = test_settings()
+        odesli_settings.odesli_api_key = "TEST_ODESLI_KEY"
         let odesli_body: str = "{\"linksByPlatform\":{\"spotify\":{\"url\":\"https://open.spotify.com/track/4uLU6hMCjMI75M1A2tKUQC\"}},\"entitiesByUniqueId\":{\"DEEZER_SONG::1\":{\"apiProvider\":\"deezer\",\"title\":\"Starlight\",\"artistName\":\"Muse\",\"thumbnailUrl\":\"https://dzcdn.net/cover.jpg\"}}}"
         stub_json_response(200u16, odesli_body)
-        let amz: MetadataResponse = resolve_metadata("https://music.amazon.com/tracks/B08TRK1111", settings, cache, 0u64)?
+        let amz: MetadataResponse = resolve_metadata("https://music.amazon.com/tracks/B08TRK1111", odesli_settings, cache, 0u64)?
         assert amz.tracks[0u64].source == "amazon"
         assert amz.tracks[0u64].title == "Starlight"
         assert antra.upstream.UpstreamStubCtrl.call_at(3u64).url.starts_with("https://api.song.link/v1-alpha.1/links?url=")
+        assert antra.upstream.UpstreamStubCtrl.call_at(3u64).url.contains("&key=TEST_ODESLI_KEY")
 
         stub_json_response(200u16, odesli_body)
-        let td: MetadataResponse = resolve_metadata("https://tidal.com/browse/track/12345678", settings, cache, 0u64)?
+        let td: MetadataResponse = resolve_metadata("https://tidal.com/browse/track/12345678", odesli_settings, cache, 0u64)?
         assert td.tracks[0u64].source == "tidal"
 
         stub_json_response(200u16, odesli_body)
-        let qb: MetadataResponse = resolve_metadata("https://open.qobuz.com/track/99887766", settings, cache, 0u64)?
+        let qb: MetadataResponse = resolve_metadata("https://open.qobuz.com/track/99887766", odesli_settings, cache, 0u64)?
         assert qb.tracks[0u64].source == "qobuz"
 
-        stub_json_response(200u16, odesli_body)
+        // YouTube Music / YouTube tracks resolve via public YouTube oEmbed without ODESLI_API_KEY
+        stub_json_response(200u16, "{\"title\":\"Rick Astley - Never Gonna Give You Up (Official Video)\",\"author_name\":\"Rick Astley\",\"thumbnail_url\":\"https://i.ytimg.com/vi/dQw4w9WgXcQ/hqdefault.jpg\"}")
         let yt: MetadataResponse = resolve_metadata("https://music.youtube.com/watch?v=dQw4w9WgXcQ", settings, cache, 0u64)?
         assert yt.tracks[0u64].source == "youtube_music"
+        assert yt.tracks[0u64].artist_string == "Rick Astley"
+        assert yt.tracks[0u64].title == "Never Gonna Give You Up (Official Video)"
+        assert yt.tracks[0u64].artwork_url == .Some("https://i.ytimg.com/vi/dQw4w9WgXcQ/hqdefault.jpg")
+        assert yt.playlist_owner is .None
+        assert antra.upstream.UpstreamStubCtrl.call_at(6u64).url.starts_with("https://www.youtube.com/oembed?format=json&url=")
+
+        stub_json_response(200u16, "{\"title\":\"The Weeknd - Blinding Lights\",\"author_name\":\"TheWeekndVEVO\",\"thumbnail_url\":\"https://i.ytimg.com/vi/4NRXx6U8ABQ/hqdefault.jpg\"}")
+        let yt_www: MetadataResponse = resolve_metadata("https://www.youtube.com/watch?v=4NRXx6U8ABQ", settings, cache, 0u64)?
+        assert yt_www.tracks[0u64].source == "youtube_music"
+        assert yt_www.tracks[0u64].artist_string == "The Weeknd"
+        assert yt_www.tracks[0u64].title == "Blinding Lights"
+        assert antra.upstream.UpstreamStubCtrl.call_at(7u64).url.starts_with("https://www.youtube.com/oembed?format=json&url=")
 
         // SoundCloud oEmbed splits Artist - Title
         stub_json_response(200u16, "{\"title\":\"Daft Punk - One More Time\",\"author_name\":\"Daft Punk Official\",\"thumbnail_url\":\"https://i1.sndcdn.com/art.jpg\"}")
@@ -7787,10 +7916,72 @@ test "p68c odesli rejects album and playlist expansion and prefers matching song
         }
 
         // Track URL skips album entity and prefers exact matching track id over higher-priority provider.
+        let odesli_settings: antra.config.Settings = test_settings()
+        odesli_settings.odesli_api_key = "TEST_ODESLI_KEY"
         stub_json_response(200u16, "{\"entitiesByUniqueId\":{\"SPOTIFY_ALBUM::1\":{\"type\":\"album\",\"apiProvider\":\"spotify\",\"id\":\"wrong\",\"title\":\"Wrong Album\",\"artistName\":\"A\"},\"SPOTIFY_SONG::2\":{\"type\":\"song\",\"apiProvider\":\"spotify\",\"id\":\"other\",\"title\":\"Other Song\",\"artistName\":\"A\"},\"DEEZER_SONG::3\":{\"type\":\"song\",\"apiProvider\":\"deezer\",\"id\":\"B08TRK1111\",\"title\":\"Exact Song\",\"artistName\":\"B\"}}}")
-        let trk: MetadataResponse = resolve_metadata("https://music.amazon.com/tracks/B08TRK1111", settings, cache, 0u64)?
+        let trk: MetadataResponse = resolve_metadata("https://music.amazon.com/tracks/B08TRK1111", odesli_settings, cache, 0u64)?
         assert trk.tracks[0u64].title == "Exact Song"
         assert trk.tracks[0u64].artist_string == "B"
+    }
+}
+
+priv fn assert_metadata_err(
+    url: str,
+    settings: antra.config.Settings,
+    cache: SpotifyTokenCache,
+    expected_status: u16,
+    expected_code: str,
+    expected_substring: str,
+    forbidden_substring: str,
+) needs { antra.upstream.UpstreamHttp } {
+    let res: Result<MetadataResponse, antra.errors.AppError> = try {
+        .Ok(resolve_metadata(url, settings, cache, 0u64)?)
+    } catch {
+        err => .Err(err),
+    }
+    match res {
+        .Ok(_) => assert false,
+        .Err(err) => {
+            assert err.status == expected_status
+            assert err.code == expected_code
+            if expected_substring.len() > 0u64 {
+                assert err.message.contains(expected_substring)
+            }
+            if forbidden_substring.len() > 0u64 {
+                assert !err.message.contains(forbidden_substring)
+            }
+        },
+    }
+}
+
+test "odesli missing key and 401 return truthful errors without leaking key" {
+    provide { antra.upstream.StubUpstreamHttp } {
+        let settings: antra.config.Settings = test_settings()
+        let cache: SpotifyTokenCache = new_spotify_token_cache()
+        defer release_spotify_token_cache(move cache)
+
+        let urls: [str; 4] = [
+            "https://tidal.com/browse/track/12345",
+            "https://open.qobuz.com/track/12345",
+            "https://music.amazon.com/tracks/B001",
+            "https://song.link/s/4uLU6hMCjMI75M1A2tKUQC",
+        ]
+        for url in urls {
+            assert_metadata_err(url, settings, cache, 503u16, "feature_unavailable", "ODESLI_API_KEY", "")
+        }
+        assert_metadata_err("https://music.youtube.com/browse/MPREb_abc123", settings, cache, 503u16, "feature_unavailable", "", "")
+        assert antra.upstream.UpstreamStubCtrl.call_count() == 0u64
+
+        // Configured ODESLI_API_KEY receiving HTTP 401 PUBLIC_API_ACCESS_DEPRECATED maps to 503 without leaking key.
+        let secret: str = "ODESLI_SECRET_401_CHECK"
+        let keyed: antra.config.Settings = test_settings()
+        keyed.odesli_api_key = secret.clone()
+        stub_json_response(401u16, "{\"statusCode\":401,\"code\":\"PUBLIC_API_ACCESS_DEPRECATED\"}")
+        assert_metadata_err("https://tidal.com/browse/track/12345", keyed, cache, 503u16, "feature_unavailable", "ODESLI_API_KEY", secret)
+
+        // Configured ODESLI_API_KEY receiving HTTP 401 INVALID_ACCESS_KEY maps to 502 without leaking key.
+        stub_json_response(401u16, "{\"statusCode\":401,\"code\":\"INVALID_ACCESS_KEY\"}")
+        assert_metadata_err("https://open.qobuz.com/track/12345", keyed, cache, 502u16, "upstream_error", "ODESLI_API_KEY", secret)
     }
 }
 
