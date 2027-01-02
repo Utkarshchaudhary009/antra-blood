@@ -1035,27 +1035,6 @@ priv fn joined_submit(outcome: Option<std.Result<Job, str>>) -> Job {
     }
 }
 
-priv fn state_value(value: std.sync.Shared<std.sync.Mutex<u64>>) -> u64 {
-    std.sync.Shared.with_mutex<u64, u64>(
-        value,
-        |mut v: u64| -> u64 { v },
-    )
-}
-
-priv fn state_set(value: std.sync.Shared<std.sync.Mutex<u64>>, next: u64) {
-    let _: () = std.sync.Shared.with_mutex<u64, ()>(
-        value,
-        |mut v: u64| -> () { v = next },
-    )
-}
-
-priv fn wait_state(value: std.sync.Shared<std.sync.Mutex<u64>>, expected: u64) {
-    loop {
-        if state_value(value) == expected { return }
-        std.tasks.fiber_yield()
-    }
-}
-
 priv fn worker_enter(
     active: std.sync.Shared<std.sync.Mutex<u64>>,
     peak: std.sync.Shared<std.sync.Mutex<u64>>,
@@ -1393,27 +1372,26 @@ test "job manager rejects saturation and nested submission without deadlock" {
 test "job manager rejects queued work at capacity then admits after completion" {
     provide { std.tasks.Tasks = std.tasks.PoolTasks, std.sys.Clock.Fixed, std.sys.MemFs } {
         let manager = new_manager(1u64, 2u64)
-        let entered: std.sync.Shared<std.sync.Mutex<u64>> =
-            std.sync.Shared.new_mutex<u64>(0u64)
-        let release: std.sync.Shared<std.sync.Mutex<u64>> =
-            std.sync.Shared.new_mutex<u64>(0u64)
+        let entered: std.sync.Semaphore = std.sync.Semaphore.new(0u64)
+        let release: std.sync.Semaphore = std.sync.Semaphore.new(0u64)
         let first: Job = scope {
             let t1 = fork {
                 submit(manager, "first", || -> std.Result<std.json.Value, str> {
-                    state_set(entered, 1u64)
-                    wait_state(release, 1u64)
+                    std.sync.Semaphore.release(entered, 1u64)
+                    std.sync.Semaphore.acquire(release, 1u64)
                     Result.Ok { value: std.json.Value.from_i64(1i64) }
                 })
             }
+            std.sync.Semaphore.acquire(entered, 1u64)
             let t2 = fork {
                 submit(manager, "second", || -> std.Result<std.json.Value, str> {
                     Result.Ok { value: std.json.Value.from_i64(2i64) }
                 })
             }
-            wait_state(entered, 1u64)
+            let pause: std.sync.WaitFlag = std.sync.WaitFlag.new()
             loop {
                 if list_jobs(manager).len() == 2u64 { break }
-                std.tasks.fiber_yield()
+                let _: bool = std.sync.WaitFlag.wait_timeout(pause, 1000000u64)
             }
             let third: std.Result<Job, str> = submit(
                 manager,
@@ -1423,7 +1401,7 @@ test "job manager rejects queued work at capacity then admits after completion" 
                 },
             )
             assert third.is_err()
-            state_set(release, 1u64)
+            std.sync.Semaphore.release(release, 1u64)
             let one: Job = joined_submit(std.tasks.Task.join(move t1).ok())
             let two: Job = joined_submit(std.tasks.Task.join(move t2).ok())
             assert one.status == .Succeeded
@@ -1435,8 +1413,6 @@ test "job manager rejects queued work at capacity then admits after completion" 
         assert stored.len() == 2u64
         assert stored[0].name == "first"
         assert stored[1].name == "second"
-        std.sync.Shared.release_mutex(move release)
-        std.sync.Shared.release_mutex(move entered)
         release_manager(move manager)
     }
 }
