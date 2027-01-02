@@ -17,9 +17,16 @@ Thank you for contributing. Keep changes focused, minimal, and verified locally.
 Install the pinned Blood toolchain (`0.0.30`, matching CI and `package.lock`):
 
 ```sh
-curl -fsSLO https://raw.githubusercontent.com/anomalyco/blood/v0.0.30/tools/install/install.sh
-sh install.sh --version 0.0.30
-export PATH="$HOME/.blood/bin:$PATH"
+(
+  tmp="$(mktemp)" &&
+  trap 'rm -f "$tmp"' EXIT &&
+  curl -fsSL --retry 3 --max-time 120 \
+    https://raw.githubusercontent.com/anomalyco/blood/v0.0.30/tools/install/install.sh \
+    -o "$tmp" &&
+  printf '%s  %s\n' "aa370ee4ec5204e7c76273840e27af55ca55a72f8171f29de323aae0ad6a2a6e" "$tmp" |
+    { if command -v sha256sum >/dev/null 2>&1; then sha256sum -c -; else shasum -a 256 -c -; fi; } &&
+  sh "$tmp" --version 0.0.30
+) && export PATH="$HOME/.blood/bin:$PATH"
 ```
 
 Run the full gate before pushing:
