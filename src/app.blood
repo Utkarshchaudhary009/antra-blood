@@ -2817,7 +2817,7 @@ test "root route returns exact service discovery JSON and stays unrated" {
         assert first.header("Content-Type") == .Some("application/json")
         assert first.header(REQUEST_ID_HEADER) == .Some("root-1")
         let expected: str = "{\"name\":\"Antra API\",\"version\":\"0.1.0\",\"health\":\"/health\"}"
-        assert response_text(first.clone()) == expected
+        assert response_text(first) == expected
 
         let second: http.Response = app_call(.Get, "/", "X-Request-ID: root-2\r\n")
         assert second.status == 200u16
