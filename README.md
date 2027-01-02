@@ -184,6 +184,14 @@ Unported behavior returns truthful `503 feature_unavailable` instead of guessing
 - **tunnel**: `antra tunnel` and `.github/workflows/afterlife-tunnel.yml` replace the workflow logic; a live GitHub `workflow_dispatch` dry run remains an operational check.
 - **TLS backend**: pinned to Blood `0.0.30` using the explicit pure-Blood `tls.Unaudited` layer (no FFI), matching the TLS implementation previously wired implicitly in Blood `0.0.22`. Migrating to `tls.awslc` (`allow_ffi: true`) has not been done yet.
 
+## Releases
+
+`.github/workflows/release.yml` automatically builds, verifies (`blood check`, `blood lint`, `blood test --timeout 120`, release build + `antra version` check), tags, and publishes a stable GitHub Release (`linux-x86_64` binary, `.tar.gz` archive, and `SHA256SUMS.txt`) whenever code changes are pushed or merged to `main`.
+
+- If `package.blood` already has an untagged `X.Y.Z` version (e.g., a release-prep PR), that exact version is released without pushing a bump commit.
+- Otherwise, when `v<version>` already exists on an earlier commit, the workflow computes the next semver version from commits since the latest `v*` tag (`feat!:` / `BREAKING CHANGE:` → major, `feat:` → minor, everything else → patch), updates version references across the repo, and atomically pushes `chore(release): vX.Y.Z [skip ci]` and the annotated tag to `main`.
+- You can also run the workflow manually via `workflow_dispatch` with an optional `bump` input (`auto`, `patch`, `minor`, `major`).
+
 ## Project docs
 
 - Contributing: [`CONTRIBUTING.md`](CONTRIBUTING.md)

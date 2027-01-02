@@ -1,0 +1,449 @@
+# release — automatically build, verify, tag, and publish a stable GitHub
+# Release for the `antra` CLI whenever code is merged or pushed to `main`.
+#
+# Versioning:
+# - If `package.blood` already has an untagged `X.Y.Z` version (for example,
+#   a `chore(release): prepare vX.Y.Z` PR), that exact version is released
+#   without pushing a bump commit.
+# - Otherwise, if `v<package.blood version>` already exists on an earlier
+#   commit, the next stable semver version is computed from commits since the
+#   latest `v*` tag (`feat!:` / `BREAKING CHANGE:` -> major, `feat:` -> minor,
+#   anything else -> patch), version references are updated across the repo,
+#   and the bump commit + annotated tag are pushed atomically to `main` after
+#   all checks, tests, and the release build pass.
+# - If `HEAD` is already tagged with `v<package.blood version>` and its GitHub
+#   Release exists (e.g., a queued run whose commit was included in the prior
+#   release), the workflow exits cleanly without publishing a duplicate.
+# - Note: auto-bump pushes directly to `main` using `GITHUB_TOKEN`
+#   (`contents: write`, which does not recursively trigger workflows). If
+#   branch protection or rulesets are enabled on `main` later, either exempt
+#   this workflow or bump `package.blood` in PRs.
+name: release
+
+on:
+  push:
+    branches: [main]
+    paths-ignore:
+      - '**.md'
+      - 'LICENSE'
+      - '.gitignore'
+      - '.github/ISSUE_TEMPLATE/**'
+      - '.github/PULL_REQUEST_TEMPLATE.md'
+      - '.github/dependabot.yml'
+      - '.github/workflows/**'
+  workflow_dispatch:
+    inputs:
+      bump:
+        description: "Version bump mode (auto inspects commits since last v* tag; ignored if package.blood version is already untagged)"
+        required: false
+        default: "auto"
+        type: choice
+        options:
+          - auto
+          - patch
+          - minor
+          - major
+
+permissions:
+  contents: write
+
+concurrency:
+  group: release
+  cancel-in-progress: false
+
+jobs:
+  release:
+    runs-on: ubuntu-latest
+    env:
+      BLOOD_VERSION: "0.0.30"
+      BLOOD_INSTALL_SHA256: "aa370ee4ec5204e7c76273840e27af55ca55a72f8171f29de323aae0ad6a2a6e"
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          ref: main
+          fetch-depth: 0
+
+      - name: Determine release version
+        id: version
+        env:
+          GH_TOKEN: ${{ github.token }}
+          EVENT_NAME: ${{ github.event_name }}
+          BUMP_INPUT: ${{ inputs.bump || 'auto' }}
+        run: |
+          set -euo pipefail
+
+          git fetch --tags --force origin
+
+          current_version="$(sed -nE 's/^[[:space:]]*version:[[:space:]]*"([0-9]+\.[0-9]+\.[0-9]+)"[[:space:]]*$/\1/p' package.blood | head -n1)"
+          if [ -z "$current_version" ]; then
+            echo "error: could not parse X.Y.Z version from package.blood"
+            exit 1
+          fi
+
+          current_tag="v${current_version}"
+          all_tags="$(git tag -l 'v[0-9]*.[0-9]*.[0-9]*' --sort=-v:refname)"
+          all_tags="$(grep -E '^v[0-9]+\.[0-9]+\.[0-9]+$' <<< "$all_tags" || true)"
+          last_tag="$(head -n1 <<< "$all_tags" || true)"
+
+          semver_gt() {
+            local a_maj a_min a_pat b_maj b_min b_pat
+            IFS=. read -r a_maj a_min a_pat <<< "$1"
+            IFS=. read -r b_maj b_min b_pat <<< "$2"
+            if [ "$a_maj" -ne "$b_maj" ]; then [ "$a_maj" -gt "$b_maj" ]; return; fi
+            if [ "$a_min" -ne "$b_min" ]; then [ "$a_min" -gt "$b_min" ]; return; fi
+            [ "$a_pat" -gt "$b_pat" ]
+          }
+
+          prev_tag_before() {
+            local target="$1"
+            awk -v t="$target" 'found { print; exit } $0 == t { found = 1 }' <<< "$all_tags" || true
+          }
+
+          compute_bump() {
+            local range="$1"
+            local kind="patch"
+            if [ "$EVENT_NAME" = "workflow_dispatch" ] && [ "$BUMP_INPUT" != "auto" ]; then
+              echo "$BUMP_INPUT"
+              return
+            fi
+            if [ -n "$range" ]; then
+              local log_full log_subjects
+              log_full="$(git log "$range" --format='%s%n%b')"
+              log_subjects="$(git log "$range" --format='%s')"
+              if grep -Eq '^[a-zA-Z]+(\([^)]+\))?!:|^(BREAKING CHANGE|BREAKING-CHANGE):' <<< "$log_full"; then
+                kind="major"
+              elif grep -Eq '^feat(\([^)]+\))?:' <<< "$log_subjects"; then
+                kind="minor"
+              fi
+            fi
+            echo "$kind"
+          }
+
+          apply_bump() {
+            local base="$1"
+            local kind="$2"
+            local maj min pat
+            IFS=. read -r maj min pat <<< "$base"
+            case "$kind" in
+              major) echo "$((maj + 1)).0.0" ;;
+              minor) echo "${maj}.$((min + 1)).0" ;;
+              patch) echo "${maj}.${min}.$((pat + 1))" ;;
+              *)
+                echo "error: unknown bump kind '$kind'" >&2
+                exit 1
+                ;;
+            esac
+          }
+
+          head_has_current_tag=0
+          head_tags="$(git tag --points-at HEAD)"
+          if grep -qxF "$current_tag" <<< "$head_tags"; then
+            head_has_current_tag=1
+          fi
+
+          release_exists=0
+          if gh release view "$current_tag" >/dev/null 2>&1; then
+            release_exists=1
+          fi
+
+          force_manual_bump=0
+          if [ "$EVENT_NAME" = "workflow_dispatch" ] && [ "$BUMP_INPUT" != "auto" ]; then
+            force_manual_bump=1
+          fi
+
+          should_release="true"
+          needs_bump="false"
+          release_version="$current_version"
+          release_tag="$current_tag"
+          prev_tag="$last_tag"
+          bump_kind="none"
+
+          if [ "$head_has_current_tag" -eq 1 ] && [ "$release_exists" -eq 1 ] && [ "$force_manual_bump" -eq 0 ]; then
+            echo "HEAD is already tagged and released as ${current_tag}; nothing to do."
+            echo "HEAD is already released as \`${current_tag}\`. Skipped duplicate release." >> "$GITHUB_STEP_SUMMARY"
+            should_release="false"
+          elif [ "$head_has_current_tag" -eq 1 ] && [ "$release_exists" -eq 0 ]; then
+            echo "HEAD is tagged ${current_tag} without a GitHub Release; publishing missing release."
+            prev_tag="$(prev_tag_before "$current_tag")"
+          elif ! git rev-parse -q --verify "refs/tags/${current_tag}" >/dev/null && [ "$force_manual_bump" -eq 0 ]; then
+            echo "package.blood version ${current_version} is untagged; releasing ${current_tag} without auto-bump."
+          else
+            base_version="$current_version"
+            if [ -n "$last_tag" ]; then
+              last_ver="${last_tag#v}"
+              if semver_gt "$last_ver" "$base_version"; then
+                base_version="$last_ver"
+              fi
+              range="${last_tag}..HEAD"
+            else
+              range=""
+            fi
+            bump_kind="$(compute_bump "$range")"
+            release_version="$(apply_bump "$base_version" "$bump_kind")"
+            release_tag="v${release_version}"
+            if git rev-parse -q --verify "refs/tags/${release_tag}" >/dev/null; then
+              echo "error: computed tag ${release_tag} already exists"
+              exit 1
+            fi
+            needs_bump="true"
+            echo "Auto-bumping ${current_version} -> ${release_version} (${bump_kind}) based on base ${base_version}."
+          fi
+
+          {
+            echo "should_release=${should_release}"
+            echo "needs_bump=${needs_bump}"
+            echo "old_version=${current_version}"
+            echo "version=${release_version}"
+            echo "tag=${release_tag}"
+            echo "prev_tag=${prev_tag}"
+            echo "bump_kind=${bump_kind}"
+          } >> "$GITHUB_OUTPUT"
+
+      - name: Install Blood 0.0.30
+        if: steps.version.outputs.should_release == 'true'
+        run: |
+          set -euo pipefail
+          curl -fsSL --retry 3 --max-time 120 \
+            "https://raw.githubusercontent.com/anomalyco/blood/v${BLOOD_VERSION}/tools/install/install.sh" \
+            -o /tmp/blood-install.sh
+          echo "${BLOOD_INSTALL_SHA256}  /tmp/blood-install.sh" | sha256sum -c -
+          sh /tmp/blood-install.sh --version "$BLOOD_VERSION"
+          rm -f /tmp/blood-install.sh
+          echo "$HOME/.blood/bin" >> "$GITHUB_PATH"
+
+      - name: Bump version references
+        if: steps.version.outputs.should_release == 'true' && steps.version.outputs.needs_bump == 'true'
+        env:
+          OLD_VERSION: ${{ steps.version.outputs.old_version }}
+          NEW_VERSION: ${{ steps.version.outputs.version }}
+        run: |
+          set -euo pipefail
+          old_re="${OLD_VERSION//./\\.}"
+
+          version_files=(
+            "package.blood"
+            "src/config.blood"
+            "src/tagger.blood"
+            "src/catalog.blood"
+            "src/discovery.blood"
+            "src/lyrics.blood"
+            "src/app.blood"
+            "src/main.blood"
+            "src/smoke_tests.blood"
+            "README.md"
+            ".github/ISSUE_TEMPLATE/bug_report.yml"
+          )
+
+          sed -i -E "s|^([[:space:]]*version:[[:space:]]*\")${old_re}(\"[[:space:]]*)$|\1${NEW_VERSION}\2|" package.blood
+
+          sed -i -E \
+            -e "s|^(pub const VERSION: str = \")${old_re}(\")$|\1${NEW_VERSION}\2|" \
+            -e "s|\"Antra/${old_re} \(\+https://github\.com/Utkarshchaudhary009/antra-blood\)\"|\"Antra/${NEW_VERSION} (+https://github.com/Utkarshchaudhary009/antra-blood)\"|g" \
+            -e "s|^([[:space:]]*assert VERSION == \")${old_re}(\")$|\1${NEW_VERSION}\2|" \
+            src/config.blood
+
+          sed -i -E \
+            -e "s|^(pub const PROVENANCE_VALUE: str = \"antra-blood/)${old_re}(\")$|\1${NEW_VERSION}\2|" \
+            -e "s|\"ANTRA_PROVENANCE=antra-blood/${old_re}\"|\"ANTRA_PROVENANCE=antra-blood/${NEW_VERSION}\"|g" \
+            src/tagger.blood
+
+          sed -i -E \
+            "s|\"Antra/${old_re} \(\+https://github\.com/Utkarshchaudhary009/antra-blood\)\"|\"Antra/${NEW_VERSION} (+https://github.com/Utkarshchaudhary009/antra-blood)\"|g" \
+            src/catalog.blood
+
+          sed -i -E \
+            "s|(musicbrainz_user_agent:[[:space:]]*\"Antra/)${old_re}(\")|\1${NEW_VERSION}\2|g" \
+            src/discovery.blood
+
+          sed -i -E \
+            "s|^(pub const USER_AGENT: str = \"Antra/)${old_re}(\")$|\1${NEW_VERSION}\2|" \
+            src/lyrics.blood
+
+          sed -i -E \
+            "s|\\\\\"version\\\\\":\\\\\"${old_re}\\\\\"|\\\\\"version\\\\\":\\\\\"${NEW_VERSION}\\\\\"|g" \
+            src/app.blood src/smoke_tests.blood
+
+          sed -i -E \
+            "s|(== \")${old_re}(\\\\n\")|\1${NEW_VERSION}\2|g" \
+            src/main.blood
+
+          sed -i -E \
+            "s|(\| \`antra version\`, \`antra --version\` \| Print \`)${old_re}(\` and exit 0\. \|)|\1${NEW_VERSION}\2|" \
+            README.md
+
+          sed -i -E \
+            "s|(placeholder: \"antra )${old_re}(, )|\1${NEW_VERSION}\2|" \
+            .github/ISSUE_TEMPLATE/bug_report.yml
+
+          for f in "${version_files[@]}"; do
+            if grep -qF "$OLD_VERSION" "$f"; then
+              echo "error: old version '${OLD_VERSION}' still present in ${f}:"
+              grep -nF "$OLD_VERSION" "$f"
+              exit 1
+            fi
+            if ! grep -qF "$NEW_VERSION" "$f"; then
+              echo "error: new version '${NEW_VERSION}' not found in ${f} after bump"
+              exit 1
+            fi
+          done
+
+          git diff --check
+          git diff --stat
+
+      - name: Fetch dependencies
+        if: steps.version.outputs.should_release == 'true'
+        run: blood pkg fetch
+
+      - name: Check
+        if: steps.version.outputs.should_release == 'true'
+        run: blood check
+
+      - name: Lint
+        if: steps.version.outputs.should_release == 'true'
+        run: blood lint
+
+      - name: Test
+        if: steps.version.outputs.should_release == 'true'
+        run: blood test --timeout 120
+
+      - name: Build and verify release binary
+        if: steps.version.outputs.should_release == 'true'
+        env:
+          RELEASE_VERSION: ${{ steps.version.outputs.version }}
+          RELEASE_TAG: ${{ steps.version.outputs.tag }}
+        run: |
+          set -euo pipefail
+          rm -rf dist
+          mkdir -p dist
+          bin_name="antra-${RELEASE_TAG}-linux-x86_64"
+          BLOOD_CPU=generic blood build --release -o "dist/${bin_name}"
+          strip --strip-all "dist/${bin_name}"
+          chmod 0755 "dist/${bin_name}"
+
+          built_version="$("./dist/${bin_name}" version)"
+          if [ "$built_version" != "$RELEASE_VERSION" ]; then
+            echo "error: built binary reported '${built_version}', expected '${RELEASE_VERSION}'"
+            exit 1
+          fi
+          echo "Verified binary version: ${built_version}"
+          ldd "dist/${bin_name}"
+
+      - name: Package release assets
+        if: steps.version.outputs.should_release == 'true'
+        env:
+          RELEASE_TAG: ${{ steps.version.outputs.tag }}
+        run: |
+          set -euo pipefail
+          bin_name="antra-${RELEASE_TAG}-linux-x86_64"
+          tar_name="${bin_name}.tar.gz"
+          stage="$(mktemp -d)"
+          trap 'rm -rf "$stage"' EXIT
+
+          cp "dist/${bin_name}" "${stage}/antra"
+          chmod 0755 "${stage}/antra"
+          cp LICENSE README.md CHANGELOG.md "${stage}/"
+          tar -C "$stage" -czf "dist/${tar_name}" antra LICENSE README.md CHANGELOG.md
+
+          (
+            cd dist
+            sha256sum "${bin_name}" "${tar_name}" > SHA256SUMS.txt
+            sha256sum -c SHA256SUMS.txt
+          )
+          ls -lh dist/
+
+      - name: Commit version bump and push tag
+        if: steps.version.outputs.should_release == 'true'
+        env:
+          NEEDS_BUMP: ${{ steps.version.outputs.needs_bump }}
+          RELEASE_TAG: ${{ steps.version.outputs.tag }}
+        run: |
+          set -euo pipefail
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+
+          if [ "$NEEDS_BUMP" = "true" ]; then
+            git add \
+              package.blood \
+              src/config.blood \
+              src/tagger.blood \
+              src/catalog.blood \
+              src/discovery.blood \
+              src/lyrics.blood \
+              src/app.blood \
+              src/main.blood \
+              src/smoke_tests.blood \
+              README.md \
+              .github/ISSUE_TEMPLATE/bug_report.yml
+            git diff --cached --stat
+            git commit -m "chore(release): ${RELEASE_TAG} [skip ci]"
+            git tag -a "$RELEASE_TAG" -m "Release ${RELEASE_TAG}"
+            git push --atomic origin HEAD:main "refs/tags/${RELEASE_TAG}"
+          elif ! git rev-parse -q --verify "refs/tags/${RELEASE_TAG}" >/dev/null; then
+            git tag -a "$RELEASE_TAG" -m "Release ${RELEASE_TAG}"
+            git push origin "refs/tags/${RELEASE_TAG}"
+          else
+            echo "Tag ${RELEASE_TAG} already exists; skipping tag push."
+          fi
+
+      - name: Publish GitHub Release
+        if: steps.version.outputs.should_release == 'true'
+        env:
+          GH_TOKEN: ${{ github.token }}
+          RELEASE_VERSION: ${{ steps.version.outputs.version }}
+          RELEASE_TAG: ${{ steps.version.outputs.tag }}
+          PREV_TAG: ${{ steps.version.outputs.prev_tag }}
+          BUMP_KIND: ${{ steps.version.outputs.bump_kind }}
+        run: |
+          set -euo pipefail
+          if gh release view "$RELEASE_TAG" >/dev/null 2>&1; then
+            echo "error: GitHub Release ${RELEASE_TAG} already exists"
+            exit 1
+          fi
+
+          bin_name="antra-${RELEASE_TAG}-linux-x86_64"
+          tar_name="${bin_name}.tar.gz"
+          bin_size="$(du -h "dist/${bin_name}" | cut -f1)"
+          tar_size="$(du -h "dist/${tar_name}" | cut -f1)"
+          notes_file="$(mktemp)"
+          trap 'rm -f "$notes_file"' EXIT
+
+          {
+            echo "Stable release of \`antra-blood\` (\`${RELEASE_VERSION}\`), built with Blood \`${BLOOD_VERSION}\` (\`BLOOD_CPU=generic\`, stripped)."
+            echo ""
+            echo "See [CHANGELOG.md](https://github.com/${GITHUB_REPOSITORY}/blob/${RELEASE_TAG}/CHANGELOG.md) for curated release notes."
+            echo ""
+            echo "## Release assets"
+            echo ""
+            echo "- \`${bin_name}\` — standalone Linux x86_64 binary (${bin_size})"
+            echo "- \`${tar_name}\` — archive with \`antra\`, \`LICENSE\`, \`README.md\`, and \`CHANGELOG.md\` (${tar_size})"
+            echo "- \`SHA256SUMS.txt\` — SHA-256 checksums"
+            echo ""
+            echo "> Platforms: This release includes the native \`linux-x86_64\` binary built with the pinned Blood \`${BLOOD_VERSION}\` toolchain. On other platforms (e.g., macOS or \`arm64\`), build from source following [CONTRIBUTING.md](https://github.com/${GITHUB_REPOSITORY}/blob/${RELEASE_TAG}/CONTRIBUTING.md)."
+            echo ""
+          } > "$notes_file"
+
+          if [ -n "$PREV_TAG" ]; then
+            gh api "repos/${GITHUB_REPOSITORY}/releases/generate-notes" \
+              -f tag_name="$RELEASE_TAG" \
+              -f previous_tag_name="$PREV_TAG" \
+              --jq .body >> "$notes_file"
+          else
+            gh api "repos/${GITHUB_REPOSITORY}/releases/generate-notes" \
+              -f tag_name="$RELEASE_TAG" \
+              --jq .body >> "$notes_file"
+          fi
+
+          gh release create "$RELEASE_TAG" \
+            "dist/${bin_name}" \
+            "dist/${tar_name}" \
+            "dist/SHA256SUMS.txt" \
+            --title "antra-blood ${RELEASE_TAG}" \
+            --notes-file "$notes_file" \
+            --verify-tag \
+            --latest
+
+          {
+            echo "Published stable release \`${RELEASE_TAG}\` (bump: \`${BUMP_KIND}\`)."
+            echo "- Binary: \`${bin_name}\` (${bin_size})"
+            echo "- Archive: \`${tar_name}\` (${tar_size})"
+          } >> "$GITHUB_STEP_SUMMARY"
