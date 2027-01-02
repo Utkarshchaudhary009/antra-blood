@@ -132,7 +132,7 @@ ANTRA_LIVE_SMOKE=1 blood test -k "opt-in live Apple"
 | GET | `/api/v1/system/config` | 200 | Non-secret config snapshot. |
 | GET | `/api/v1/playlists/formats` | 200 | `{"formats":["csv","m3u8","xspf","json","txt"]}`. |
 | POST | `/api/v1/playlists/export` | 200/400/403 | Export CSV/M3U8/XSPF/JSON/TXT inline or to a confined `save_path` when writes are enabled. |
-| POST | `/api/v1/playlists/import` | 200/400 | Multipart JSON playlist upload normalized into the import response. |
+| POST | `/api/v1/playlists/import` | 200/400 | Multipart playlist upload (`file` field), dispatched by file suffix (`.json`, `.m3u`, `.m3u8`, `.csv`, `.xspf`, `.txt`; missing suffix defaults to JSON; bounded at 1 MiB, 10,000 tracks, 50,000 lines), normalized into the import response. |
 | GET | `/api/v1/jobs` | 200 | Bounded job list in creation order. |
 | GET | `/api/v1/jobs/{job_id}` | 200/404 | Public job object; malformed ids return 400. |
 | GET | `/api/v1/jobs/{job_id}/events` | 200/404 | Server-sent events for job status and terminal event. |

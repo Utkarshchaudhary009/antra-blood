@@ -1,6 +1,13 @@
 namespace antra.playlist
 
 pub const MAX_REQUEST_BYTES: u64 = 1048576u64
+pub const MAX_IMPORT_TRACKS: u64 = 10000u64
+pub const MAX_IMPORT_LINES: u64 = 50000u64
+
+pub struct MultipartUpload {
+    pub filename: Option<str>
+    pub content: Vec<u8>
+}
 
 pub struct PlaylistExportRequest {
     pub tracks: buf<std.json.Value>
@@ -673,8 +680,23 @@ pub fn write_export_file(
 }
 
 priv fn param_value(header: str, wanted: str) -> Option<str> {
-    for part in header.split(";") {
-        let item: str = part.trim()
+    let n: u64 = header.len()
+    let start: u64 = 0u64
+    let in_quotes: bool = false
+    let i: u64 = 0u64
+    while i <= n {
+        let at_end: bool = i == n
+        let is_semi: bool = !at_end && !in_quotes && header.byte(i) == 59u8
+        if !at_end && !is_semi {
+            if header.byte(i) == 34u8 {
+                in_quotes = !in_quotes
+            } else if in_quotes && header.byte(i) == 92u8 && i + 1u64 < n {
+                i += 1u64
+            }
+            i += 1u64
+            continue
+        }
+        let item: str = header[start..i].trim()
         let eq: u64 = std.text.find_byte_in(item, 0u64, item.len, 61u8)
         if eq < item.len && std.text.eq_ignore_ascii_case(item[0..eq].trim(), wanted) {
             let value: str = item[eq + 1u64..item.len].trim().clone()
@@ -683,6 +705,8 @@ priv fn param_value(header: str, wanted: str) -> Option<str> {
             }
             return .Some(value)
         }
+        start = i + 1u64
+        i += 1u64
     }
     .None
 }
@@ -712,11 +736,11 @@ priv fn multipart_boundary(content_type: Option<str>) -> str fails { antra.error
     if value.byte(value.len() - 1u64) == 32u8 { fail antra.errors.bad_request("multipart boundary is invalid") }
     value
 }
-priv fn disposition_name(headers: str) -> Option<str> {
+priv fn disposition_param(headers: str, wanted: str) -> Option<str> {
     for line in headers.split("\r\n") {
         let colon: u64 = std.text.find_byte_in(line, 0u64, line.len, 58u8)
         if colon < line.len && std.text.eq_ignore_ascii_case(line[0..colon].trim(), "content-disposition") {
-            return param_value(line[colon + 1u64..line.len], "name")
+            return param_value(line[colon + 1u64..line.len], wanted)
         }
     }
     .None
@@ -741,7 +765,7 @@ priv fn closing_tail_ok(body: [u8], after_close: u64) -> bool {
     if after_close == body.len() { return true }
     after_close + 2u64 <= body.len() && body[after_close] == 13u8 && body[after_close + 1u64] == 10u8
 }
-pub fn multipart_file(content_type: Option<str>, body: [u8]) -> Vec<u8> fails { antra.errors.AppError } {
+pub fn multipart_file_upload(content_type: Option<str>, body: [u8]) -> MultipartUpload fails { antra.errors.AppError } {
     if body.len() > MAX_REQUEST_BYTES { fail antra.errors.bad_request("request body is too large") }
     let boundary: str = multipart_boundary(content_type)?
     let opener: Vec<u8> = std.bytes.of_str("--${boundary}")
@@ -756,6 +780,7 @@ pub fn multipart_file(content_type: Option<str>, body: [u8]) -> Vec<u8> fails { 
     let sep: Vec<u8> = std.bytes.of_str("\r\n--${boundary}")
     let header_sep: Vec<u8> = std.bytes.of_str("\r\n\r\n")
     let file: Option<Vec<u8>> = .None
+    let filename: Option<str> = .None
     let closed: bool = false
     while pos < body.len() {
         let header_end: u64 = std.bytes.find(body, pos, body.len, header_sep.view_of())
@@ -767,12 +792,13 @@ pub fn multipart_file(content_type: Option<str>, body: [u8]) -> Vec<u8> fails { 
         let after: u64 = next + sep.len()
         let is_final: bool = body[after] == 45u8
         if is_final && !closing_tail_ok(body, after + 2u64) { fail antra.errors.bad_request("multipart body is malformed") }
-        if disposition_name(headers) == .Some("file") && file is .None {
+        if disposition_param(headers, "name") == .Some("file") && file is .None {
             let out: Vec<u8> = Vec.new()
             for i in content_start..next {
                 out.push(body[i])
             }
             file = .Some(out)
+            filename = disposition_param(headers, "filename")
         }
         if is_final {
             closed = true
@@ -782,9 +808,12 @@ pub fn multipart_file(content_type: Option<str>, body: [u8]) -> Vec<u8> fails { 
     }
     if !closed { fail antra.errors.bad_request("multipart body is malformed") }
     match file {
-        .Some(content) => content,
+        .Some(content) => MultipartUpload { filename: filename, content: content },
         .None => fail antra.errors.bad_request("multipart form must include a file part named file"),
     }
+}
+pub fn multipart_file(content_type: Option<str>, body: [u8]) -> Vec<u8> fails { antra.errors.AppError } {
+    multipart_file_upload(content_type, body)?.content
 }
 priv fn optional_i64(root: std.json.Value, key: str, label: str) -> Option<i64> fails { antra.errors.AppError } {
     match field_opt(root, key) {
@@ -890,6 +919,720 @@ priv fn normalize_import_track(track: std.json.Value) -> std.json.Value fails { 
     put_optional_str(mut o, "spotify_url", spotify_url)
     antra.jsonutil.finish(move o)
 }
+priv fn build_import_response(name: str, move normalized: buf<std.json.Value>) -> std.json.Value {
+    let count: u64 = std.buf.len(normalized)
+    let root: std.json.ObjectBuilder = antra.jsonutil.obj()
+    antra.jsonutil.put_str(mut root, "name", name)
+    antra.jsonutil.put_u64(mut root, "track_count", count)
+    antra.jsonutil.put_value(mut root, "tracks", antra.jsonutil.list(move normalized))
+    antra.jsonutil.finish(move root)
+}
+
+priv fn make_normalized_track(
+    title: str,
+    artist: Option<str>,
+    album: Option<str>,
+    duration_ms: Option<i64>,
+) -> std.json.Value fails { antra.errors.AppError } {
+    let o: std.json.ObjectBuilder = antra.jsonutil.obj()
+    antra.jsonutil.put_str(mut o, "title", title)
+    match artist {
+        .Some(value) if value.trim().len() > 0u64 => antra.jsonutil.put_str(mut o, "artist", value),
+        _ => (),
+    }
+    match album {
+        .Some(value) if value.trim().len() > 0u64 => antra.jsonutil.put_str(mut o, "album", value),
+        _ => (),
+    }
+    match duration_ms {
+        .Some(value) => antra.jsonutil.put_i64(mut o, "duration_ms", value),
+        _ => (),
+    }
+    normalize_import_track(antra.jsonutil.finish(move o))?
+}
+
+priv fn filename_basename(filename: str) -> str {
+    let start: u64 = 0u64
+    for i in 0..filename.len() {
+        let b: u8 = filename.byte(i)
+        if b == 47u8 || b == 92u8 {
+            start = i + 1u64
+        }
+    }
+    filename[start..filename.len()].clone()
+}
+
+priv fn split_extension(base: str) -> (str, str) {
+    let dot: Option<u64> = .None
+    for i in 0..base.len() {
+        if base.byte(i) == 46u8 {
+            dot = .Some(i)
+        }
+    }
+    match dot {
+        .Some(idx) if idx > 0u64 && idx + 1u64 < base.len() => (
+            base[0..idx].clone(),
+            std.text.ascii_lower_str(base[idx..base.len()].clone()),
+        ),
+        .Some(idx) if idx > 0u64 => (base[0..idx].clone(), ""),
+        _ => (base.clone(), ""),
+    }
+}
+
+priv fn filename_suffix(filename: Option<str>) -> str {
+    match filename {
+        .None => "",
+        .Some(raw) => split_extension(filename_basename(raw.trim())).1,
+    }
+}
+
+priv fn playlist_name_from_filename(filename: Option<str>) -> str {
+    match filename {
+        .None => "Playlist",
+        .Some(raw) => {
+            let stem: str = split_extension(filename_basename(raw.trim())).0.trim().clone()
+            if stem.len() == 0u64 { "Playlist" } else { stem }
+        },
+    }
+}
+
+priv fn decode_playlist_text(content: [u8]) -> str fails { antra.errors.AppError } {
+    if content.len() > MAX_REQUEST_BYTES {
+        fail antra.errors.bad_request("request body is too large")
+    }
+    let slice: [u8] = if content.len() >= 3u64 && content[0u64] == 0xEFu8 && content[1u64] == 0xBBu8 && content[2u64] == 0xBFu8 {
+        content[3u64..content.len()]
+    } else {
+        content
+    }
+    let text: str = try {
+        std.bytes.to_str(slice)?
+    } catch {
+        std.Malformed { .. } => fail antra.errors.bad_request("playlist file must be valid UTF-8"),
+    }
+    if text.trim().len() == 0u64 {
+        fail antra.errors.bad_request("playlist file is empty")
+    }
+    text
+}
+
+priv fn find_sub_from(haystack: str, from: u64, needle: str) -> u64 {
+    if from >= haystack.len() || needle.len() == 0u64 || from + needle.len() > haystack.len() {
+        return haystack.len()
+    }
+    try {
+        from + haystack[from..haystack.len()].find(needle)?
+    } catch {
+        std.NotFound { .. } => haystack.len(),
+    }
+}
+
+priv fn strip_trailing_cr(line: str) -> str {
+    if line.len() > 0u64 && line.byte(line.len() - 1u64) == 13u8 {
+        line[0..line.len() - 1u64].clone()
+    } else {
+        line.clone()
+    }
+}
+
+priv fn split_artist_title(raw: str) -> (Option<str>, str) {
+    let trimmed: str = raw.trim().clone()
+    let sep: u64 = find_sub_from(trimmed, 0u64, " - ")
+    if sep < trimmed.len() {
+        let left: str = trimmed[0..sep].trim().clone()
+        let right: str = trimmed[sep + 3u64..trimmed.len()].trim().clone()
+        if right.len() > 0u64 {
+            let artist: Option<str> = if left.len() > 0u64 { .Some(left) } else { .None }
+            return (artist, right)
+        }
+    }
+    (.None, trimmed)
+}
+
+priv fn title_from_location(loc: str) -> str {
+    let cleaned: str = loc.trim().clone()
+    if cleaned.contains("://") {
+        let q: u64 = std.text.find_byte_in(cleaned, 0u64, cleaned.len(), 63u8)
+        let h: u64 = std.text.find_byte_in(cleaned, 0u64, cleaned.len(), 35u8)
+        let cut: u64 = if q < h { q } else { h }
+        cleaned = cleaned[0..cut].clone()
+    }
+    let stem: str = split_extension(filename_basename(cleaned)).0.trim().clone()
+    if stem.len() > 0u64 { stem } else { loc.trim().clone() }
+}
+
+priv fn parse_strict_i64(raw: str) -> Option<i64> {
+    let s: str = raw.trim().clone()
+    if s.len() == 0u64 { return .None }
+    let neg: bool = false
+    let start: u64 = 0u64
+    if s.byte(0u64) == 45u8 {
+        neg = true
+        start = 1u64
+    }
+    if start >= s.len() { return .None }
+    let acc: u64 = 0u64
+    let limit: u64 = if neg { 9223372036854775808u64 } else { 9223372036854775807u64 }
+    for i in start..s.len() {
+        let b: u8 = s.byte(i)
+        if b < 48u8 || b > 57u8 { return .None }
+        let digit: u64 = (b - 48u8).to_u64()
+        if acc > (limit - digit) / 10u64 { return .None }
+        acc = acc * 10u64 + digit
+    }
+    if neg {
+        if acc == 9223372036854775808u64 {
+            .Some(-9223372036854775807i64 - 1i64)
+        } else {
+            .Some(-(acc.to_i64()))
+        }
+    } else {
+        .Some(acc.to_i64())
+    }
+}
+
+priv fn parse_m3u_duration_ms(raw: str) -> Option<i64> {
+    let s: str = raw.trim().clone()
+    if s.len() == 0u64 || s.byte(0u64) == 45u8 { return .None }
+    let dot: u64 = std.text.find_byte_in(s, 0u64, s.len(), 46u8)
+    let secs: i64 = 0i64
+    for i in 0..dot {
+        let b: u8 = s.byte(i)
+        if b < 48u8 || b > 57u8 { return .None }
+        let digit: i64 = (b - 48u8).to_i64()
+        if secs > (9000000000000i64 - digit) / 10i64 { return .None }
+        secs = secs * 10i64 + digit
+    }
+    if dot == 0u64 { return .None }
+    let frac_ms: i64 = 0i64
+    if dot < s.len() {
+        let scale: i64 = 100i64
+        for i in (dot + 1u64)..s.len() {
+            let b: u8 = s.byte(i)
+            if b < 48u8 || b > 57u8 { return .None }
+            if scale > 0i64 {
+                frac_ms += (b - 48u8).to_i64() * scale
+                scale = scale / 10i64
+            }
+        }
+    }
+    .Some(secs * 1000i64 + frac_ms)
+}
+
+priv fn parse_m3u_extinf(raw: str) -> (Option<i64>, Option<str>, str) {
+    let comma: u64 = std.text.find_byte_in(raw, 0u64, raw.len(), 44u8)
+    if comma >= raw.len() {
+        return (.None, .None, "")
+    }
+    let dur_token: str = raw[0..comma].trim().clone()
+    let dur_space: u64 = std.text.find_byte_in(dur_token, 0u64, dur_token.len(), 32u8)
+    let dur_str: str = dur_token[0..dur_space].clone()
+    let duration_ms: Option<i64> = parse_m3u_duration_ms(dur_str)
+    let display: str = raw[comma + 1u64..raw.len()].trim().clone()
+    let split: (Option<str>, str) = split_artist_title(display)
+    (duration_ms, split.0, split.1)
+}
+
+pub fn import_playlist_m3u(content: [u8], filename: Option<str>) -> std.json.Value fails { antra.errors.AppError } {
+    let text: str = decode_playlist_text(content)?
+    let name: str = playlist_name_from_filename(filename)
+    let has_header: bool = false
+    let pending_has: bool = false
+    let pending_duration: Option<i64> = .None
+    let pending_artist: Option<str> = .None
+    let pending_title: str = ""
+    let normalized: buf<std.json.Value> = antra.jsonutil.arr()
+    let line_count: u64 = 0u64
+    for raw_line in text.split("\n") {
+        line_count += 1u64
+        if line_count > MAX_IMPORT_LINES {
+            fail antra.errors.bad_request("playlist exceeds maximum line count (${MAX_IMPORT_LINES})")
+        }
+        let line: str = strip_trailing_cr(raw_line).trim().clone()
+        if line.len() == 0u64 { continue }
+        if line.starts_with("#EXTM3U") {
+            has_header = true
+            continue
+        }
+        if line.starts_with("#PLAYLIST:") {
+            let candidate: str = line[10u64..line.len()].trim().clone()
+            if candidate.len() > 0u64 {
+                name = candidate
+            }
+            continue
+        }
+        if line.starts_with("#EXTINF:") {
+            let info: (Option<i64>, Option<str>, str) = parse_m3u_extinf(line[8u64..line.len()].clone())
+            pending_has = true
+            pending_duration = info.0
+            pending_artist = info.1
+            pending_title = info.2
+            continue
+        }
+        if line.starts_with("#") { continue }
+        if std.buf.len(normalized) >= MAX_IMPORT_TRACKS {
+            fail antra.errors.bad_request("playlist exceeds maximum track count (${MAX_IMPORT_TRACKS})")
+        }
+        let title: str = if pending_has && pending_title.trim().len() > 0u64 {
+            pending_title.clone()
+        } else {
+            title_from_location(line)
+        }
+        let artist: Option<str> = if pending_has { pending_artist.clone() } else { .None }
+        let duration_ms: Option<i64> = if pending_has { pending_duration } else { .None }
+        pending_has = false
+        pending_duration = .None
+        pending_artist = .None
+        pending_title = ""
+        antra.jsonutil.push_value(mut normalized, make_normalized_track(title, artist, .None, duration_ms)?)
+    }
+    if std.buf.len(normalized) == 0u64 && !has_header {
+        fail antra.errors.bad_request("playlist file contains no tracks")
+    }
+    build_import_response(name, move normalized)
+}
+
+priv fn push_csv_row(
+    mut rows: Vec<Vec<str>>,
+    move row: Vec<str>,
+    field: str,
+) fails { antra.errors.AppError } {
+    row.push(field.clone())
+    let has_content: bool = for i in 0..row.len() {
+        if row[i].trim().len() > 0u64 { break true }
+    } else {
+        false
+    }
+    if has_content {
+        if rows.len() >= MAX_IMPORT_TRACKS + 1u64 {
+            fail antra.errors.bad_request("playlist exceeds maximum track count (${MAX_IMPORT_TRACKS})")
+        }
+        rows.push(move row)
+    }
+}
+
+priv fn advance_csv_newline(text: str, i: u64, mut line_count: u64) -> u64 fails { antra.errors.AppError } {
+    let next: u64 = if text.byte(i) == 13u8 && i + 1u64 < text.len() && text.byte(i + 1u64) == 10u8 {
+        i + 2u64
+    } else {
+        i + 1u64
+    }
+    line_count += 1u64
+    if line_count > MAX_IMPORT_LINES {
+        fail antra.errors.bad_request("playlist exceeds maximum line count (${MAX_IMPORT_LINES})")
+    }
+    next
+}
+
+priv fn parse_csv_records(text: str) -> Vec<Vec<str>> fails { antra.errors.AppError } {
+    let rows: Vec<Vec<str>> = Vec.new()
+    let row: Vec<str> = Vec.new()
+    let field: str = ""
+    let in_quotes: bool = false
+    let after_quote: bool = false
+    let field_started: bool = false
+    let i: u64 = 0u64
+    let n: u64 = text.len()
+    let chunk_start: u64 = 0u64
+    let line_count: u64 = 1u64
+    while i < n {
+        let b: u8 = text.byte(i)
+        if in_quotes {
+            if b == 34u8 {
+                if chunk_start < i { field.push(text[chunk_start..i].clone()) }
+                if i + 1u64 < n && text.byte(i + 1u64) == 34u8 {
+                    field.push("\"")
+                    i += 2u64
+                    chunk_start = i
+                } else {
+                    in_quotes = false
+                    after_quote = true
+                    i += 1u64
+                    chunk_start = i
+                }
+            } else if b == 13u8 || b == 10u8 {
+                i = advance_csv_newline(text, i, mut line_count)?
+            } else {
+                i += 1u64
+            }
+        } else if after_quote {
+            if b == 44u8 {
+                row.push(field.clone())
+                field = ""
+                after_quote = false
+                field_started = false
+                i += 1u64
+                chunk_start = i
+            } else if b == 13u8 || b == 10u8 {
+                push_csv_row(mut rows, move row, field)?
+                row = Vec.new()
+                field = ""
+                after_quote = false
+                field_started = false
+                i = advance_csv_newline(text, i, mut line_count)?
+                chunk_start = i
+            } else if b == 32u8 || b == 9u8 {
+                i += 1u64
+                chunk_start = i
+            } else {
+                fail antra.errors.bad_request("malformed CSV: unexpected character after closing quote")
+            }
+        } else {
+            if b == 34u8 {
+                if !field_started {
+                    in_quotes = true
+                    field_started = true
+                    i += 1u64
+                    chunk_start = i
+                } else {
+                    fail antra.errors.bad_request("malformed CSV: unexpected quote in unquoted field")
+                }
+            } else if b == 44u8 {
+                if chunk_start < i { field.push(text[chunk_start..i].clone()) }
+                row.push(field.clone())
+                field = ""
+                field_started = false
+                i += 1u64
+                chunk_start = i
+            } else if b == 13u8 || b == 10u8 {
+                if chunk_start < i { field.push(text[chunk_start..i].clone()) }
+                push_csv_row(mut rows, move row, field)?
+                row = Vec.new()
+                field = ""
+                field_started = false
+                i = advance_csv_newline(text, i, mut line_count)?
+                chunk_start = i
+            } else {
+                field_started = true
+                i += 1u64
+            }
+        }
+    }
+    if in_quotes {
+        fail antra.errors.bad_request("malformed CSV: unclosed quoted field")
+    }
+    if chunk_start < n && !after_quote {
+        field.push(text[chunk_start..n].clone())
+    }
+    if row.len() > 0u64 || field.len() > 0u64 {
+        push_csv_row(mut rows, move row, field)?
+    }
+    rows
+}
+
+priv fn csv_col(row: Vec<str>, idx: Option<u64>) -> str {
+    match idx {
+        .Some(col) if col < row.len() => row[col].clone(),
+        _ => "",
+    }
+}
+
+pub fn import_playlist_csv(content: [u8], filename: Option<str>) -> std.json.Value fails { antra.errors.AppError } {
+    let text: str = decode_playlist_text(content)?
+    let rows: Vec<Vec<str>> = parse_csv_records(text)?
+    if rows.len() == 0u64 {
+        fail antra.errors.bad_request("playlist file is empty")
+    }
+    let header: Vec<str> = rows[0u64]
+    let title_col: Option<u64> = .None
+    let artist_col: Option<u64> = .None
+    let album_col: Option<u64> = .None
+    let duration_col: Option<u64> = .None
+    for i in 0..header.len() {
+        let col_name: str = std.text.ascii_lower_str(header[i].trim().clone())
+        if col_name == "title" && title_col is .None {
+            title_col = .Some(i)
+        } else if (col_name == "artist" || col_name == "artists") && artist_col is .None {
+            artist_col = .Some(i)
+        } else if col_name == "album" && album_col is .None {
+            album_col = .Some(i)
+        } else if col_name == "duration_ms" && duration_col is .None {
+            duration_col = .Some(i)
+        }
+    }
+    if title_col is .None {
+        fail antra.errors.bad_request("CSV playlist must include a title column")
+    }
+    let normalized: buf<std.json.Value> = antra.jsonutil.arr()
+    for r in 1u64..rows.len() {
+        let row: Vec<str> = rows[r]
+        let title: str = csv_col(row, title_col)
+        if title.trim().len() == 0u64 {
+            fail antra.errors.bad_request("each track requires a non-empty title")
+        }
+        let artist_raw: str = csv_col(row, artist_col)
+        let artist: Option<str> = if artist_raw.trim().len() > 0u64 { .Some(artist_raw) } else { .None }
+        let album_raw: str = csv_col(row, album_col)
+        let album: Option<str> = if album_raw.trim().len() > 0u64 { .Some(album_raw) } else { .None }
+        let dur_raw: str = csv_col(row, duration_col).trim().clone()
+        let duration_ms: Option<i64> = if dur_raw.len() == 0u64 {
+            .None
+        } else {
+            match parse_strict_i64(dur_raw) {
+                .Some(value) => .Some(value),
+                .None => fail antra.errors.bad_request("track duration_ms must be an integer"),
+            }
+        }
+        antra.jsonutil.push_value(mut normalized, make_normalized_track(title, artist, album, duration_ms)?)
+    }
+    build_import_response(playlist_name_from_filename(filename), move normalized)
+}
+
+priv fn str_starts_at(s: str, at: u64, needle: str) -> bool {
+    if at + needle.len() > s.len() { return false }
+    for i in 0..needle.len() {
+        if s.byte(at + i) != needle.byte(i) { return false }
+    }
+    true
+}
+
+priv fn xml_name_boundary(b: u8) -> bool {
+    b == 62u8 || b == 47u8 || b == 32u8 || b == 9u8 || b == 10u8 || b == 13u8
+}
+
+priv fn skip_xml_special(xml: str, lt: u64, skip_pi: bool) -> Option<u64> {
+    let n: u64 = xml.len()
+    if str_starts_at(xml, lt, "<!--") {
+        let end_c: u64 = find_sub_from(xml, lt + 4u64, "-->")
+        return .Some(if end_c >= n { n } else { end_c + 3u64 })
+    }
+    if str_starts_at(xml, lt, "<![CDATA[") {
+        let end_cd: u64 = find_sub_from(xml, lt + 9u64, "]]>")
+        return .Some(if end_cd >= n { n } else { end_cd + 3u64 })
+    }
+    if skip_pi && str_starts_at(xml, lt, "<?") {
+        let end_pi: u64 = find_sub_from(xml, lt + 2u64, "?>")
+        return .Some(if end_pi >= n { n } else { end_pi + 2u64 })
+    }
+    .None
+}
+
+priv fn xspf_find_open_tag(xml: str, from: u64, tag: str) -> Option<(u64, u64, bool)> {
+    let n: u64 = xml.len()
+    let open_prefix: str = "<${tag}"
+    let depth: u64 = 0u64
+    let i: u64 = from
+    while i < n {
+        let lt: u64 = std.text.find_byte_in(xml, i, n, 60u8)
+        if lt >= n { return .None }
+        match skip_xml_special(xml, lt, true) {
+            .Some(next) => {
+                i = next
+                continue
+            },
+            .None => (),
+        }
+        if lt + 1u64 < n && xml.byte(lt + 1u64) == 47u8 {
+            let gt: u64 = std.text.find_byte_in(xml, lt + 2u64, n, 62u8)
+            if gt >= n { return .None }
+            if depth > 0u64 { depth -= 1u64 }
+            i = gt + 1u64
+            continue
+        }
+        let gt: u64 = std.text.find_byte_in(xml, lt + 1u64, n, 62u8)
+        if gt >= n { return .None }
+        let self_closing: bool = gt > lt && xml.byte(gt - 1u64) == 47u8
+        if depth == 0u64
+            && str_starts_at(xml, lt, open_prefix)
+            && lt + open_prefix.len() < n
+            && xml_name_boundary(xml.byte(lt + open_prefix.len()))
+        {
+            return .Some((lt, gt + 1u64, self_closing))
+        }
+        if !self_closing { depth += 1u64 }
+        i = gt + 1u64
+    }
+    .None
+}
+
+priv fn xspf_find_close_tag(xml: str, from: u64, tag: str) -> Option<(u64, u64)> {
+    let n: u64 = xml.len()
+    let open_prefix: str = "<${tag}"
+    let close_prefix: str = "</${tag}"
+    let depth: u64 = 0u64
+    let i: u64 = from
+    while i < n {
+        let lt: u64 = std.text.find_byte_in(xml, i, n, 60u8)
+        if lt >= n { return .None }
+        match skip_xml_special(xml, lt, true) {
+            .Some(next) => {
+                i = next
+                continue
+            },
+            .None => (),
+        }
+        if str_starts_at(xml, lt, close_prefix) && lt + close_prefix.len() < n {
+            let p: u64 = lt + close_prefix.len()
+            while p < n && (xml.byte(p) == 32u8 || xml.byte(p) == 9u8 || xml.byte(p) == 10u8 || xml.byte(p) == 13u8) {
+                p += 1u64
+            }
+            if p < n && xml.byte(p) == 62u8 {
+                if depth == 0u64 {
+                    return .Some((lt, p + 1u64))
+                }
+                depth -= 1u64
+                i = p + 1u64
+                continue
+            }
+        }
+        if str_starts_at(xml, lt, open_prefix)
+            && lt + open_prefix.len() < n
+            && xml_name_boundary(xml.byte(lt + open_prefix.len()))
+        {
+            let gt: u64 = std.text.find_byte_in(xml, lt + open_prefix.len(), n, 62u8)
+            if gt >= n { return .None }
+            if gt == lt || xml.byte(gt - 1u64) != 47u8 {
+                depth += 1u64
+            }
+            i = gt + 1u64
+            continue
+        }
+        i = lt + 1u64
+    }
+    .None
+}
+
+priv fn xspf_decode_inner_text(raw: str) -> str {
+    let out: str = ""
+    let i: u64 = 0u64
+    let n: u64 = raw.len()
+    while i < n {
+        let lt: u64 = std.text.find_byte_in(raw, i, n, 60u8)
+        if lt > i {
+            out.push(antra.lyrics.unescape_xml_text(raw[i..lt].clone()))
+        }
+        if lt >= n { break }
+        match skip_xml_special(raw, lt, false) {
+            .Some(next) => {
+                if str_starts_at(raw, lt, "<![CDATA[") && next >= lt + 12u64 {
+                    out.push(raw[lt + 9u64..next - 3u64].clone())
+                }
+                i = next
+                continue
+            },
+            .None => (),
+        }
+        out.push("<")
+        i = lt + 1u64
+    }
+    out
+}
+
+priv fn xspf_child_text(xml: str, tag: str) -> Option<str> fails { antra.errors.AppError } {
+    match xspf_find_open_tag(xml, 0u64, tag) {
+        .None => .None,
+        .Some((_, body_start, self_closing)) => {
+            if self_closing { return .Some("") }
+            match xspf_find_close_tag(xml, body_start, tag) {
+                .None => fail antra.errors.bad_request("malformed XSPF: unclosed <${tag}> element"),
+                .Some((body_end, _)) => .Some(xspf_decode_inner_text(xml[body_start..body_end].clone())),
+            }
+        },
+    }
+}
+
+pub fn import_playlist_xspf(content: [u8], filename: Option<str>) -> std.json.Value fails { antra.errors.AppError } {
+    let xml: str = decode_playlist_text(content)?
+    let playlist_open: (u64, u64, bool) = match xspf_find_open_tag(xml, 0u64, "playlist") {
+        .Some(found) => found,
+        .None => fail antra.errors.bad_request("XSPF file must contain a <playlist> element"),
+    }
+    if playlist_open.2 {
+        fail antra.errors.bad_request("XSPF file must contain a <trackList> element")
+    }
+    let playlist_close: (u64, u64) = match xspf_find_close_tag(xml, playlist_open.1, "playlist") {
+        .Some(found) => found,
+        .None => fail antra.errors.bad_request("malformed XSPF: unclosed <playlist> element"),
+    }
+    let playlist_xml: str = xml[playlist_open.1..playlist_close.0].clone()
+    let tracklist_open: (u64, u64, bool) = match xspf_find_open_tag(playlist_xml, 0u64, "trackList") {
+        .Some(found) => found,
+        .None => fail antra.errors.bad_request("XSPF file must contain a <trackList> element"),
+    }
+    let header_xml: str = playlist_xml[0..tracklist_open.0].clone()
+    let name: str = match xspf_child_text(header_xml, "title")? {
+        .Some(value) if value.trim().len() > 0u64 => value,
+        _ => playlist_name_from_filename(filename),
+    }
+    let normalized: buf<std.json.Value> = antra.jsonutil.arr()
+    if tracklist_open.2 {
+        return build_import_response(name, move normalized)
+    }
+    let tracklist_close: (u64, u64) = match xspf_find_close_tag(playlist_xml, tracklist_open.1, "trackList") {
+        .Some(found) => found,
+        .None => fail antra.errors.bad_request("malformed XSPF: unclosed <trackList> element"),
+    }
+    let list_xml: str = playlist_xml[tracklist_open.1..tracklist_close.0].clone()
+    let pos: u64 = 0u64
+    while pos < list_xml.len() {
+        let track_open: (u64, u64, bool) = match xspf_find_open_tag(list_xml, pos, "track") {
+            .Some(found) => found,
+            .None => break,
+        }
+        if std.buf.len(normalized) >= MAX_IMPORT_TRACKS {
+            fail antra.errors.bad_request("playlist exceeds maximum track count (${MAX_IMPORT_TRACKS})")
+        }
+        if track_open.2 {
+            fail antra.errors.bad_request("each track requires a non-empty title")
+        }
+        let track_close: (u64, u64) = match xspf_find_close_tag(list_xml, track_open.1, "track") {
+            .Some(found) => found,
+            .None => fail antra.errors.bad_request("malformed XSPF: unclosed <track> element"),
+        }
+        let track_xml: str = list_xml[track_open.1..track_close.0].clone()
+        pos = track_close.1
+        let raw_title: Option<str> = xspf_child_text(track_xml, "title")?
+        let raw_location: Option<str> = xspf_child_text(track_xml, "location")?
+        let title: str = match raw_title {
+            .Some(value) if value.trim().len() > 0u64 => value,
+            _ => match raw_location {
+                .Some(loc) if loc.trim().len() > 0u64 => title_from_location(loc),
+                _ => fail antra.errors.bad_request("each track requires a non-empty title"),
+            },
+        }
+        let artist: Option<str> = match xspf_child_text(track_xml, "creator")? {
+            .Some(value) if value.trim().len() > 0u64 => .Some(value),
+            _ => .None,
+        }
+        let album: Option<str> = match xspf_child_text(track_xml, "album")? {
+            .Some(value) if value.trim().len() > 0u64 => .Some(value),
+            _ => .None,
+        }
+        let duration_ms: Option<i64> = match xspf_child_text(track_xml, "duration")? {
+            .Some(value) if value.trim().len() > 0u64 => match parse_strict_i64(value) {
+                .Some(num) => .Some(num),
+                .None => fail antra.errors.bad_request("track duration_ms must be an integer"),
+            },
+            _ => .None,
+        }
+        antra.jsonutil.push_value(mut normalized, make_normalized_track(title, artist, album, duration_ms)?)
+    }
+    build_import_response(name, move normalized)
+}
+
+pub fn import_playlist_txt(content: [u8], filename: Option<str>) -> std.json.Value fails { antra.errors.AppError } {
+    let text: str = decode_playlist_text(content)?
+    let normalized: buf<std.json.Value> = antra.jsonutil.arr()
+    let line_count: u64 = 0u64
+    for raw_line in text.split("\n") {
+        line_count += 1u64
+        if line_count > MAX_IMPORT_LINES {
+            fail antra.errors.bad_request("playlist exceeds maximum line count (${MAX_IMPORT_LINES})")
+        }
+        let line: str = strip_trailing_cr(raw_line).trim().clone()
+        if line.len() == 0u64 { continue }
+        if std.buf.len(normalized) >= MAX_IMPORT_TRACKS {
+            fail antra.errors.bad_request("playlist exceeds maximum track count (${MAX_IMPORT_TRACKS})")
+        }
+        let split: (Option<str>, str) = split_artist_title(line)
+        antra.jsonutil.push_value(mut normalized, make_normalized_track(split.1, split.0, .None, .None)?)
+    }
+    if std.buf.len(normalized) == 0u64 {
+        fail antra.errors.bad_request("playlist file contains no tracks")
+    }
+    build_import_response(playlist_name_from_filename(filename), move normalized)
+}
+
 pub fn import_playlist_json(content: [u8]) -> std.json.Value fails { antra.errors.AppError } {
     if content.len() > MAX_REQUEST_BYTES { fail antra.errors.bad_request("request body is too large") }
     let parsed: std.json.Value = try { std.json.Value.parse_bytes(content)? } catch { std.json.Bad { .. } => fail antra.errors.bad_request("playlist file must be valid JSON") }
@@ -900,15 +1643,56 @@ pub fn import_playlist_json(content: [u8]) -> std.json.Value fails { antra.error
         .Some(.List { items }) => items,
         _ => fail antra.errors.bad_request("tracks must be a list"),
     }
+    if std.buf.len(tracks) > MAX_IMPORT_TRACKS {
+        fail antra.errors.bad_request("playlist exceeds maximum track count (${MAX_IMPORT_TRACKS})")
+    }
     let normalized: buf<std.json.Value> = antra.jsonutil.arr()
     for i in 0..std.buf.len(tracks) {
         antra.jsonutil.push_value(mut normalized, normalize_import_track(std.buf.get(tracks, i))?)
     }
-    let root: std.json.ObjectBuilder = antra.jsonutil.obj()
-    antra.jsonutil.put_str(mut root, "name", name)
-    antra.jsonutil.put_u64(mut root, "track_count", std.buf.len(tracks))
-    antra.jsonutil.put_value(mut root, "tracks", antra.jsonutil.list(move normalized))
-    antra.jsonutil.finish(move root)
+    build_import_response(name, move normalized)
+}
+
+priv fn check_import_line_limit(content: [u8]) fails { antra.errors.AppError } {
+    let line_count: u64 = 1u64
+    let i: u64 = 0u64
+    let n: u64 = content.len()
+    while i < n {
+        let b: u8 = content[i]
+        if b == 13u8 || b == 10u8 {
+            line_count += 1u64
+            if line_count > MAX_IMPORT_LINES {
+                fail antra.errors.bad_request("playlist exceeds maximum line count (${MAX_IMPORT_LINES})")
+            }
+            if b == 13u8 && i + 1u64 < n && content[i + 1u64] == 10u8 {
+                i += 2u64
+                continue
+            }
+        }
+        i += 1u64
+    }
+}
+
+pub fn import_playlist_bytes(filename: Option<str>, content: [u8]) -> std.json.Value fails { antra.errors.AppError } {
+    if content.len() > MAX_REQUEST_BYTES { fail antra.errors.bad_request("request body is too large") }
+    check_import_line_limit(content)?
+    let ext: str = filename_suffix(filename)
+    if ext == "" || ext == ".json" {
+        return import_playlist_json(content)?
+    }
+    if ext == ".m3u" || ext == ".m3u8" {
+        return import_playlist_m3u(content, filename)?
+    }
+    if ext == ".csv" {
+        return import_playlist_csv(content, filename)?
+    }
+    if ext == ".xspf" {
+        return import_playlist_xspf(content, filename)?
+    }
+    if ext == ".txt" {
+        return import_playlist_txt(content, filename)?
+    }
+    fail antra.errors.bad_request("unsupported playlist format: ${ext}; expected .json, .m3u, .m3u8, .csv, .xspf, or .txt")
 }
 test "multipart file parser extracts the named file part with quoted and unquoted boundaries" {
     let body: str = "--abc\r\nContent-Disposition: form-data; name=\"other\"\r\n\r\nignored\r\n--abc\r\nContent-Disposition: form-data; name=\"file\"; filename=\"p.json\"\r\nContent-Type: application/json\r\n\r\n{\"tracks\":[]}\r\n--abc--\r\n"
@@ -971,6 +1755,183 @@ test "multipart and import parsers reject oversized input" {
     let oversized: Vec<u8> = std.bytes.of_str(std.text.repeat("x", MAX_REQUEST_BYTES + 1u64))
     assert multipart_rejection_code(.Some("multipart/form-data; boundary=abc"), oversized.view_of()) == "bad_request"
     assert import_rejection_code(oversized.view_of()) == "bad_request"
+}
+priv fn import_bytes_encoded(filename: Option<str>, content: str) -> str fails { antra.errors.AppError } {
+    antra.jsonutil.encode(import_playlist_bytes(filename, std.bytes.of_str(content).view_of())?)
+}
+priv fn import_bytes_rejection_code(filename: Option<str>, content: [u8]) -> str {
+    let outcome: Result<std.json.Value, antra.errors.AppError> = try { Result.Ok { value: import_playlist_bytes(filename, content)? } } catch { error => Result.Err { error: error } }
+    match outcome { .Ok { .. } => "", .Err { error } => error.code.clone() }
+}
+test "multipart file upload preserves filename alongside bytes" {
+    let body: str = "--abc\r\nContent-Disposition: form-data; name=\"file\"; filename=\"Road Trip.M3U8\"\r\nContent-Type: audio/x-mpegurl\r\n\r\n#EXTM3U\n\r\n--abc--\r\n"
+    let upload: MultipartUpload = multipart_file_upload(.Some("multipart/form-data; boundary=abc"), std.bytes.of_str(body).view_of())?
+    assert upload.filename == .Some("Road Trip.M3U8")
+    assert std.bytes.to_str(upload.content.view_of())? == "#EXTM3U\n"
+}
+test "playlist export round trips through import for all five formats and m3u" {
+    let tracks_json: str = "{\"tracks\":[{\"title\":\"Song, \\\"One\\\" & <Live>\",\"artists\":[\"A\",\"B\"],\"album\":\"Album One\",\"duration_ms\":123000,\"path\":\"/music/a.flac\"},{\"title\":\"Caf\\u00e9 \\ud83d\\ude00\",\"artist_string\":\"Bj\\u00f6rk\",\"album\":\"\\u4e13\\u8f91\",\"duration_ms\":42000,\"path\":\"/m\\u00fasica/caf\\u00e9.flac\"}],\"format\":\"json\",\"playlist_title\":\"Mix & <Match>\"}"
+    let json_req: PlaylistExportRequest = parse_export_request(std.bytes.of_str(tracks_json).view_of())?
+    let json_out: str = json_content(json_req)
+    let json_imp: std.json.Value = import_playlist_bytes(.Some("mix.json"), std.bytes.of_str(json_out).view_of())?
+    assert (json_imp.get("name")?.as_str() ?? "") == "Mix & <Match>"
+    assert (json_imp.get("track_count")?.as_i64() ?? -1i64) == 2i64
+    let json_t0: std.json.Value = json_imp.get("tracks")?.at(0u64)?
+    assert (json_t0.get("title")?.as_str() ?? "") == "Song, \"One\" & <Live>"
+    assert (json_t0.get("artist_string")?.as_str() ?? "") == "A, B"
+    assert (json_t0.get("album")?.as_str() ?? "") == "Album One"
+    assert (json_t0.get("duration_ms")?.as_i64() ?? -1i64) == 123000i64
+
+    let m3u_out: str = m3u8_content(json_req)
+    for fname in ["mix.m3u8", "mix.m3u", "path/to/MIX.M3U"] {
+        let m3u_imp: std.json.Value = import_playlist_bytes(.Some(fname.clone()), std.bytes.of_str(m3u_out).view_of())?
+        assert (m3u_imp.get("name")?.as_str() ?? "") == "Mix & <Match>"
+        assert (m3u_imp.get("track_count")?.as_i64() ?? -1i64) == 2i64
+        let t0: std.json.Value = m3u_imp.get("tracks")?.at(0u64)?
+        assert (t0.get("title")?.as_str() ?? "") == "Song, \"One\" & <Live>"
+        assert (t0.get("artist_string")?.as_str() ?? "") == "A, B"
+        assert (t0.get("duration_ms")?.as_i64() ?? -1i64) == 123000i64
+        let t1: std.json.Value = m3u_imp.get("tracks")?.at(1u64)?
+        assert (t1.get("title")?.as_str() ?? "") == "Café 😀"
+        assert (t1.get("artist_string")?.as_str() ?? "") == "Björk"
+        assert (t1.get("duration_ms")?.as_i64() ?? -1i64) == 42000i64
+    }
+
+    let csv_out: str = csv_content(json_req)
+    let csv_imp: std.json.Value = import_playlist_bytes(.Some("Road Trip.csv"), std.bytes.of_str(csv_out).view_of())?
+    assert (csv_imp.get("name")?.as_str() ?? "") == "Road Trip"
+    assert (csv_imp.get("track_count")?.as_i64() ?? -1i64) == 2i64
+    let csv_t0: std.json.Value = csv_imp.get("tracks")?.at(0u64)?
+    assert (csv_t0.get("title")?.as_str() ?? "") == "Song, \"One\" & <Live>"
+    assert (csv_t0.get("artist_string")?.as_str() ?? "") == "A, B"
+    assert (csv_t0.get("album")?.as_str() ?? "") == "Album One"
+    assert (csv_t0.get("duration_ms")?.as_i64() ?? -1i64) == 123000i64
+    let csv_t1: std.json.Value = csv_imp.get("tracks")?.at(1u64)?
+    assert (csv_t1.get("title")?.as_str() ?? "") == "Café 😀"
+    assert (csv_t1.get("album")?.as_str() ?? "") == "专辑"
+
+    let xspf_out: str = xspf_content(json_req)
+    let xspf_imp: std.json.Value = import_playlist_bytes(.Some("ignored.xspf"), std.bytes.of_str(xspf_out).view_of())?
+    assert (xspf_imp.get("name")?.as_str() ?? "") == "Mix & <Match>"
+    assert (xspf_imp.get("track_count")?.as_i64() ?? -1i64) == 2i64
+    let xspf_t0: std.json.Value = xspf_imp.get("tracks")?.at(0u64)?
+    assert (xspf_t0.get("title")?.as_str() ?? "") == "Song, \"One\" & <Live>"
+    assert (xspf_t0.get("artist_string")?.as_str() ?? "") == "A, B"
+    assert (xspf_t0.get("duration_ms")?.as_i64() ?? -1i64) == 123000i64
+    let xspf_t1: std.json.Value = xspf_imp.get("tracks")?.at(1u64)?
+    assert (xspf_t1.get("title")?.as_str() ?? "") == "Café 😀"
+    assert (xspf_t1.get("artist_string")?.as_str() ?? "") == "Björk"
+
+    let txt_out: str = txt_content(json_req)
+    let txt_imp: std.json.Value = import_playlist_bytes(.Some("Favorites.txt"), std.bytes.of_str(txt_out).view_of())?
+    assert (txt_imp.get("name")?.as_str() ?? "") == "Favorites"
+    assert (txt_imp.get("track_count")?.as_i64() ?? -1i64) == 2i64
+    let txt_t0: std.json.Value = txt_imp.get("tracks")?.at(0u64)?
+    assert (txt_t0.get("title")?.as_str() ?? "") == "Song, \"One\" & <Live>"
+    assert (txt_t0.get("artist_string")?.as_str() ?? "") == "A, B"
+    let txt_t1: std.json.Value = txt_imp.get("tracks")?.at(1u64)?
+    assert (txt_t1.get("title")?.as_str() ?? "") == "Café 😀"
+    assert (txt_t1.get("artist_string")?.as_str() ?? "") == "Björk"
+}
+test "m3u csv xspf and txt importers handle comments bom multiline and fallbacks" {
+    let m3u_plain: str = "# a comment\r\n/music/Artist Track.flac\r\nhttps://example.test/stream/MySong.mp3?token=1\r\n#EXTINF:12.5,Band - Track - Live\r\n/music/live.flac\r\n"
+    let m3u_imp: std.json.Value = import_playlist_bytes(.Some("simple.m3u"), std.bytes.of_str(m3u_plain).view_of())?
+    assert (m3u_imp.get("name")?.as_str() ?? "") == "simple"
+    assert (m3u_imp.get("track_count")?.as_i64() ?? -1i64) == 3i64
+    assert (m3u_imp.get("tracks")?.at(0u64)?.get("title")?.as_str() ?? "") == "Artist Track"
+    assert (m3u_imp.get("tracks")?.at(1u64)?.get("title")?.as_str() ?? "") == "MySong"
+    assert (m3u_imp.get("tracks")?.at(2u64)?.get("title")?.as_str() ?? "") == "Track - Live"
+    assert (m3u_imp.get("tracks")?.at(2u64)?.get("artist_string")?.as_str() ?? "") == "Band"
+    assert (m3u_imp.get("tracks")?.at(2u64)?.get("duration_ms")?.as_i64() ?? -1i64) == 12500i64
+
+    let m3u_empty_header: str = import_bytes_encoded(.Some("empty.m3u8"), "#EXTM3U\n#PLAYLIST:Blank\n")?
+    assert m3u_empty_header == "{\"name\":\"Blank\",\"track_count\":0,\"tracks\":[]}"
+
+    let bom_csv: Vec<u8> = Vec.new()
+    bom_csv.push(0xEFu8)
+    bom_csv.push(0xBBu8)
+    bom_csv.push(0xBFu8)
+    for b in std.bytes.of_str("title,artist,album,duration_ms,path\r\n\"Line1\nLine2\",Art,\"Al\",,\r\n").view_of() {
+        bom_csv.push(b)
+    }
+    let csv_imp: std.json.Value = import_playlist_bytes(.Some("bom.csv"), bom_csv.view_of())?
+    assert (csv_imp.get("track_count")?.as_i64() ?? -1i64) == 1i64
+    assert (csv_imp.get("tracks")?.at(0u64)?.get("title")?.as_str() ?? "") == "Line1\nLine2"
+    assert (csv_imp.get("tracks")?.at(0u64)?.get("album")?.as_str() ?? "") == "Al"
+
+    let xspf_album: str = "<?xml version=\"1.0\"?><playlist version=\"1\"><!-- <title>Nope</title> --><trackList><track><title>T &amp; &apos;1&apos;</title><creator>C</creator><album>My Album</album><duration>5000</duration><location>/a.flac</location></track><track><location>/music/Fallback.mp3</location></track></trackList></playlist>"
+    let xspf_imp: std.json.Value = import_playlist_bytes(.Some("album.xspf"), std.bytes.of_str(xspf_album).view_of())?
+    assert (xspf_imp.get("name")?.as_str() ?? "") == "album"
+    assert (xspf_imp.get("track_count")?.as_i64() ?? -1i64) == 2i64
+    assert (xspf_imp.get("tracks")?.at(0u64)?.get("title")?.as_str() ?? "") == "T & '1'"
+    assert (xspf_imp.get("tracks")?.at(0u64)?.get("album")?.as_str() ?? "") == "My Album"
+    assert (xspf_imp.get("tracks")?.at(0u64)?.get("duration_ms")?.as_i64() ?? -1i64) == 5000i64
+    assert (xspf_imp.get("tracks")?.at(1u64)?.get("title")?.as_str() ?? "") == "Fallback"
+
+    let txt_mixed: str = "\r\n  \nArtist - Title\r\nSolo Track\n\n"
+    let txt_imp: std.json.Value = import_playlist_bytes(.Some("list.txt"), std.bytes.of_str(txt_mixed).view_of())?
+    assert (txt_imp.get("track_count")?.as_i64() ?? -1i64) == 2i64
+    assert (txt_imp.get("tracks")?.at(0u64)?.get("artist_string")?.as_str() ?? "") == "Artist"
+    assert (txt_imp.get("tracks")?.at(1u64)?.get("title")?.as_str() ?? "") == "Solo Track"
+    assert txt_imp.get("tracks")?.at(1u64)?.get("artist_string")?.is_null()
+}
+test "multi-format playlist import rejects unsupported empty malformed and oversized files" {
+    assert import_bytes_rejection_code(.Some("mix.xml"), b"<playlist/>") == "bad_request"
+    assert import_bytes_rejection_code(.Some("mix.m3u8"), b"") == "bad_request"
+    assert import_bytes_rejection_code(.Some("mix.m3u8"), b"   \r\n") == "bad_request"
+    assert import_bytes_rejection_code(.Some("mix.m3u8"), b"# just a comment\n") == "bad_request"
+    assert import_bytes_rejection_code(.Some("mix.csv"), b"") == "bad_request"
+    assert import_bytes_rejection_code(.Some("mix.csv"), b"artist,album\nA,B\n") == "bad_request"
+    assert import_bytes_rejection_code(.Some("mix.csv"), b"title,duration_ms\nSong,nope\n") == "bad_request"
+    assert import_bytes_rejection_code(.Some("mix.csv"), b"title\n\"unclosed\n") == "bad_request"
+    assert import_bytes_rejection_code(.Some("mix.csv"), b"title\n\"bad\"x\n") == "bad_request"
+    assert import_bytes_rejection_code(.Some("mix.csv"), b"title\nfoo\"bar\n") == "bad_request"
+    assert import_bytes_rejection_code(.Some("mix.csv"), b"title,artist\n,Artist\n") == "bad_request"
+    assert import_bytes_encoded(.Some("empty.csv"), "title,artist\n \n")? == "{\"name\":\"empty\",\"track_count\":0,\"tracks\":[]}"
+    assert import_bytes_rejection_code(.Some("mix.xspf"), b"not xml") == "bad_request"
+    assert import_bytes_rejection_code(.Some("mix.xspf"), b"<playlist></playlist>") == "bad_request"
+    assert import_bytes_rejection_code(.Some("mix.xspf"), b"<playlist><trackList><track><title>x</track></trackList></playlist>") == "bad_request"
+    assert import_bytes_rejection_code(.Some("mix.xspf"), b"<playlist><trackList><track><title>x</title><duration>abc</duration></track></trackList></playlist>") == "bad_request"
+    assert import_bytes_rejection_code(.Some("mix.xspf"), b"<playlist><trackList><track/></trackList></playlist>") == "bad_request"
+    assert import_bytes_rejection_code(.Some("mix.txt"), b"   \n\t\r\n") == "bad_request"
+    let bad_utf8: Vec<u8> = Vec.new()
+    bad_utf8.push(0xFFu8)
+    bad_utf8.push(0xFEu8)
+    assert import_bytes_rejection_code(.Some("mix.txt"), bad_utf8.view_of()) == "bad_request"
+
+    // Quoted semicolon in multipart filename must not truncate extension and misroute to JSON
+    let semi_body: str = "--abc\r\nContent-Disposition: form-data; name=\"file\"; filename=\"a;b.csv\"\r\nContent-Type: text/csv\r\n\r\ntitle,artist\nSong,Art\n\r\n--abc--\r\n"
+    let semi_upload: MultipartUpload = multipart_file_upload(.Some("multipart/form-data; boundary=abc"), std.bytes.of_str(semi_body).view_of())?
+    assert semi_upload.filename == .Some("a;b.csv")
+    let semi_imp: std.json.Value = import_playlist_bytes(semi_upload.filename, semi_upload.content.view_of())?
+    assert (semi_imp.get("name")?.as_str() ?? "") == "a;b"
+    assert (semi_imp.get("track_count")?.as_i64() ?? -1i64) == 1i64
+
+    // Nested same-name tags inside <extension> must not shadow direct XSPF children
+    let xspf_nested: str = "<playlist version=\"1\"><extension application=\"x\"><title>ExtTitle</title></extension><title>RealList</title><trackList><track><extension application=\"y\"><title>Meta</title></extension><title>Real</title><creator>Art</creator></track></trackList></playlist>"
+    let xspf_nested_imp: std.json.Value = import_playlist_bytes(.Some("nested.xspf"), std.bytes.of_str(xspf_nested).view_of())?
+    assert (xspf_nested_imp.get("name")?.as_str() ?? "") == "RealList"
+    assert (xspf_nested_imp.get("tracks")?.at(0u64)?.get("title")?.as_str() ?? "") == "Real"
+
+    // Track and line count bounds
+    let too_many_csv: str = "title\n"
+    too_many_csv.push(std.text.repeat("a\n", MAX_IMPORT_TRACKS + 1u64))
+    assert import_bytes_rejection_code(.Some("big.csv"), std.bytes.of_str(too_many_csv).view_of()) == "bad_request"
+    let too_many_json: str = "{\"tracks\":["
+    too_many_json.push(std.text.repeat("{\"title\":\"a\"},", MAX_IMPORT_TRACKS))
+    too_many_json.push("{\"title\":\"b\"}]}")
+    assert import_bytes_rejection_code(.Some("big.json"), std.bytes.of_str(too_many_json).view_of()) == "bad_request"
+    let too_many_lines: str = std.text.repeat("\n", MAX_IMPORT_LINES + 1u64)
+    assert import_bytes_rejection_code(.Some("big.txt"), std.bytes.of_str(too_many_lines).view_of()) == "bad_request"
+    assert import_bytes_rejection_code(.Some("big.m3u8"), std.bytes.of_str(too_many_lines).view_of()) == "bad_request"
+    let too_many_json_lines: str = "{\"tracks\":["
+    too_many_json_lines.push(too_many_lines)
+    too_many_json_lines.push("]}")
+    assert import_bytes_rejection_code(.Some("big.json"), std.bytes.of_str(too_many_json_lines).view_of()) == "bad_request"
+    let too_many_xspf_lines: str = "<playlist><trackList>"
+    too_many_xspf_lines.push(too_many_lines)
+    too_many_xspf_lines.push("</trackList></playlist>")
+    assert import_bytes_rejection_code(.Some("big.xspf"), std.bytes.of_str(too_many_xspf_lines).view_of()) == "bad_request"
 }
 test "json exporter emits stable golden bytes with missing optional fields" {
     let tracks: buf<std.json.Value> = antra.jsonutil.arr()
