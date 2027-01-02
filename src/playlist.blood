@@ -1278,11 +1278,15 @@ priv fn parse_csv_records(text: str) -> Vec<Vec<str>> fails { antra.errors.AppEr
                 fail antra.errors.bad_request("malformed CSV: unexpected character after closing quote")
             }
         } else {
-            if b == 34u8 && !field_started {
-                in_quotes = true
-                field_started = true
-                i += 1u64
-                chunk_start = i
+            if b == 34u8 {
+                if !field_started {
+                    in_quotes = true
+                    field_started = true
+                    i += 1u64
+                    chunk_start = i
+                } else {
+                    fail antra.errors.bad_request("malformed CSV: unexpected quote in unquoted field")
+                }
             } else if b == 44u8 {
                 if chunk_start < i { field.push(text[chunk_start..i].clone()) }
                 row.push(field.clone())
@@ -1649,8 +1653,29 @@ pub fn import_playlist_json(content: [u8]) -> std.json.Value fails { antra.error
     build_import_response(name, move normalized)
 }
 
+priv fn check_import_line_limit(content: [u8]) fails { antra.errors.AppError } {
+    let line_count: u64 = 1u64
+    let i: u64 = 0u64
+    let n: u64 = content.len()
+    while i < n {
+        let b: u8 = content[i]
+        if b == 13u8 || b == 10u8 {
+            line_count += 1u64
+            if line_count > MAX_IMPORT_LINES {
+                fail antra.errors.bad_request("playlist exceeds maximum line count (${MAX_IMPORT_LINES})")
+            }
+            if b == 13u8 && i + 1u64 < n && content[i + 1u64] == 10u8 {
+                i += 2u64
+                continue
+            }
+        }
+        i += 1u64
+    }
+}
+
 pub fn import_playlist_bytes(filename: Option<str>, content: [u8]) -> std.json.Value fails { antra.errors.AppError } {
     if content.len() > MAX_REQUEST_BYTES { fail antra.errors.bad_request("request body is too large") }
+    check_import_line_limit(content)?
     let ext: str = filename_suffix(filename)
     if ext == "" || ext == ".json" {
         return import_playlist_json(content)?
@@ -1860,6 +1885,7 @@ test "multi-format playlist import rejects unsupported empty malformed and overs
     assert import_bytes_rejection_code(.Some("mix.csv"), b"title,duration_ms\nSong,nope\n") == "bad_request"
     assert import_bytes_rejection_code(.Some("mix.csv"), b"title\n\"unclosed\n") == "bad_request"
     assert import_bytes_rejection_code(.Some("mix.csv"), b"title\n\"bad\"x\n") == "bad_request"
+    assert import_bytes_rejection_code(.Some("mix.csv"), b"title\nfoo\"bar\n") == "bad_request"
     assert import_bytes_rejection_code(.Some("mix.csv"), b"title,artist\n,Artist\n") == "bad_request"
     assert import_bytes_encoded(.Some("empty.csv"), "title,artist\n \n")? == "{\"name\":\"empty\",\"track_count\":0,\"tracks\":[]}"
     assert import_bytes_rejection_code(.Some("mix.xspf"), b"not xml") == "bad_request"
@@ -1898,6 +1924,14 @@ test "multi-format playlist import rejects unsupported empty malformed and overs
     let too_many_lines: str = std.text.repeat("\n", MAX_IMPORT_LINES + 1u64)
     assert import_bytes_rejection_code(.Some("big.txt"), std.bytes.of_str(too_many_lines).view_of()) == "bad_request"
     assert import_bytes_rejection_code(.Some("big.m3u8"), std.bytes.of_str(too_many_lines).view_of()) == "bad_request"
+    let too_many_json_lines: str = "{\"tracks\":["
+    too_many_json_lines.push(too_many_lines)
+    too_many_json_lines.push("]}")
+    assert import_bytes_rejection_code(.Some("big.json"), std.bytes.of_str(too_many_json_lines).view_of()) == "bad_request"
+    let too_many_xspf_lines: str = "<playlist><trackList>"
+    too_many_xspf_lines.push(too_many_lines)
+    too_many_xspf_lines.push("</trackList></playlist>")
+    assert import_bytes_rejection_code(.Some("big.xspf"), std.bytes.of_str(too_many_xspf_lines).view_of()) == "bad_request"
 }
 test "json exporter emits stable golden bytes with missing optional fields" {
     let tracks: buf<std.json.Value> = antra.jsonutil.arr()
