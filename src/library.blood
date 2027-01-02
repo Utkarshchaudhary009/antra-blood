@@ -303,7 +303,7 @@ priv fn lower_ext(path: str) -> str {
 
 priv fn is_supported_audio(name: str) -> bool {
     let ext: str = lower_ext(name)
-    ext == ".flac" || ext == ".mp3" || ext == ".aac" || ext == ".m4a" || ext == ".mp4" || ext == ".opus"
+    ext == ".flac" || ext == ".wav" || ext == ".mp3" || ext == ".aac" || ext == ".m4a" || ext == ".mp4" || ext == ".opus"
 }
 
 priv fn path_stem(name: str) -> str {
@@ -1158,9 +1158,13 @@ priv fn read_tag_tail(path: str, max_bytes: u64) -> std.bytes.Bytes needs { std.
     read_tag_window(path, max_bytes, true)
 }
 
+priv fn is_taggable_audio_ext(ext: str) -> bool {
+    ext == ".flac" || ext == ".mp3" || ext == ".m4a" || ext == ".mp4"
+}
+
 priv fn read_tag_fields(path: str) -> TagFields needs { std.sys.Fs } {
     let ext: str = lower_ext(path)
-    if ext != ".flac" && ext != ".mp3" && ext != ".m4a" && ext != ".mp4" { return empty_tags() }
+    if !is_taggable_audio_ext(ext) { return empty_tags() }
     let bytes: std.bytes.Bytes = read_tag_prefix(path, 262144u64)
     if ext == ".flac" {
         parse_flac_tags(bytes.view_of())
@@ -1189,7 +1193,7 @@ priv fn path_has_segment(path: str, wanted: str) -> bool {
 
 priv fn quality_rank(path: str) -> i32 {
     let ext: str = lower_ext(path)
-    if ext == ".flac" { 3i32 }
+    if ext == ".flac" || ext == ".wav" { 3i32 }
     else if ext == ".m4a" || ext == ".mp4" { 2i32 }
     else if ext == ".mp3" || ext == ".aac" || ext == ".opus" { 1i32 }
     else { 0i32 }
@@ -1359,6 +1363,11 @@ priv fn cmp_comp_member(a: CompMember, b: CompMember) -> std.Ordering {
 priv fn cmp_track_canonical(a: TrackEntry, b: TrackEntry) -> std.Ordering {
     if a.quality_rank != b.quality_rank {
         return if a.quality_rank > b.quality_rank { .Less } else { .Greater }
+    }
+    let a_taggable: bool = is_taggable_audio_ext(lower_ext(a.path))
+    let b_taggable: bool = is_taggable_audio_ext(lower_ext(b.path))
+    if a_taggable != b_taggable {
+        return if a_taggable { .Less } else { .Greater }
     }
     if a.under_albums != b.under_albums {
         return if a.under_albums { .Less } else { .Greater }
@@ -2344,7 +2353,10 @@ pub fn dedupe_duplicate_albums_with_mode(
                 }
                 match match_idx {
                     .Some(idx_pos) => {
-                        if track.quality_rank > canonical_tracks[idx_pos].quality_rank || mode == .FullAlbums {
+                        let dup_beats_untaggable: bool = track.quality_rank == canonical_tracks[idx_pos].quality_rank
+                            && is_taggable_audio_ext(lower_ext(track.path))
+                            && !is_taggable_audio_ext(lower_ext(canonical_tracks[idx_pos].path))
+                        if track.quality_rank > canonical_tracks[idx_pos].quality_rank || dup_beats_untaggable || mode == .FullAlbums {
                             kept_for_quality = kept_for_quality + 1u64
                         } else {
                             let (ok, sc_del): (bool, u64) = delete_track_bundle_counted(track.path, root_resolved)
@@ -2621,7 +2633,7 @@ pub fn inspect_file(
     let stem: str = path_stem(path)
     let lrc: bool = file_exists("${stem}.lrc")
     let txt: bool = file_exists("${stem}.txt")
-    let taggable: bool = ext == ".mp3" || ext == ".flac" || ext == ".m4a" || ext == ".mp4"
+    let taggable: bool = is_taggable_audio_ext(ext)
     let tags: TagFields = read_tag_fields(path)
     FileInspection {
         path: path,
@@ -2743,6 +2755,17 @@ test "inspect file reports sidecars and exact summary keys for present and absen
         let guarded: FileInspection = inspect_file("/lib", "Album/Three.mp3")?
         assert !guarded.sidecar_lrc
         assert !guarded.sidecar_txt
+
+        std.sys.Fs.write("/lib/Album/Four.wav", std.bytes.of_str("RIFF....WAVE"))?
+        let wav_info: str = antra.jsonutil.encode(inspect_value(inspect_file("/lib", "Album/Four.wav")?))
+        let expected_wav: str = "{\"path\":\"/lib/Album/Four.wav\",\"exists\":true,\"ext\":\".wav\",\"embedded_artwork\":false,\"embedded_lyrics\":false,\"synced_lyrics\":false,\"sidecar_lrc\":false,\"sidecar_txt\":false,\"album\":null,\"title\":null,\"artist\":null,\"taggable_format\":false}"
+        assert wav_info == expected_wav
+        assert quality_rank("/lib/Album/Four.wav") == 3i32
+        assert !is_taggable_audio_ext(".wav")
+        assert is_taggable_audio_ext(".flac")
+        let older_wav: TrackEntry = TrackEntry { path: "/lib/Albums/A/B/t.wav", identity: "title_artist:t|a", identity_keys: Vec.new<str>(), title: "t", artist: "A", quality_rank: 3i32, under_albums: true, mtime_ns: 1i64, depth_parts: 4u64 }
+        let newer_flac: TrackEntry = TrackEntry { path: "/lib/A/B/t.flac", identity: "title_artist:t|a", identity_keys: Vec.new<str>(), title: "t", artist: "A", quality_rank: 3i32, under_albums: false, mtime_ns: 99i64, depth_parts: 4u64 }
+        assert cmp_track_canonical(newer_flac, older_wav) == .Less
     }
 }
 
