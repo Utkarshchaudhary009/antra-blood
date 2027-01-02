@@ -882,8 +882,8 @@ priv fn handle_playlist_export(
 }
 
 priv fn handle_playlist_import(req: http.Request, request_id: str) -> http.Response {
-    let file: Vec<u8> = try { antra.playlist.multipart_file(req.header("Content-Type"), req.body_bytes())? } catch { error => return error_response_with_id(error, request_id) }
-    let parsed: std.json.Value = try { antra.playlist.import_playlist_json(file.view_of())? } catch { error => return error_response_with_id(error, request_id) }
+    let upload: antra.playlist.MultipartUpload = try { antra.playlist.multipart_file_upload(req.header("Content-Type"), req.body_bytes())? } catch { error => return error_response_with_id(error, request_id) }
+    let parsed: std.json.Value = try { antra.playlist.import_playlist_bytes(upload.filename, upload.content.view_of())? } catch { error => return error_response_with_id(error, request_id) }
     http.Response.json(200u16, parsed)
 }
 
@@ -3146,6 +3146,42 @@ test "playlist import route rejects invalid playlist payloads with exact envelop
         assert bad_field.status == 400u16
         assert_error_headers(bad_field, "imp-field")
         assert response_text(bad_field) == "{\"error\":{\"code\":\"bad_request\",\"message\":\"track artists must be a string or list of strings\",\"details\":null},\"request_id\":\"imp-field\"}"
+        let unsupported: http.Response = import_call("imp-ext", "multipart/form-data; boundary=b", "--b\r\nContent-Disposition: form-data; name=\"file\"; filename=\"mix.xml\"\r\nContent-Type: application/xml\r\n\r\n<playlist/>\r\n--b--\r\n")
+        assert unsupported.status == 400u16
+        assert_error_headers(unsupported, "imp-ext")
+        assert response_text(unsupported).contains("\"message\":\"unsupported playlist format: .xml;")
+        let empty_m3u: http.Response = import_call("imp-empty-m3u", "multipart/form-data; boundary=b", "--b\r\nContent-Disposition: form-data; name=\"file\"; filename=\"mix.m3u8\"\r\nContent-Type: audio/x-mpegurl\r\n\r\n\r\n--b--\r\n")
+        assert empty_m3u.status == 400u16
+        assert_error_headers(empty_m3u, "imp-empty-m3u")
+        assert response_text(empty_m3u) == "{\"error\":{\"code\":\"bad_request\",\"message\":\"playlist file is empty\",\"details\":null},\"request_id\":\"imp-empty-m3u\"}"
+    }
+}
+
+test "playlist export round trips through import route for all supported formats" {
+    provide { std.sys.Env.Test, std.sys.Clock.Fixed, std.sys.MemFs, std.sys.Process.Test, antra.upstream.StubUpstreamHttp, AntraApp } {
+        for fmt in ["json", "m3u8", "csv", "xspf", "txt"] {
+            let export_body: str = "{\"tracks\":[{\"title\":\"Song & \\\"One\\\"\",\"artists\":[\"Artist\"],\"album\":\"Album\",\"duration_ms\":123000,\"path\":\"/music/song.flac\"}],\"format\":\"${fmt}\",\"playlist_title\":\"Road Trip\"}"
+            let exp: http.Response = export_call("rt-exp-${fmt}", export_body)
+            assert exp.status == 200u16
+            let exported: str = response_text(exp)
+            let upload_name: str = "Road Trip.${fmt}"
+            let body: str = "--b\r\nContent-Disposition: form-data; name=\"file\"; filename=\"${upload_name}\"\r\nContent-Type: application/octet-stream\r\n\r\n${exported}\r\n--b--\r\n"
+            let imp: http.Response = import_call("rt-imp-${fmt}", "multipart/form-data; boundary=b", body)
+            assert imp.status == 200u16
+            assert imp.header("Content-Type") == .Some("application/json")
+            let parsed: std.json.Value = std.json.Value.parse(response_text(imp))?
+            assert (parsed.get("name")?.as_str() ?? "") == "Road Trip"
+            assert (parsed.get("track_count")?.as_i64() ?? -1i64) == 1i64
+            let track: std.json.Value = parsed.get("tracks")?.at(0u64)?
+            assert (track.get("title")?.as_str() ?? "") == "Song & \"One\""
+            assert (track.get("artist_string")?.as_str() ?? "") == "Artist"
+            if fmt == "csv" || fmt == "json" {
+                assert (track.get("album")?.as_str() ?? "") == "Album"
+            }
+            if fmt != "txt" {
+                assert (track.get("duration_ms")?.as_i64() ?? -1i64) == 123000i64
+            }
+        }
     }
 }
 
