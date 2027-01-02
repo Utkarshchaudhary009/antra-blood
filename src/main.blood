@@ -1720,8 +1720,8 @@ test "serve answers health on an ephemeral port and stops cleanly" {
         }
         let _ = std.sync.Atomic.into_inner<bool>(move done)
         assert reply.starts_with("HTTP/1.1 200 OK\r\n")
-        assert reply.contains("\"status\":\"degraded\"")
-        assert reply.contains("\"engine\":{\"engine_path\":\"/missing-engine\",\"engine_found\":false,\"available\":false")
+        assert reply.contains("\"status\":\"ok\"")
+        assert reply.contains("\"engine\":{\"engine_path\":\"/missing-engine\",\"engine_found\":false,\"available\":true")
         assert reply.contains("\"library_configured\":true")
         assert !reply.contains("/srv/music")
     }

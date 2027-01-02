@@ -55,10 +55,19 @@ pub fn unavailable_reason(key: str) -> str {
     "feature is not fully ported to the Blood-native engine"
 }
 
+pub fn has_native_features() -> bool {
+    for spec in registry() {
+        if spec.native {
+            return true
+        }
+    }
+    false
+}
+
 pub fn feature_map(engine_path: str, engine_found: bool) -> std.json.Value {
     let map: std.json.ObjectBuilder = antra.jsonutil.obj()
     for spec in registry() {
-        let available: bool = engine_found && spec.native
+        let available: bool = spec.native
         let state: std.json.ObjectBuilder = antra.jsonutil.obj()
         antra.jsonutil.put_bool(mut state, "available", available)
         if !available {
@@ -73,10 +82,10 @@ pub fn feature_map(engine_path: str, engine_found: bool) -> std.json.Value {
     antra.jsonutil.finish(move map)
 }
 
-pub fn feature_flags(engine_found: bool) -> std.json.Value {
+pub fn feature_flags(_engine_found: bool) -> std.json.Value {
     let flags: std.json.ObjectBuilder = antra.jsonutil.obj()
     for spec in registry() {
-        antra.jsonutil.put_bool(mut flags, spec.key, engine_found && spec.native)
+        antra.jsonutil.put_bool(mut flags, spec.key, spec.native)
     }
     antra.jsonutil.finish(move flags)
 }
@@ -85,7 +94,7 @@ pub fn engine_status_value(engine_path: str, engine_found: bool) -> std.json.Val
     let o: std.json.ObjectBuilder = antra.jsonutil.obj()
     antra.jsonutil.put_str(mut o, "engine_path", engine_path)
     antra.jsonutil.put_bool(mut o, "engine_found", engine_found)
-    antra.jsonutil.put_bool(mut o, "available", engine_found)
+    antra.jsonutil.put_bool(mut o, "available", has_native_features())
     antra.jsonutil.put_value(mut o, "features", feature_map(engine_path, engine_found))
     antra.jsonutil.finish(move o)
 }
@@ -142,24 +151,22 @@ test "feature unavailable reasons distinguish unported partial and unknown keys"
     assert unavailable_reason("") == "feature is not fully ported to the Blood-native engine"
 }
 
-test "feature map encodes exact availability and error keys in registry order" {
+test "feature map keeps native features available regardless of legacy engine path" {
     let native_on: str = "{\"available\":true}"
+    let expected: str = "{\"search\":${native_on},\"metadata\":${native_on},\"discography\":${native_on},\"discovery\":${native_on},\"availability\":${native_on},\"library\":${native_on},\"cleanup\":${native_on},\"files\":${native_on},\"lyrics\":${native_on},\"tagger\":${native_on},\"playlist\":${native_on},\"loudness\":${native_on}}"
     let found_engine: str = antra.jsonutil.encode(feature_map("/engine", true))
-    let found_expected: str = "{\"search\":${native_on},\"metadata\":${native_on},\"discography\":${native_on},\"discovery\":${native_on},\"availability\":${native_on},\"library\":${native_on},\"cleanup\":${native_on},\"files\":${native_on},\"lyrics\":${native_on},\"tagger\":${native_on},\"playlist\":${native_on},\"loudness\":${native_on}}"
-    assert found_engine == found_expected
+    assert found_engine == expected
 
-    let missing_err: str = "{\"available\":false,\"error\":\"engine not found: /missing/../engine\"}"
     let missing_engine: str = antra.jsonutil.encode(feature_map("/missing/../engine", false))
-    let missing_expected: str = "{\"search\":${missing_err},\"metadata\":${missing_err},\"discography\":${missing_err},\"discovery\":${missing_err},\"availability\":${missing_err},\"library\":${missing_err},\"cleanup\":${missing_err},\"files\":${missing_err},\"lyrics\":${missing_err},\"tagger\":${missing_err},\"playlist\":${missing_err},\"loudness\":${missing_err}}"
-    assert missing_engine == missing_expected
+    assert missing_engine == expected
     assert !found_engine.contains("\"playlist\":{\"available\":true,\"error\"")
     assert !found_engine.contains("\"library\":{\"available\":true,\"error\"")
     assert !found_engine.contains("\"cleanup\":{\"available\":true,\"error\"")
+    assert has_native_features()
 }
 
-test "feature flags encode flat booleans matching engine availability" {
-    let found: str = antra.jsonutil.encode(feature_flags(true))
-    assert found == "{\"search\":true,\"metadata\":true,\"discography\":true,\"discovery\":true,\"availability\":true,\"library\":true,\"cleanup\":true,\"files\":true,\"lyrics\":true,\"tagger\":true,\"playlist\":true,\"loudness\":true}"
-    let missing: str = antra.jsonutil.encode(feature_flags(false))
-    assert missing == "{\"search\":false,\"metadata\":false,\"discography\":false,\"discovery\":false,\"availability\":false,\"library\":false,\"cleanup\":false,\"files\":false,\"lyrics\":false,\"tagger\":false,\"playlist\":false,\"loudness\":false}"
+test "feature flags encode flat booleans for native features regardless of engine path" {
+    let expected: str = "{\"search\":true,\"metadata\":true,\"discography\":true,\"discovery\":true,\"availability\":true,\"library\":true,\"cleanup\":true,\"files\":true,\"lyrics\":true,\"tagger\":true,\"playlist\":true,\"loudness\":true}"
+    assert antra.jsonutil.encode(feature_flags(true)) == expected
+    assert antra.jsonutil.encode(feature_flags(false)) == expected
 }
