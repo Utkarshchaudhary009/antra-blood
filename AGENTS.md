@@ -13,7 +13,7 @@ Blood-native rewrite of the Antra API and its Cloudflare quick-tunnel workflow.
 
 ## Toolchain & lint notes
 
-- Pinned toolchain: Blood `0.0.22` (matching CI and `package.lock`).
+- Pinned toolchain: Blood `0.0.30` (matching CI and `package.lock`).
 - Toolchain docs: `blood guide`, `blood guide std`, `blood --help`.
 - The `.blood` store is local and ignored; `package.lock` pins the `http` dependency graph.
 - `blood-lint.json` keeps `{"allow": ["unwired_export"]}` because library/API helpers and inline test fixtures are currently exported in single-file modules (`src/*.blood`). Narrow this suppression only after separating inline tests and test fixtures from production exports.

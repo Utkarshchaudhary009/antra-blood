@@ -8073,7 +8073,7 @@ test "p68c opt-in live metadata probe is skipped unless ANTRA_LIVE_SMOKE=1" {
         let upstream_cfg: antra.upstream.UpstreamConfig = antra.upstream.UpstreamConfig.from_settings(settings)
         let sp_cache: SpotifyTokenCache = new_spotify_token_cache()
         defer release_spotify_token_cache(move sp_cache)
-        provide { http.DnsLookup, http.ClientFetch(http.ClientFetchConfig.default()) } {
+        provide { tls.Unaudited, http.DnsLookup, http.ClientFetch(http.ClientFetchConfig.default()) } {
             provide { antra.upstream.PublicHostLookup } {
                 provide { antra.upstream.LiveUpstreamHttp(upstream_cfg) } {
                     let resp: MetadataResponse = resolve_metadata(

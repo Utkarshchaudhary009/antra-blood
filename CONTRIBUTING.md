@@ -14,11 +14,11 @@ Thank you for contributing. Keep changes focused, minimal, and verified locally.
 
 ## Local verification
 
-Install the pinned Blood toolchain (`0.0.22`, matching CI and `package.lock`):
+Install the pinned Blood toolchain (`0.0.30`, matching CI and `package.lock`):
 
 ```sh
-curl -fsSLO https://raw.githubusercontent.com/anomalyco/blood/v0.0.22/tools/install/install.sh
-sh install.sh --version 0.0.22
+curl -fsSLO https://raw.githubusercontent.com/anomalyco/blood/v0.0.30/tools/install/install.sh
+sh install.sh --version 0.0.30
 export PATH="$HOME/.blood/bin:$PATH"
 ```
 

@@ -182,6 +182,7 @@ Unported behavior returns truthful `503 feature_unavailable` instead of guessing
 - **multi-worker scaling**: single-process service with optional job snapshots under `ANTRA_JOBS_DIR`; library/job work runs synchronously inside the serving process.
 - **docs/openapi**: `/docs` and `/openapi.json` return 404.
 - **tunnel**: `antra tunnel` and `.github/workflows/afterlife-tunnel.yml` replace the workflow logic; a live GitHub `workflow_dispatch` dry run remains an operational check.
+- **TLS backend**: pinned to Blood `0.0.30` using the explicit pure-Blood `tls.Unaudited` layer (no FFI), matching the TLS implementation previously wired implicitly in Blood `0.0.22`. Migrating to `tls.awslc` (`allow_ffi: true`) has not been done yet.
 
 ## Project docs
 

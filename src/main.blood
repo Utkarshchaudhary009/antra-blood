@@ -131,7 +131,7 @@ pub fn cli_command(args: Vec<str>) -> u8 needs { std.sys.Env, std.sys.Stdio, std
 priv fn cli_live_command(args: Vec<str>) -> u8 needs { std.sys.Host } {
     let settings: antra.config.Settings = antra.config.load()
     let upstream_cfg: antra.upstream.UpstreamConfig = antra.download.download_upstream_config(settings)
-    provide { http.DnsLookup, http.ClientFetch(http.ClientFetchConfig.default()) } {
+    provide { tls.Unaudited, http.DnsLookup, http.ClientFetch(http.ClientFetchConfig.default()) } {
         provide { antra.upstream.PublicHostLookup } {
             provide { antra.upstream.LiveUpstreamHttp(upstream_cfg) } {
                 cli_command(args)
@@ -772,6 +772,7 @@ priv fn download_table(
 priv fn open_error_label(kind: std.sys.IoKind) -> str {
     match kind {
         .Denied => "permission denied",
+        .NotPermitted => "permission denied",
         .NotFound => "parent directory missing",
         .NotDir => "parent path is not a directory",
         .Invalid => "invalid output path",
@@ -976,7 +977,7 @@ pub fn serve_port(port: u16) -> u8 needs { std.sys.Env, std.sys.Stdio, std.sys.N
     defer { std.sys.Signals.close(move signals) ?? () }
     let settings: antra.config.Settings = antra.config.load()
     let upstream_cfg: antra.upstream.UpstreamConfig = antra.download.download_upstream_config(settings)
-    provide { http.DnsLookup, http.ClientFetch(http.ClientFetchConfig.default()) } {
+    provide { tls.Unaudited, http.DnsLookup, http.ClientFetch(http.ClientFetchConfig.default()) } {
         provide { antra.upstream.PublicHostLookup } {
             provide { antra.upstream.LiveUpstreamHttp(upstream_cfg) } {
                 provide { antra.app.AntraApp } {
@@ -1012,6 +1013,7 @@ pub fn serve_command(args: Vec<str>) -> u8 needs { std.sys.Env, std.sys.Stdio, s
 pub fn tunnel_command() -> u8 needs { std.sys.Env, std.sys.Stdio, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.Dns, std.sys.TlsRoots, std.sys.Fs, std.sys.Process } {
     let cfg: antra.tunnel.TunnelConfig = antra.tunnel.load_config()
     provide {
+        tls.Unaudited,
         http.DnsLookup,
         http.ClientFetch(antra.tunnel.tunnel_client_config()),
         antra.tunnel.LiveTunnelHttp,
