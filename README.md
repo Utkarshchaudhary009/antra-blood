@@ -22,7 +22,7 @@ Checks used on every change: `blood check`, `blood lint`, `blood test`, `blood b
 | `antra tunnel` | Read tunnel config, wait for local health, spawn cloudflared, extract and verify the public URL, write `tunnel-url.txt`, publish once to `POST {API_BASE}/api/v1/tunnel-url`, run keepalive, and request the next workflow run. Missing required env exits 2 with an actionable message. |
 | `antra search [--source apple\|spotify] [--kind song\|album\|artist] [--limit 1..100] [--format table\|json] [--json] <query>` | Query Apple iTunes or Spotify Web API (with client-credentials credentials and Apple fallback), print a table or JSON, and exit 2 on usage/validation errors or 1 on runtime/upstream errors. |
 | `antra metadata [--format table\|json] [--json] <url>` | Resolve track/album/playlist metadata (Apple Music/iTunes, Spotify, Deezer, MusicBrainz, SoundCloud, YouTube tracks via oEmbed; Tidal, Qobuz, Amazon, and Odesli links require `ODESLI_API_KEY`); exit 2 on unsupported or malformed URLs and 1 on runtime/missing-credential errors. |
-| `antra download [--source apple\|qobuz_mirror\|tidal_mirror] [--format FORMAT] [-o PATH] [--json] <url>` | Resolve metadata, search configured mirrors, and relay the raw stream into a new file (exclusive create, no overwrite, rejects traversal/unresolved `-o` paths). Non-streaming, non-relayable formats, and unconfigured mirrors exit 1 before writing; `--format` defaults to `source`. |
+| `antra download [--source apple\|qobuz_mirror\|tidal_mirror\|deezer_mirror\|amazon\|jiosaavn\|soulseek\|youtube\|hifi\|qobuz_direct\|tidal_direct] [--format FORMAT] [-o PATH] [--json] <url>` | Resolve metadata, search configured mirror/source URLs, fetch and validate audio, optionally transcode via `ffmpeg` (`ANTRA_DOWNLOAD_FFMPEG`), embed tags, and atomically write into a new file (exclusive create, no overwrite, rejects traversal/unresolved `-o` paths). Aliases: `apple_mirror`, `qobuz`, `tidal`, `deezer`, `amazon_mirror`, `jiosaavn_mirror`, `slskd`, `ytdlp`/`yt-dlp`, `hifi_pool`. Unconfigured sources and missing `ffmpeg` for transcoding exit 1 before writing; `deezer_mirror` does not perform local Blowfish decryption. `--format` defaults to `source`. |
 | `antra version`, `antra --version` | Print `0.1.0` and exit 0. |
 | `antra help`, `antra --help`, `antra -h`, no arguments | Print usage and exit 0. |
 | unknown command | Print an error and usage to stderr and exit 2. |
@@ -49,9 +49,19 @@ Service settings (`src/config.blood`). Secrets are shown by name only and are ne
 | `SPOTIFY_MARKET` | `US` (trimmed; blank falls back to `US`) |
 | `ODESLI_API_KEY` | empty (optional Odesli/song.link API key for Amazon, Tidal, Qobuz, and `song.link`/`album.link`/`odesli.co` track metadata, Amazon discography, and availability lookups; public unauthenticated access was deprecated; never logged or included in `/api/v1/system/config`) |
 | `APPLE_MIRROR_URL` | empty (optional HTTPS Apple streaming mirror base; add its host to the upstream allowlist) |
-| `QOBUZ_MIRROR_URL` | empty (optional HTTPS Qobuz mirror base) |
-| `TIDAL_MIRROR_URL` | empty (optional HTTPS Tidal mirror base) |
-| `DEEZER_MIRROR_URL` | empty (configured mirror base; Deezer relay/decryption remains unported) |
+| `QOBUZ_MIRROR_URL` | empty (optional HTTPS Qobuz mirror base; add host to `ANTRA_API_UPSTREAM_HOSTS`) |
+| `TIDAL_MIRROR_URL` | empty (optional HTTPS Tidal mirror base; add host to `ANTRA_API_UPSTREAM_HOSTS`) |
+| `DEEZER_MIRROR_URL` | empty (configured mirror base; add host to `ANTRA_API_UPSTREAM_HOSTS`; local Blowfish decryption remains unported, so mirror must serve plain audio) |
+| `ANTRA_AMAZON_MIRROR_URL` | empty (optional HTTPS Amazon mirror base; add host to `ANTRA_API_UPSTREAM_HOSTS`) |
+| `ANTRA_JIOSAAVN_MIRROR_URL` | empty (optional HTTPS JioSaavn mirror base; add host to `ANTRA_API_UPSTREAM_HOSTS`) |
+| `ANTRA_SOULSEEK_URL` | empty (optional HTTPS Soulseek/slskd mirror base; add host to `ANTRA_API_UPSTREAM_HOSTS`) |
+| `ANTRA_YTDLP_URL` | empty (optional HTTPS yt-dlp/YouTube mirror base; add host to `ANTRA_API_UPSTREAM_HOSTS`) |
+| `ANTRA_HIFI_POOL_URL` | empty (optional HTTPS HiFi pool mirror base; add host to `ANTRA_API_UPSTREAM_HOSTS`) |
+| `ANTRA_QOBUZ_URL` | empty (optional HTTPS direct Qobuz source base; add host to `ANTRA_API_UPSTREAM_HOSTS`) |
+| `ANTRA_TIDAL_URL` | empty (optional HTTPS direct Tidal source base; add host to `ANTRA_API_UPSTREAM_HOSTS`) |
+| `ANTRA_DOWNLOAD_FORMAT` | `source` (default format for `GET /api/v1/track/download` when `format` query param is omitted; origin Antra defaults to `m4a`) |
+| `ANTRA_DOWNLOAD_FFMPEG` | `ffmpeg` (used for transcoding and FLAC decode verification when installed) |
+| `ANTRA_DOWNLOAD_FPCALC` | `fpcalc` (used for optional preview fingerprint verification when installed) |
 | `ANTRA_MIRROR_API_KEY` | empty (mirror `X-API-Key`; falls back to `ANTRA_API_KEY`; never logged) |
 | `OPENCODE_BASE_URL` | `http://127.0.0.1:4096` |
 | `OPENCODE_MODEL` | empty (`null` in config snapshot) |
@@ -143,7 +153,7 @@ ANTRA_LIVE_SMOKE=1 blood test -k "opt-in live Apple"
 | GET | `/api/v1/discovery/genres` | 200/400/502 | Lists discovery genre facets. |
 | GET | `/api/v1/track/metadata` | 200/400/502/503 | Resolves `url` for Apple Music/iTunes, Spotify, Deezer, MusicBrainz, SoundCloud, and YouTube track hosts without Odesli; Amazon, Tidal, Qobuz, and Odesli links require `ODESLI_API_KEY` because Odesli deprecated public unauthenticated access. Unsupported hosts return 400; missing credentials or album/playlist expansion on oEmbed/Odesli return 503 `feature_unavailable`; upstream failures return 502 `upstream_error`. |
 | GET | `/api/v1/artwork` | 200/400/502 | Allowlisted HTTPS artwork proxy with Apple thumbnail size rewrite, image content-type check, bounded bytes, timeout, and 24-hour cache. |
-| GET | `/api/v1/track/download` | 200/206/400/502/503 | Resolves metadata, searches configured mirror adapters (`apple`, `qobuz_mirror`, `tidal_mirror`), and with `stream=true` relays Range-capable raw bytes from an allowlisted HTTPS mirror with sanitized filename and safe forwarded headers. Non-streaming, non-relayable formats, and unconfigured mirrors return 503; mirror/upstream failures return 502. |
+| GET | `/api/v1/track/download` | 200/206/400/416/502/503 | Resolves metadata (with optional `fetch_lyrics` / `enrich_album_data`). With `stream=false` (default): runs the full download pipeline (configured mirrors/expanded sources, validation, optional `ffmpeg` transcoding, embedded tagging including resolved metadata/lyrics, optional library organize/sidecars/hook) and serves `200`/`206` Range-capable audio (`Content-Disposition: attachment`). With `stream=true`: tries the raw Range-capable mirror relay (`apple`, `qobuz_mirror`, `tidal_mirror`) with sanitized `inline` filename and safe forwarded headers, and falls back automatically to the download pipeline when the format/source is not natively streamable or the mirror fails. Unconfigured sources or missing `ffmpeg` for required transcoding return 503 `feature_unavailable`; mirror/upstream failures return 502 `upstream_error`. |
 | GET | `/api/v1/availability` | 200/400/502/503 | Checks regional album availability (markets, label, UPC, confirmed track counts). Amazon, Tidal, Qobuz, YouTube, and Odesli links require `ODESLI_API_KEY` (503 `feature_unavailable` if absent). |
 
 Unregistered paths return 404 `not_found`; wrong methods on registered paths return 405 `method_not_allowed` with `Allow` and `details: null`. `/docs` and `/openapi.json` are not served (404) and are not advertised by `/`.
@@ -167,7 +177,7 @@ All 12 registered feature modules are Blood-native: system routes, request conte
 Unported behavior returns truthful `503 feature_unavailable` instead of guessing or calling a Python engine. All 30 registered routes are Blood-native (30 native routes, 0 stubs, and 2 intentionally omitted doc routes).
 
 - **Spotify user-scoped flows**: client-credentials OAuth and `sp_dc` fallback are supported where wired; missing credentials or upstream 401/403/429 on search fall back to Apple iTunes (`source: "apple"`).
-- **stream/download** (`GET /api/v1/track/download`): raw relay works for `stream=true` with configured mirrors; Deezer decryption and unconfigured sources return 503.
+- **stream/download** (`GET /api/v1/track/download`): all download sources require a configured HTTPS mirror/source URL with its host in `ANTRA_API_UPSTREAM_HOSTS` (no unauthenticated/public audio download source exists in origin Antra `afterlife/` either). Both `stream=false` (full pipeline, `ANTRA_DOWNLOAD_FORMAT` default `source` instead of origin Antra's `m4a`) and `stream=true` (raw relay with fallback to the download pipeline) are implemented. Server-side library writes, sidecars, and post-download hooks stay disabled unless both `ANTRA_ALLOW_WRITES=1` and `ANTRA_DOWNLOAD_SAVE_TO_LIBRARY=1` are set (the service binds `127.0.0.1` and has no built-in caller auth, so place it behind an authenticating proxy before exposing it with writes/hooks enabled). Transcoding requires `ffmpeg` (`ANTRA_DOWNLOAD_FFMPEG`), and Deezer Blowfish decryption remains unported.
 - **files analyze** (`POST /api/v1/files/analyze`): native for WAV and verbatim FLAC; compressed FLAC/MP3/M4A decoding requires `ffmpeg` (`ANTRA_DOWNLOAD_FFMPEG`) and preview fingerprint comparison requires `fpcalc` (`ANTRA_DOWNLOAD_FPCALC`), returning explicit actionable 503 `feature_unavailable` errors when absent.
 - **multi-worker scaling**: single-process service with optional job snapshots under `ANTRA_JOBS_DIR`; library/job work runs synchronously inside the serving process.
 - **docs/openapi**: `/docs` and `/openapi.json` return 404.

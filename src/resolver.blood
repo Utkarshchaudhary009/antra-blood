@@ -676,7 +676,10 @@ pub fn build_stream_target(
         ext = ".flac"
     } else if adapter.name == "tidal_mirror" {
         let result_fmt: str = std.text.lower(result.audio_format.trim())
-        if fmt == "aac" || fmt == "m4a" || result_fmt != "flac" {
+        if fmt == "source" && result_fmt == "mp3" {
+            media_type = "audio/mpeg"
+            ext = ".mp3"
+        } else if fmt == "aac" || fmt == "m4a" || result_fmt != "flac" {
             media_type = "audio/mp4"
             ext = ".m4a"
         } else {
@@ -913,6 +916,15 @@ priv fn severe_duration_mismatch(expected: Option<i64>, actual: Option<i64>) -> 
     }
 }
 
+priv fn has_quality_token(blob: str, target: str) -> bool {
+    for part in blob.split(" ") {
+        if part.trim() == target {
+            return true
+        }
+    }
+    false
+}
+
 priv fn mirror_result(
     source: str,
     track: antra.catalog.TrackMetadata,
@@ -970,14 +982,34 @@ priv fn mirror_result(
             }
         }
     } else if source == "tidal_mirror" {
-        mut_format = "flac"
-        mut_lossless = true
-        if blob.contains("HI_RES") || blob.contains("HIRES") {
-            if mut_bit_depth is .None {
-                mut_bit_depth = .Some(24i64)
+        let has_lossless_marker: bool = blob.contains("HI_RES") || blob.contains("HIRES")
+            || blob.contains("LOSSLESS") || blob.contains("FLAC")
+        if blob.contains("MP3") {
+            mut_format = "mp3"
+            mut_lossless = false
+            mut_kbps = .Some(320i64)
+            mut_bit_depth = .None
+        } else if !has_lossless_marker && (blob.contains("LOSSY") || blob.contains("AAC")
+            || has_quality_token(blob, "HIGH") || has_quality_token(blob, "LOW")
+            || has_quality_token(blob, "NORMAL")) {
+            mut_format = "aac"
+            mut_lossless = false
+            mut_kbps = if has_quality_token(blob, "LOW") || has_quality_token(blob, "NORMAL") {
+                .Some(96i64)
+            } else {
+                .Some(320i64)
             }
-            if mut_sample_rate is .None {
-                mut_sample_rate = .Some(96000i64)
+            mut_bit_depth = .None
+        } else {
+            mut_format = "flac"
+            mut_lossless = true
+            if blob.contains("HI_RES") || blob.contains("HIRES") {
+                if mut_bit_depth is .None {
+                    mut_bit_depth = .Some(24i64)
+                }
+                if mut_sample_rate is .None {
+                    mut_sample_rate = .Some(96000i64)
+                }
             }
         }
     }
@@ -2446,5 +2478,77 @@ test "p68c resolver canonicalizes valid ISRCs and skips unsafe values" {
         p64_stub_json(200u16, "{\"items\":[]}")
         let _: SearchReply = search_qobuz_live(unsafe, "https://qobuz.example", cfg, "")
         assert !antra.upstream.UpstreamStubCtrl.call_at(1u64).url.contains("/isrc/")
+    }
+}
+
+test "tidal_mirror classifies explicit lossy audioQuality as lossy" {
+    let track: antra.catalog.TrackMetadata = p63_track()
+    let high: SourceResult = mirror_result(
+        "tidal_mirror", track, "t-1", "Bohemian Rhapsody", "Queen", "A Night At The Opera",
+        .Some(355000i64), .None, .None, "HIGH", 0.95, true,
+    )
+    assert high.audio_format == "aac"
+    assert !high.is_lossless
+    assert high.quality_kbps == .Some(320i64)
+
+    let low: SourceResult = mirror_result(
+        "tidal_mirror", track, "t-2", "Bohemian Rhapsody", "Queen", "A Night At The Opera",
+        .Some(355000i64), .None, .None, "LOW", 0.95, true,
+    )
+    assert low.audio_format == "aac"
+    assert !low.is_lossless
+    assert low.quality_kbps == .Some(96i64)
+
+    let mp3: SourceResult = mirror_result(
+        "tidal_mirror", track, "t-3", "Bohemian Rhapsody", "Queen", "A Night At The Opera",
+        .Some(355000i64), .None, .None, "MP3 320", 0.95, true,
+    )
+    assert mp3.audio_format == "mp3"
+    assert !mp3.is_lossless
+
+    let lossless: SourceResult = mirror_result(
+        "tidal_mirror", track, "t-4", "Bohemian Rhapsody", "Queen", "A Night At The Opera",
+        .Some(355000i64), .None, .None, "LOSSLESS", 0.95, true,
+    )
+    assert lossless.audio_format == "flac"
+    assert lossless.is_lossless
+
+    let hires: SourceResult = mirror_result(
+        "tidal_mirror", track, "t-5", "Bohemian Rhapsody", "Queen", "A Night At The Opera",
+        .Some(355000i64), .None, .None, "HI_RES_LOSSLESS", 0.95, true,
+    )
+    assert hires.audio_format == "flac"
+    assert hires.is_lossless
+    assert hires.bit_depth == .Some(24i64)
+
+    // Boundary test: search_tidal_live concatenates audioQuality + mediaMetadata.tags.
+    provide { std.sys.Env.Test, antra.upstream.StubUpstreamHttp } {
+        std.sys.Env.Test.set("ANTRA_API_UPSTREAM_HOSTS", "tidal.example")
+        let hosts: Vec<str> = Vec.new()
+        hosts.push("tidal.example")
+        let cfg: antra.upstream.UpstreamConfig = antra.upstream.UpstreamConfig {
+            allowed_hosts: hosts,
+            timeout_seconds: 5u64,
+            max_response_bytes: 65536u64,
+            max_redirects: 0u64,
+        }
+        p64_stub_json(200u16, "{\"track_id\":\"t-6\",\"title\":\"Bohemian Rhapsody\",\"artist\":\"Queen\",\"duration\":355,\"audioQuality\":\"HIGH\",\"mediaMetadata\":{\"tags\":[\"MQA\"]}}")
+        match search_tidal_live(track, "https://tidal.example", cfg, "") {
+            SearchReply.Found { result } => {
+                assert result.audio_format == "aac"
+                assert !result.is_lossless
+                assert result.quality_kbps == .Some(320i64)
+            },
+            _ => assert false,
+        }
+        p64_stub_json(200u16, "{\"track_id\":\"t-7\",\"title\":\"Bohemian Rhapsody\",\"artist\":\"Queen\",\"duration\":355,\"audioQuality\":\"LOW\",\"mediaMetadata\":{\"tags\":[\"DOLBY_ATMOS\"]}}")
+        match search_tidal_live(track, "https://tidal.example", cfg, "") {
+            SearchReply.Found { result } => {
+                assert result.audio_format == "aac"
+                assert !result.is_lossless
+                assert result.quality_kbps == .Some(96i64)
+            },
+            _ => assert false,
+        }
     }
 }
