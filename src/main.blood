@@ -911,10 +911,12 @@ priv fn download_command(args: Vec<str>) -> u8 needs { std.sys.Env, std.sys.Stdi
     if resolved.tracks.len() == 0u64 {
         return cli_error("no tracks resolved from metadata URL", 1u8)
     }
-    let track: antra.catalog.TrackMetadata = download_track_metadata(opts.url, resolved.tracks[0u64])
+    let meta_track: antra.catalog.MetadataTrack = resolved.tracks[0u64].clone()
+    let track: antra.catalog.TrackMetadata = download_track_metadata(opts.url, meta_track)
+    let tag_data: antra.tagger.TagData = antra.tagger.tag_data_from_metadata_track(meta_track, opts.url)
     let now_s: u64 = now_ns / 1_000_000_000u64
     let outcome_res: Result<antra.download.DownloadOutcome, antra.errors.AppError> = try {
-        .Ok { value: antra.download.run_pipeline(settings, track, raw_format, now_s, opts.source)? }
+        .Ok { value: antra.download.run_pipeline_with_tag_data(settings, track, tag_data, raw_format, now_s, opts.source)? }
     } catch {
         error => .Err { error: error },
     }

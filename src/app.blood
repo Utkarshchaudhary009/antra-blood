@@ -1593,7 +1593,6 @@ priv fn download_relay_adapters(
     raw_format: str,
 ) -> Vec<antra.resolver.SourceAdapter> {
     let streamable: Vec<antra.resolver.SourceAdapter> = Vec.new()
-    let configured: Vec<antra.resolver.SourceAdapter> = Vec.new()
     for adapter in antra.resolver.default_source_adapters() {
         let is_mirror: bool = adapter.name == "apple"
             || adapter.name == "qobuz_mirror"
@@ -1601,16 +1600,11 @@ priv fn download_relay_adapters(
         if !is_mirror || antra.resolver.mirror_base(settings, adapter.name).len() == 0u64 {
             continue
         }
-        configured.push(adapter.clone())
         if antra.resolver.can_stream_source(adapter.name, raw_format) {
             streamable.push(adapter.clone())
         }
     }
-    if streamable.len() > 0u64 {
-        streamable
-    } else {
-        configured
-    }
+    streamable
 }
 
 priv fn download_track_metadata(
@@ -1634,16 +1628,16 @@ priv fn download_track_metadata(
 priv fn resolve_download_live(
     track: antra.catalog.TrackMetadata,
     adapters: Vec<antra.resolver.SourceAdapter>,
+    mut state: antra.resolver.ResolverState,
     now_s: u64,
     raw_format: str,
 ) -> Option<antra.resolver.ResolvedMatch> needs { antra.upstream.UpstreamHttp, std.sys.Env } {
-    let state: antra.resolver.ResolverState = antra.resolver.new_state()
     provide { antra.resolver.LiveSourceSearch } {
         antra.resolver.resolve_track(track, adapters, mut state, now_s, raw_format)
     }
 }
 
-priv fn safe_range_header(raw: str) -> Option<str> {
+priv fn strip_bytes_range_prefix(raw: str) -> Option<str> {
     let value: str = raw.trim()
     if value.len() == 0u64 || value.len() > 128u64 {
         return .None
@@ -1652,13 +1646,21 @@ priv fn safe_range_header(raw: str) -> Option<str> {
     if !lower.starts_with("bytes=") {
         return .None
     }
+    .Some(value)
+}
+
+priv fn safe_range_header(raw: str) -> Option<str> {
+    let value: str = match strip_bytes_range_prefix(raw) {
+        .Some(v) => v,
+        .None => return .None,
+    }
     let has_digit: bool = false
     for i in 6..value.len() {
         let b: u8 = value.byte(i)
         let digit: bool = b >= 48u8 && b <= 57u8
         if digit {
             has_digit = true
-        } else if b != 45u8 && b != 44u8 && b != 32u8 && b != 61u8 {
+        } else if b != 45u8 && b != 44u8 && b != 32u8 {
             return .None
         }
     }
@@ -1666,6 +1668,229 @@ priv fn safe_range_header(raw: str) -> Option<str> {
         return .None
     }
     .Some(value)
+}
+
+@derive(Copy)
+priv enum ByteRangeOutcome {
+    Full
+    Partial { start: u64, end: u64 }
+    Unsatisfiable
+}
+
+priv fn parse_u64_digits(raw: str) -> Option<u64> {
+    let t: str = raw.trim()
+    if t.len() == 0u64 {
+        return .None
+    }
+    for i in 0..t.len() {
+        let b: u8 = t.byte(i)
+        if b < 48u8 || b > 57u8 {
+            return .None
+        }
+    }
+    try {
+        .Some(std.num.parse_u64(t)?)
+    } catch {
+        std.Malformed { .. } | std.Overflow { .. } => .None,
+    }
+}
+
+priv fn parse_single_byte_range(raw: str, total_len: u64) -> ByteRangeOutcome {
+    let value: str = match strip_bytes_range_prefix(raw) {
+        .Some(v) => v,
+        .None => return ByteRangeOutcome.Full,
+    }
+    let spec: str = value[6u64..].trim().clone()
+    // Multi-range requests are ignored in favor of returning the full representation.
+    if spec.contains(",") {
+        return ByteRangeOutcome.Full
+    }
+    let dash_opt: Option<u64> = try {
+        .Some(spec.find("-")?)
+    } catch {
+        std.NotFound { .. } => .None,
+    }
+    let dash: u64 = match dash_opt {
+        .Some(pos) => pos,
+        .None => return ByteRangeOutcome.Full,
+    }
+    let start_str: str = spec[0u64..dash].trim().clone()
+    let end_str: str = spec[dash + 1u64..].trim().clone()
+    if start_str.len() == 0u64 && end_str.len() == 0u64 {
+        return ByteRangeOutcome.Full
+    }
+    if start_str.len() == 0u64 {
+        let suffix: u64 = match parse_u64_digits(end_str) {
+            .Some(v) => v,
+            .None => return ByteRangeOutcome.Full,
+        }
+        if suffix == 0u64 || total_len == 0u64 {
+            return ByteRangeOutcome.Unsatisfiable
+        }
+        let start: u64 = if suffix >= total_len { 0u64 } else { total_len - suffix }
+        return ByteRangeOutcome.Partial { start, end: total_len - 1u64 }
+    }
+    let start: u64 = match parse_u64_digits(start_str) {
+        .Some(v) => v,
+        .None => return ByteRangeOutcome.Full,
+    }
+    if total_len == 0u64 || start >= total_len {
+        return ByteRangeOutcome.Unsatisfiable
+    }
+    if end_str.len() == 0u64 {
+        return ByteRangeOutcome.Partial { start, end: total_len - 1u64 }
+    }
+    let parsed_end: u64 = match parse_u64_digits(end_str) {
+        .Some(v) => v,
+        .None => return ByteRangeOutcome.Full,
+    }
+    if parsed_end < start {
+        return ByteRangeOutcome.Unsatisfiable
+    }
+    let end: u64 = if parsed_end >= total_len { total_len - 1u64 } else { parsed_end }
+    ByteRangeOutcome.Partial { start, end }
+}
+
+priv fn safe_header_value(raw: str) -> Option<str> {
+    let trimmed: str = raw.trim().clone()
+    if trimmed.len() == 0u64 {
+        return .None
+    }
+    for i in 0..trimmed.len() {
+        let b: u8 = trimmed.byte(i)
+        if b < 32u8 || b == 127u8 {
+            return .None
+        }
+    }
+    .Some(trimmed)
+}
+
+priv fn safe_stream_content_type(upstream_opt: Option<str>, fallback: str) -> str {
+    match upstream_opt {
+        .Some(raw) => match safe_header_value(raw) {
+            .Some(clean) => {
+                if std.text.ascii_lower_str(clean).starts_with("audio/") {
+                    clean
+                } else {
+                    fallback.clone()
+                }
+            },
+            .None => fallback.clone(),
+        },
+        .None => fallback.clone(),
+    }
+}
+
+priv fn try_stream_relay(
+    req: http.Request,
+    settings: antra.config.Settings,
+    raw_format: str,
+    track: antra.catalog.TrackMetadata,
+    mut state: antra.resolver.ResolverState,
+    now_s: u64,
+) -> Option<http.Response> needs { antra.upstream.UpstreamHttp, std.sys.Env } fails { antra.errors.AppError } {
+    if !download_any_mirror_configured(settings) || !download_format_relayable(raw_format) {
+        return .None
+    }
+    // Raw relay cannot probe real audio bit depth before forwarding headers; fall back to pipeline under strict 24-bit.
+    if settings.download_strict_24 && (antra.resolver.format_key(raw_format) == "source"
+        || antra.resolver.is_lossless_only_format(raw_format)) {
+        return .None
+    }
+    let adapters: Vec<antra.resolver.SourceAdapter> = download_relay_adapters(settings, raw_format)
+    if adapters.len() == 0u64 {
+        return .None
+    }
+    let matched: antra.resolver.ResolvedMatch = match resolve_download_live(track, adapters, mut state, now_s, raw_format) {
+        .Some(value) => value,
+        .None => return .None,
+    }
+    let cfg: antra.upstream.UpstreamConfig = antra.upstream.UpstreamConfig.from_settings(settings)
+    let base: str = antra.resolver.mirror_base(settings, matched.adapter.name)
+    let target_opt: Option<antra.resolver.StreamTarget> = antra.resolver.build_stream_target(
+        track,
+        matched.adapter,
+        matched.result,
+        raw_format,
+        base,
+        settings.mirror_api_key,
+        cfg,
+    )?
+    let target: antra.resolver.StreamTarget = match target_opt {
+        .Some(value) => value,
+        .None => return .None,
+    }
+    let mut_request: antra.upstream.UpstreamRequest =
+        antra.upstream.UpstreamRequest.get(target.url)
+    for pair in target.headers.clone() {
+        mut_request = mut_request.with_header(pair.0, pair.1)
+    }
+    match safe_range_header(req.header("Range") ?? "") {
+        .Some(range) => {
+            mut_request = mut_request.with_header("Range", range)
+        },
+        .None => (),
+    }
+    let upstream: antra.upstream.UpstreamResponse = try {
+        antra.upstream.UpstreamHttp.send(mut_request)?
+    } catch {
+        err => {
+            if err.code == "unsafe_request" {
+                fail err
+            }
+            return .None
+        },
+    }
+    if upstream.status != 200u16 && upstream.status != 206u16 {
+        return .None
+    }
+    let body: Vec<u8> = upstream.body.clone()
+    let media_type: str = safe_stream_content_type(upstream.header("Content-Type"), target.media_type)
+    let response: http.Response = http.Response.bytes(upstream.status, body.clone())
+        .with_header("Content-Type", media_type)
+    let forwarded: [str; 6] = [
+        "Accept-Ranges",
+        "Content-Length",
+        "Content-Range",
+        "ETag",
+        "Last-Modified",
+        "Cache-Control",
+    ]
+    for name in forwarded {
+        match upstream.header(name) {
+            .Some(value) => match safe_header_value(value) {
+                .Some(clean) => {
+                    response = response.with_header(name, clean)
+                },
+                .None => (),
+            },
+            .None => (),
+        }
+    }
+    if response.header("Content-Length") is .None {
+        response = response.with_header("Content-Length", std.text.show(body.len()))
+    }
+    response = response.with_header(
+        "Content-Disposition",
+        "inline; filename=\"${target.filename}\"",
+    )
+    .Some(response)
+}
+
+priv fn attach_meta_flag_headers(
+    move response: http.Response,
+    meta_track: antra.catalog.MetadataTrack,
+    enrich_album_data: bool,
+    fetch_lyrics: bool,
+) -> http.Response {
+    let out: http.Response = response
+    if enrich_album_data {
+        out = out.with_header("X-Antra-Enriched", if track_was_enriched(meta_track) { "true" } else { "false" })
+    }
+    if fetch_lyrics {
+        out = out.with_header("X-Antra-Lyrics", if track_has_lyrics(meta_track) { "found" } else { "none" })
+    }
+    out
 }
 
 priv fn track_has_lyrics(track: antra.catalog.MetadataTrack) -> bool {
@@ -1726,80 +1951,13 @@ priv fn handle_track_download(
     } catch {
         error => return error_response_with_id(error, request_id),
     }
-    if !stream {
-        if antra.resolver.configured_adapters(settings).len() == 0u64 {
-            return error_response_with_id(
-                antra.errors.feature_unavailable(
-                    "no download source is configured; set APPLE_MIRROR_URL, QOBUZ_MIRROR_URL, TIDAL_MIRROR_URL, or an expanded source URL and allowlist its host"),
-                request_id,
-            )
+    if antra.resolver.configured_adapters(settings).len() == 0u64 {
+        let msg: str = if stream {
+            "no streaming mirror or download source is configured; set APPLE_MIRROR_URL, QOBUZ_MIRROR_URL, TIDAL_MIRROR_URL, or an expanded source URL and allowlist its host"
+        } else {
+            "no download source is configured; set APPLE_MIRROR_URL, QOBUZ_MIRROR_URL, TIDAL_MIRROR_URL, or an expanded source URL and allowlist its host"
         }
-        let now_ns: u64 = std.sys.Clock.now()
-        let resolved: antra.catalog.MetadataResponse = try {
-            antra.catalog.resolve_metadata_with_options(
-                url, settings, spotify_cache, isrc_cache, now_ns, meta_opts)?
-        } catch {
-            error => return error_response_with_id(error, request_id),
-        }
-        if resolved.tracks.len() == 0u64 {
-            return error_response_with_id(
-                antra.errors.upstream_error("no tracks resolved from metadata URL"),
-                request_id,
-            )
-        }
-        let meta_track: antra.catalog.MetadataTrack = resolved.tracks[0u64].clone()
-        let track: antra.catalog.TrackMetadata = download_track_metadata(url, meta_track)
-        let now_s: u64 = now_ns / 1_000_000_000u64
-        let outcome: antra.download.DownloadOutcome = try {
-            antra.download.run_pipeline(settings, track, raw_format, now_s, .None)?
-        } catch {
-            error => return error_response_with_id(error, request_id),
-        }
-        let body_len: u64 = outcome.bytes.len()
-        let response: http.Response = http.Response.bytes(200u16, outcome.bytes)
-            .with_header("Content-Type", outcome.media_type)
-            .with_header("Content-Length", std.text.show(body_len))
-            .with_header("Content-Disposition", "attachment; filename=\"${outcome.filename}\"")
-            .with_header("X-Antra-Source", outcome.source)
-            .with_header("X-Antra-Format", outcome.format)
-            .with_header("X-Antra-Container", outcome.info.container)
-            .with_header("X-Antra-Lossless", if outcome.info.is_lossless { "true" } else { "false" })
-            .with_header("X-Antra-Attempts", std.text.show(outcome.attempts))
-            .with_header("X-Antra-Tagged", if outcome.tagged { "true" } else { "false" })
-            .with_header("X-Antra-Tag-Failures", std.text.show(outcome.tag_failures.len()))
-        if enrich_album_data {
-            response = response.with_header("X-Antra-Enriched", if track_was_enriched(meta_track) { "true" } else { "false" })
-        }
-        if fetch_lyrics {
-            response = response.with_header("X-Antra-Lyrics", if track_has_lyrics(meta_track) { "found" } else { "none" })
-        }
-        if outcome.sidecars.len() > 0u64 {
-            response = response.with_header("X-Antra-Sidecars", std.text.show(outcome.sidecars.len()))
-        }
-        if outcome.sidecar_failures.len() > 0u64 {
-            response = response.with_header("X-Antra-Sidecar-Failures", std.text.show(outcome.sidecar_failures.len()))
-        }
-        if outcome.hook_executed {
-            response = response.with_header("X-Antra-Hook", if outcome.hook_ok { "ok" } else { "failed" })
-        }
-        if outcome.library_path.len() > 0u64 {
-            response = response.with_header("X-Antra-Saved", "true")
-        }
-        return response
-    }
-    if !download_format_relayable(raw_format) {
-        return error_response_with_id(
-            antra.errors.feature_unavailable(
-                "requested format '${raw_format}' requires local ffmpeg transcoding, which is not ported to the Blood-native engine"),
-            request_id,
-        )
-    }
-    if !download_any_mirror_configured(settings) {
-        return error_response_with_id(
-            antra.errors.feature_unavailable(
-                "no streaming mirror is configured; set APPLE_MIRROR_URL, QOBUZ_MIRROR_URL, or TIDAL_MIRROR_URL and allowlist its host"),
-            request_id,
-        )
+        return error_response_with_id(antra.errors.feature_unavailable(msg), request_id)
     }
     let now_ns: u64 = std.sys.Clock.now()
     let resolved: antra.catalog.MetadataResponse = try {
@@ -1814,102 +1972,82 @@ priv fn handle_track_download(
             request_id,
         )
     }
-    let stream_meta_track: antra.catalog.MetadataTrack = resolved.tracks[0u64].clone()
-    let track: antra.catalog.TrackMetadata = download_track_metadata(url, stream_meta_track)
-    let adapters: Vec<antra.resolver.SourceAdapter> = download_relay_adapters(settings, raw_format)
+    let meta_track: antra.catalog.MetadataTrack = resolved.tracks[0u64].clone()
+    let track: antra.catalog.TrackMetadata = download_track_metadata(url, meta_track)
     let now_s: u64 = now_ns / 1_000_000_000u64
-    let matched_opt: Option<antra.resolver.ResolvedMatch> = resolve_download_live(
-        track, adapters, now_s, raw_format)
-    let matched: antra.resolver.ResolvedMatch = match matched_opt {
-        .Some(value) => value,
-        .None => return error_response_with_id(
-            antra.errors.upstream_error("no mirror source resolved the requested track"),
-            request_id,
-        ),
-    }
-    let cfg: antra.upstream.UpstreamConfig = antra.upstream.UpstreamConfig.from_settings(settings)
-    let base: str = antra.resolver.mirror_base(settings, matched.adapter.name)
-    let target_result: Result<Option<antra.resolver.StreamTarget>, antra.errors.AppError> = try {
-        .Ok(antra.resolver.build_stream_target(
-            track,
-            matched.adapter,
-            matched.result,
-            raw_format,
-            base,
-            settings.mirror_api_key,
-            cfg,
-        )?)
-    } catch {
-        error => .Err(error),
-    }
-    let target_opt: Option<antra.resolver.StreamTarget> = match target_result {
-        .Ok(value) => value,
-        .Err(error) => return error_response_with_id(error, request_id),
-    }
-    let target: antra.resolver.StreamTarget = match target_opt {
-        .Some(value) => value,
-        .None => return error_response_with_id(
-            antra.errors.feature_unavailable(
-                "source '${matched.adapter.name}' cannot relay format '${raw_format}' without local ffmpeg transcoding, which is not ported to the Blood-native engine"),
-            request_id,
-        ),
-    }
-    let mut_request: antra.upstream.UpstreamRequest =
-        antra.upstream.UpstreamRequest.get(target.url.clone())
-    for pair in target.headers.clone() {
-        mut_request = mut_request.with_header(pair.0, pair.1)
-    }
-    match safe_range_header(req.header("Range") ?? "") {
-        .Some(range) => {
-            mut_request = mut_request.with_header("Range", range)
-        },
-        .None => (),
-    }
-    let upstream: antra.upstream.UpstreamResponse = try {
-        antra.upstream.UpstreamHttp.send(mut_request)?
-    } catch {
-        error => return error_response_with_id(error, request_id),
-    }
-    if upstream.status != 200u16 && upstream.status != 206u16 {
-        let status_text: str = std.text.show(upstream.status)
-        return error_response_with_id(
-            antra.errors.upstream_error("upstream stream returned HTTP ${status_text}"),
-            request_id,
-        )
-    }
-    let body: Vec<u8> = upstream.body.clone()
-    let response: http.Response = http.Response.bytes(upstream.status, body.clone())
-        .with_header("Content-Type", target.media_type.clone())
-    let forwarded: [str; 6] = [
-        "Accept-Ranges",
-        "Content-Length",
-        "Content-Range",
-        "ETag",
-        "Last-Modified",
-        "Cache-Control",
-    ]
-    for name in forwarded {
-        match upstream.header(name) {
-            .Some(value) => {
-                if value.trim().len() > 0u64 {
-                    response = response.with_header(name, value)
-                }
+    let resolver_state: antra.resolver.ResolverState = antra.resolver.new_state()
+    if stream {
+        let relayed: Option<http.Response> = try {
+            try_stream_relay(
+                req, settings, raw_format, track, mut resolver_state, now_s,
+            )?
+        } catch {
+            error => return error_response_with_id(error, request_id),
+        }
+        match relayed {
+            .Some(stream_resp) => {
+                return attach_meta_flag_headers(stream_resp, meta_track, enrich_album_data, fetch_lyrics)
             },
             .None => (),
         }
     }
-    if response.header("Content-Length") is .None {
-        response = response.with_header("Content-Length", std.text.show(body.len()))
+    let tag_data: antra.tagger.TagData = antra.tagger.tag_data_from_metadata_track(meta_track, url)
+    let outcome: antra.download.DownloadOutcome = try {
+        antra.download.run_pipeline_with_tag_data_and_state(settings, track, tag_data, raw_format, now_s, .None, mut resolver_state)?
+    } catch {
+        error => return error_response_with_id(error, request_id),
     }
-    response = response.with_header(
-        "Content-Disposition",
-        "inline; filename=\"${target.filename}\"",
-    )
-    if enrich_album_data {
-        response = response.with_header("X-Antra-Enriched", if track_was_enriched(stream_meta_track) { "true" } else { "false" })
+    let total_len: u64 = outcome.bytes.len()
+    let range_outcome: ByteRangeOutcome = parse_single_byte_range(req.header("Range") ?? "", total_len)
+    let response: http.Response = match range_outcome {
+        ByteRangeOutcome.Unsatisfiable => {
+            http.Response.bytes(416u16, Vec.new())
+                .with_header("Content-Range", "bytes */${std.text.show(total_len)}")
+                .with_header("Accept-Ranges", "bytes")
+        },
+        ByteRangeOutcome.Partial { start, end } => {
+            let slice: Vec<u8> = Vec.new()
+            let idx: u64 = start
+            while idx <= end {
+                slice.push_byte(outcome.bytes[idx])
+                idx += 1u64
+            }
+            let slice_len: u64 = slice.len()
+            http.Response.bytes(206u16, slice)
+                .with_header("Content-Type", outcome.media_type)
+                .with_header("Content-Length", std.text.show(slice_len))
+                .with_header("Content-Range", "bytes ${std.text.show(start)}-${std.text.show(end)}/${std.text.show(total_len)}")
+                .with_header("Accept-Ranges", "bytes")
+                .with_header("Content-Disposition", "attachment; filename=\"${outcome.filename}\"")
+        },
+        ByteRangeOutcome.Full => {
+            http.Response.bytes(200u16, outcome.bytes)
+                .with_header("Content-Type", outcome.media_type)
+                .with_header("Content-Length", std.text.show(total_len))
+                .with_header("Accept-Ranges", "bytes")
+                .with_header("Content-Disposition", "attachment; filename=\"${outcome.filename}\"")
+        },
     }
-    if fetch_lyrics {
-        response = response.with_header("X-Antra-Lyrics", if track_has_lyrics(stream_meta_track) { "found" } else { "none" })
+    response = response
+        .with_header("X-Antra-Source", outcome.source)
+        .with_header("X-Antra-Format", outcome.format)
+        .with_header("X-Antra-Container", outcome.info.container)
+        .with_header("X-Antra-Lossless", if outcome.info.is_lossless { "true" } else { "false" })
+        .with_header("X-Antra-Attempts", std.text.show(outcome.attempts))
+        .with_header("X-Antra-Tagged", if outcome.tagged { "true" } else { "false" })
+        .with_header("X-Antra-Tag-Failures", std.text.show(outcome.tag_failures.len()))
+    response = attach_meta_flag_headers(response, meta_track, enrich_album_data, fetch_lyrics)
+    if outcome.sidecars.len() > 0u64 {
+        response = response.with_header("X-Antra-Sidecars", std.text.show(outcome.sidecars.len()))
+    }
+    if outcome.sidecar_failures.len() > 0u64 {
+        response = response.with_header("X-Antra-Sidecar-Failures", std.text.show(outcome.sidecar_failures.len()))
+    }
+    if outcome.hook_executed {
+        response = response.with_header("X-Antra-Hook", if outcome.hook_ok { "ok" } else { "failed" })
+    }
+    if outcome.library_path.len() > 0u64 {
+        response = response.with_header("X-Antra-Saved", "true")
     }
     response
 }
@@ -2345,8 +2483,8 @@ test "download rejects unsafe mirror configuration before any upstream call" {
     }
 }
 
-test "download returns truthful 503 for non-streaming, non-relayable formats, and missing mirrors" {
-    provide { std.sys.Env.Test, std.sys.Clock.Fixed, std.sys.MemFs, std.sys.Process.Test, antra.upstream.StubUpstreamHttp, AntraApp } {
+test "download returns truthful 503 for missing sources and falls back cleanly on non-relayable formats" {
+    provide { std.sys.Env.Test, std.sys.Clock.Fixed, std.sys.MemFs, P72MissingToolsProcess, antra.upstream.StubUpstreamHttp, AntraApp } {
         std.sys.Env.Test.set("ANTRA_ENGINE_PATH", "/missing-engine")
         std.sys.Env.Test.set("ANTRA_API_RATE_LIMIT", "500")
         std.sys.Env.Test.set("APPLE_MIRROR_URL", "")
@@ -2360,24 +2498,8 @@ test "download returns truthful 503 for non-streaming, non-relayable formats, an
         assert off.status == 503u16
         assert_error_headers(off, "p64-off")
         assert response_text(off).contains("no download source is configured")
+        assert response_text(off).contains("APPLE_MIRROR_URL")
         assert response_text(off).contains("\"code\":\"feature_unavailable\"")
-
-        let mp3: http.Response = app_call(
-            .Get,
-            "/api/v1/track/download?url=${P64_APPLE_SONG_URL}&stream=true&format=mp3",
-            "X-Request-ID: p64-mp3\r\n",
-        )
-        assert mp3.status == 503u16
-        assert response_text(mp3).contains("requested format 'mp3' requires local ffmpeg transcoding")
-        assert response_text(mp3).contains("\"code\":\"feature_unavailable\"")
-
-        let alac16: http.Response = app_call(
-            .Get,
-            "/api/v1/track/download?url=${P64_APPLE_SONG_URL}&stream=true&format=alac-16",
-            "X-Request-ID: p64-alac16\r\n",
-        )
-        assert alac16.status == 503u16
-        assert response_text(alac16).contains("requested format 'alac-16' requires local ffmpeg transcoding")
 
         let no_mirror: http.Response = app_call(
             .Get,
@@ -2385,22 +2507,56 @@ test "download returns truthful 503 for non-streaming, non-relayable formats, an
             "X-Request-ID: p64-no-mirror\r\n",
         )
         assert no_mirror.status == 503u16
-        assert response_text(no_mirror).contains("no streaming mirror is configured")
+        assert response_text(no_mirror).contains("no streaming mirror or download source is configured")
+        assert response_text(no_mirror).contains("APPLE_MIRROR_URL")
+
+        let mp3_unconfigured: http.Response = app_call(
+            .Get,
+            "/api/v1/track/download?url=${P64_APPLE_SONG_URL}&stream=true&format=mp3",
+            "X-Request-ID: p64-mp3-unconf\r\n",
+        )
+        assert mp3_unconfigured.status == 503u16
+        assert response_text(mp3_unconfigured).contains("\"code\":\"feature_unavailable\"")
         assert antra.upstream.UpstreamStubCtrl.call_count() == 0u64
+
+        // With a configured mirror, stream=true&format=mp3 falls back to run_pipeline (not hardcoded 503).
+        std.sys.Fs.make_dir_all("/tmp")?
+        std.sys.Env.Test.set("ANTRA_API_UPSTREAM_HOSTS", "itunes.apple.com,mirror.example")
+        std.sys.Env.Test.set("QOBUZ_MIRROR_URL", "https://mirror.example")
+        std.sys.Env.Test.set("ANTRA_DOWNLOAD_RETRIES", "0")
+        let flac24: Vec<u8> = antra.download.synthetic_flac(96000u64, 24u64, 96000u64 * 355u64)
+        stub_upstream_json(200u16, P64_METADATA_FIXTURE)
+        stub_upstream_json(200u16, P64_QOBUZ_ISRC_FIXTURE)
+        antra.upstream.UpstreamStubCtrl.respond(200u16, http.ClientHeaders.new(), flac24)
+        let mp3_fallback: http.Response = app_call(
+            .Get,
+            "/api/v1/track/download?url=${P64_APPLE_SONG_URL}&stream=true&format=mp3",
+            "X-Request-ID: p64-mp3-fb\r\n",
+        )
+        assert mp3_fallback.status == 503u16
+        assert response_text(mp3_fallback).contains("\"code\":\"feature_unavailable\"")
+        assert response_text(mp3_fallback).contains("ffmpeg")
+        assert antra.upstream.UpstreamStubCtrl.call_count() == 3u64
     }
 }
 
-test "download returns 503 for resolved non-relayable source format and 502 when mirrors fail" {
-    provide { std.sys.Env.Test, std.sys.Clock.Fixed, std.sys.MemFs, std.sys.Process.Test, antra.upstream.StubUpstreamHttp, AntraApp } {
+test "download stream=true falls back to download pipeline on non-relayable format and mirror failure" {
+    provide { std.sys.Env.Test, std.sys.Clock.Fixed, std.sys.MemFs, P72MissingToolsProcess, antra.upstream.StubUpstreamHttp, AntraApp } {
+        std.sys.Fs.make_dir_all("/tmp")?
         std.sys.Env.Test.set("ANTRA_ENGINE_PATH", "/missing-engine")
         std.sys.Env.Test.set("ANTRA_API_RATE_LIMIT", "500")
-        std.sys.Env.Test.set("ANTRA_API_UPSTREAM_HOSTS", "itunes.apple.com,mirror.example")
+        std.sys.Env.Test.set("ANTRA_API_UPSTREAM_HOSTS", "itunes.apple.com,mirror.example,qobuz.example,amazon.example")
+        std.sys.Env.Test.set("ANTRA_DOWNLOAD_RETRIES", "0")
         std.sys.Env.Test.set("APPLE_MIRROR_URL", "")
         std.sys.Env.Test.set("QOBUZ_MIRROR_URL", "https://mirror.example")
         std.sys.Env.Test.set("TIDAL_MIRROR_URL", "")
         std.sys.Env.Test.set("ANTRA_MIRROR_API_KEY", "")
+        let flac24: Vec<u8> = antra.download.synthetic_flac(96000u64, 24u64, 96000u64 * 355u64)
+
+        // stream=true&format=alac on qobuz_mirror skips non-streamable relay and falls straight into run_pipeline -> transcode needs ffmpeg.
         stub_upstream_json(200u16, P64_METADATA_FIXTURE)
         stub_upstream_json(200u16, P64_QOBUZ_ISRC_FIXTURE)
+        antra.upstream.UpstreamStubCtrl.respond(200u16, http.ClientHeaders.new(), flac24)
         let non_relayable: http.Response = app_call(
             .Get,
             "/api/v1/track/download?url=${P64_APPLE_SONG_URL}&stream=true&format=alac",
@@ -2410,12 +2566,55 @@ test "download returns 503 for resolved non-relayable source format and 502 when
         assert_error_headers(non_relayable, "p64-qobuz-alac")
         let nr_body: str = response_text(non_relayable)
         assert nr_body.contains("\"code\":\"feature_unavailable\"")
-        assert nr_body.contains("source 'qobuz_mirror' cannot relay format 'alac'")
-        assert antra.upstream.UpstreamStubCtrl.call_count() == 2u64
+        assert nr_body.contains("ffmpeg")
+        assert antra.upstream.UpstreamStubCtrl.call_count() == 3u64
 
+        // stream=true falls back to download pipeline when apple stream returns 503 and qobuz succeeds.
         std.sys.Env.Test.set("APPLE_MIRROR_URL", "https://mirror.example")
-        std.sys.Env.Test.set("QOBUZ_MIRROR_URL", "")
+        std.sys.Env.Test.set("QOBUZ_MIRROR_URL", "https://qobuz.example")
         stub_upstream_json(200u16, P64_METADATA_FIXTURE)
+        stub_upstream_json(200u16, P64_QOBUZ_ISRC_FIXTURE) // relay tries qobuz (priority 1)
+        stub_upstream_json(503u16, "busy") // relay stream rejected
+        stub_upstream_json(503u16, "busy") // fallback qobuz ISRC search fails
+        stub_upstream_json(503u16, "busy") // fallback qobuz text search fails -> tries apple
+        stub_upstream_json(200u16, P64_APPLE_SEARCH_FIXTURE)
+        let m4a_bytes: Vec<u8> = antra.download.synthetic_mp4("mp4a", 0u8, 355u64)
+        antra.upstream.UpstreamStubCtrl.respond(200u16, http.ClientHeaders.new(), m4a_bytes)
+        let recovered: http.Response = app_call(
+            .Get,
+            "/api/v1/track/download?url=${P64_APPLE_SONG_URL}&stream=true&format=source",
+            "X-Request-ID: p64-stream-fallback-ok\r\n",
+        )
+        assert recovered.status == 200u16
+        assert recovered.header("X-Antra-Source") == .Some("apple")
+        assert recovered.header("Content-Type") == .Some("audio/mp4")
+        assert recovered.header("Accept-Ranges") == .Some("bytes")
+        assert recovered.header("Content-Disposition") == .Some("attachment; filename=\"Bohemian Rhapsody.m4a\"")
+        assert antra.download.probe_audio(response_raw_bytes(recovered).view_of()) is .Some
+
+        // stream=true with only an expanded source configured falls back to run_pipeline.
+        std.sys.Env.Test.set("APPLE_MIRROR_URL", "")
+        std.sys.Env.Test.set("QOBUZ_MIRROR_URL", "")
+        std.sys.Env.Test.set("ANTRA_AMAZON_MIRROR_URL", "https://amazon.example")
+        stub_upstream_json(200u16, P64_METADATA_FIXTURE)
+        stub_upstream_json(200u16, "{\"track_id\":\"amz-1\",\"title\":\"Bohemian Rhapsody\",\"artist\":\"Queen\",\"duration\":355,\"quality\":\"LOSSLESS\",\"bitDepth\":16,\"sampleRate\":44100}")
+        antra.upstream.UpstreamStubCtrl.respond(200u16, http.ClientHeaders.new(), flac24)
+        let expanded: http.Response = app_call(
+            .Get,
+            "/api/v1/track/download?url=${P64_APPLE_SONG_URL}&stream=true&format=source",
+            "X-Request-ID: p64-expanded-fb\r\n",
+        )
+        assert expanded.status == 200u16
+        assert expanded.header("X-Antra-Source") == .Some("amazon")
+        assert expanded.header("Content-Type") == .Some("audio/flac")
+        assert antra.download.probe_audio(response_raw_bytes(expanded).view_of()) is .Some
+        std.sys.Env.Test.set("ANTRA_AMAZON_MIRROR_URL", "")
+
+        // All mirrors fail -> 502 upstream_error.
+        std.sys.Env.Test.set("APPLE_MIRROR_URL", "https://mirror.example")
+        stub_upstream_json(200u16, P64_METADATA_FIXTURE)
+        stub_upstream_json(404u16, "{}")
+        stub_upstream_json(404u16, "{}")
         stub_upstream_json(404u16, "{}")
         stub_upstream_json(404u16, "{}")
         let failed: http.Response = app_call(
@@ -2425,10 +2624,11 @@ test "download returns 503 for resolved non-relayable source format and 502 when
         )
         assert failed.status == 502u16
         assert_error_headers(failed, "p64-all-fail")
-        assert response_text(failed) == "{\"error\":{\"code\":\"upstream_error\",\"message\":\"no mirror source resolved the requested track\",\"details\":null},\"request_id\":\"p64-all-fail\"}"
-        assert antra.upstream.UpstreamStubCtrl.call_count() == 5u64
+        assert response_text(failed) == "{\"error\":{\"code\":\"upstream_error\",\"message\":\"no configured source resolved the requested track\",\"details\":null},\"request_id\":\"p64-all-fail\"}"
 
         stub_upstream_json(200u16, P64_METADATA_FIXTURE)
+        stub_upstream_json(200u16, P64_APPLE_SEARCH_FIXTURE)
+        stub_upstream_json(500u16, "mirror failed")
         stub_upstream_json(200u16, P64_APPLE_SEARCH_FIXTURE)
         stub_upstream_json(500u16, "mirror failed")
         let bad_stream: http.Response = app_call(
@@ -2439,8 +2639,87 @@ test "download returns 503 for resolved non-relayable source format and 502 when
         assert bad_stream.status == 502u16
         assert_error_headers(bad_stream, "p64-stream-500")
         assert response_text(bad_stream) == "{\"error\":{\"code\":\"upstream_error\",\"message\":\"upstream stream returned HTTP 500\",\"details\":null},\"request_id\":\"p64-stream-500\"}"
-        assert antra.upstream.UpstreamStubCtrl.call_count() == 8u64
     }
+}
+
+test "download stream=false supports Range 206, 416, and embeds resolved lyrics and metadata" {
+    provide { std.sys.Env.Test, std.sys.Clock.Fixed, std.sys.MemFs, std.sys.Process.Test, antra.upstream.StubUpstreamHttp, AntraApp } {
+        std.sys.Fs.make_dir_all("/tmp")?
+        std.sys.Env.Test.set("ANTRA_ENGINE_PATH", "/missing-engine")
+        std.sys.Env.Test.set("ANTRA_API_RATE_LIMIT", "500")
+        std.sys.Env.Test.set("ANTRA_API_UPSTREAM_HOSTS", "itunes.apple.com,lrclib.net,qobuz.example")
+        std.sys.Env.Test.set("APPLE_MIRROR_URL", "")
+        std.sys.Env.Test.set("QOBUZ_MIRROR_URL", "https://qobuz.example")
+        std.sys.Env.Test.set("TIDAL_MIRROR_URL", "")
+        std.sys.Env.Test.set("ANTRA_DOWNLOAD_RETRIES", "0")
+        let flac24: Vec<u8> = antra.download.synthetic_flac(96000u64, 24u64, 96000u64 * 355u64)
+
+        // Full stream=false with fetch_lyrics=true & enrich_album_data=true embeds metadata & lyrics.
+        stub_upstream_json(200u16, "{\"resultCount\":1,\"results\":[{\"wrapperType\":\"track\",\"kind\":\"song\",\"trackId\":6781024437,\"trackName\":\"Bohemian Rhapsody\",\"artistName\":\"Queen\",\"collectionName\":\"A Night At The Opera\",\"trackTimeMillis\":355155,\"trackNumber\":11,\"discNumber\":1,\"releaseDate\":\"1975-10-31T12:00:00Z\",\"primaryGenreName\":\"Rock\",\"isrc\":\"GBUM71029604\"}]}")
+        stub_upstream_json(200u16, "{\"plainLyrics\":\"Is this the real life\",\"syncedLyrics\":\"[00:01.00]Is this the real life\\n[00:05.00]Is this just fantasy\\n[00:10.00]Caught in a landslide\"}")
+        stub_upstream_json(200u16, P64_QOBUZ_ISRC_FIXTURE)
+        antra.upstream.UpstreamStubCtrl.respond(200u16, http.ClientHeaders.new(), flac24)
+        let full: http.Response = app_call(
+            .Get,
+            "/api/v1/track/download?url=${P64_APPLE_SONG_URL}&format=flac&fetch_lyrics=true&enrich_album_data=true",
+            "X-Request-ID: dl-tags-200\r\n",
+        )
+        assert full.status == 200u16
+        assert full.header("Accept-Ranges") == .Some("bytes")
+        assert full.header("X-Antra-Tagged") == .Some("true")
+        assert full.header("X-Antra-Lyrics") == .Some("found")
+        assert full.header("X-Antra-Enriched") == .Some("true")
+        let full_bytes: Vec<u8> = response_raw_bytes(full)
+        let full_text: str = std.text.from_utf8_lossy(full_bytes.view_of())
+        assert full_text.contains("Is this the real life")
+        assert full_text.contains("Caught in a landslide")
+        assert full_text.contains("GENRE=Rock")
+        assert full_text.contains("TRACKNUMBER=11")
+        assert full_text.contains("DATE=1975-10-31")
+
+        // Range: bytes=0-3 returns exact fLaC magic with 206.
+        stub_upstream_json(200u16, P64_METADATA_FIXTURE)
+        stub_upstream_json(200u16, P64_QOBUZ_ISRC_FIXTURE)
+        antra.upstream.UpstreamStubCtrl.respond(200u16, http.ClientHeaders.new(), flac24)
+        let partial: http.Response = app_call(
+            .Get,
+            "/api/v1/track/download?url=${P64_APPLE_SONG_URL}&format=flac",
+            "X-Request-ID: dl-range-206\r\nRange: bytes=0-3\r\n",
+        )
+        assert partial.status == 206u16
+        assert partial.header("Accept-Ranges") == .Some("bytes")
+        assert partial.header("Content-Length") == .Some("4")
+        assert (partial.header("Content-Range") ?? "").starts_with("bytes 0-3/")
+        assert response_bytes_text(partial)? == "fLaC"
+
+        // Unsatisfiable range returns 416.
+        stub_upstream_json(200u16, P64_METADATA_FIXTURE)
+        stub_upstream_json(200u16, P64_QOBUZ_ISRC_FIXTURE)
+        antra.upstream.UpstreamStubCtrl.respond(200u16, http.ClientHeaders.new(), flac24)
+        let oob: http.Response = app_call(
+            .Get,
+            "/api/v1/track/download?url=${P64_APPLE_SONG_URL}&format=flac",
+            "X-Request-ID: dl-range-416\r\nRange: bytes=999999-\r\n",
+        )
+        assert oob.status == 416u16
+        assert (oob.header("Content-Range") ?? "").starts_with("bytes */")
+    }
+}
+
+test "byte range and stream header sanitizers handle edge cases" {
+    assert safe_range_header("bytes=0-1=2") is .None
+    assert safe_range_header("bytes=0-9") == .Some("bytes=0-9")
+    assert parse_single_byte_range("bytes=-4", 10u64) is ByteRangeOutcome.Partial { start: 6u64, end: 9u64 }
+    assert parse_single_byte_range("bytes=4-", 10u64) is ByteRangeOutcome.Partial { start: 4u64, end: 9u64 }
+    assert parse_single_byte_range("bytes=0-1, 2-3", 10u64) is ByteRangeOutcome.Full
+    assert parse_single_byte_range("bytes=5-2", 10u64) is ByteRangeOutcome.Unsatisfiable
+    assert parse_single_byte_range("bytes=0-1=2", 10u64) is ByteRangeOutcome.Full
+    assert safe_header_value("bytes") == .Some("bytes")
+    assert safe_header_value("bad\r\nX-Evil: 1") is .None
+    assert safe_header_value("bad\x00value") is .None
+    assert safe_stream_content_type(.Some("audio/aac"), "audio/mp4") == "audio/aac"
+    assert safe_stream_content_type(.Some("text/html"), "audio/mp4") == "audio/mp4"
+    assert safe_stream_content_type(.Some("audio/mp4\r\nX-Evil: 1"), "audio/flac") == "audio/flac"
 }
 
 priv fn export_call(request_id: str, body: str) -> http.Response needs { http.App } {
@@ -3809,7 +4088,7 @@ test "metadata download and availability validate inputs and report market avail
         )
         assert no_mirror.status == 503u16
         assert_error_headers(no_mirror, "p44-dl-flac")
-        assert response_text(no_mirror) == "{\"error\":{\"code\":\"feature_unavailable\",\"message\":\"no streaming mirror is configured; set APPLE_MIRROR_URL, QOBUZ_MIRROR_URL, or TIDAL_MIRROR_URL and allowlist its host\",\"details\":null},\"request_id\":\"p44-dl-flac\"}"
+        assert response_text(no_mirror) == "{\"error\":{\"code\":\"feature_unavailable\",\"message\":\"no streaming mirror or download source is configured; set APPLE_MIRROR_URL, QOBUZ_MIRROR_URL, TIDAL_MIRROR_URL, or an expanded source URL and allowlist its host\",\"details\":null},\"request_id\":\"p44-dl-flac\"}"
 
         stub_upstream_json(200u16, "{\"resultCount\":2,\"results\":[{\"wrapperType\":\"collection\",\"collectionId\":1440818890,\"collectionName\":\"Opera\",\"artistName\":\"Queen\",\"copyright\":\"EMI\",\"upc\":\"123456\",\"trackCount\":1},{\"wrapperType\":\"track\",\"kind\":\"song\",\"trackId\":1}]}")
         stub_upstream_json(200u16, "{\"resultCount\":0,\"results\":[]}")

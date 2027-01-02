@@ -361,27 +361,103 @@ pub fn default_tag_options() -> TagOptions {
     }
 }
 
-pub fn tag_data_from_track(track: antra.catalog.TrackMetadata) -> TagData {
+priv fn init_tag_data(
+    title: str,
+    raw_artists: Vec<str>,
+    artist_string: str,
+    album: str,
+    isrc: Option<str>,
+    source: str,
+    url: str,
+) -> TagData {
     let data: TagData = empty_tag_data()
-    data.title = track.title.clone()
+    data.title = title.clone()
     let artists: Vec<str> = Vec.new()
-    for a in track.artists.clone() {
+    for a in raw_artists.clone() {
         let t: str = a.trim().clone()
         if t.len() > 0u64 {
             artists.push(t)
         }
     }
-    if artists.len() == 0u64 && track.artist_string.trim().len() > 0u64 {
-        artists.push(track.artist_string.trim().clone())
+    if artists.len() == 0u64 && artist_string.trim().len() > 0u64 {
+        artists.push(artist_string.trim().clone())
     }
     data.artists = artists
-    data.album = track.album.clone()
-    match track.isrc {
+    data.album = album.clone()
+    match isrc {
         .Some(v) => data.isrc = v.trim().clone(),
         .None => (),
     }
-    data.source = track.source.clone()
-    data.url = track.url.clone()
+    data.source = source.clone()
+    data.url = url.clone()
+    data
+}
+
+pub fn tag_data_from_track(track: antra.catalog.TrackMetadata) -> TagData {
+    init_tag_data(
+        track.title,
+        track.artists,
+        track.artist_string,
+        track.album,
+        track.isrc,
+        track.source,
+        track.url,
+    )
+}
+
+pub fn tag_data_from_metadata_track(track: antra.catalog.MetadataTrack, raw_url: str) -> TagData {
+    let data: TagData = init_tag_data(
+        track.title,
+        track.artists,
+        track.artist_string,
+        track.album,
+        track.isrc,
+        track.source,
+        raw_url,
+    )
+    match track.album_artist {
+        .Some(v) => data.album_artist = v.trim().clone(),
+        .None => (),
+    }
+    data.track_number = track.track_number
+    data.track_total = track.total_tracks
+    data.disc_number = track.disc_number
+    data.disc_total = track.total_discs
+    match track.release_date {
+        .Some(v) => data.date = v.trim().clone(),
+        .None => (),
+    }
+    let genre_joined: str = ""
+    for g in track.genres.clone() {
+        let t: str = g.trim().clone()
+        if t.len() > 0u64 {
+            if genre_joined.len() > 0u64 {
+                genre_joined.push(", ")
+            }
+            genre_joined.push(t)
+        }
+    }
+    data.genre = genre_joined
+    match track.composer {
+        .Some(v) => data.composer = v.trim().clone(),
+        .None => (),
+    }
+    match track.label {
+        .Some(v) => data.label = v.trim().clone(),
+        .None => (),
+    }
+    match track.barcode {
+        .Some(v) => data.barcode = v.trim().clone(),
+        .None => (),
+    }
+    match track.lyrics_plain {
+        .Some(v) => data.lyrics_plain = v.clone(),
+        .None => (),
+    }
+    match track.lyrics_synced {
+        .Some(v) => data.lyrics_synced = v.clone(),
+        .None => (),
+    }
     data
 }
 

@@ -1282,9 +1282,46 @@ pub fn run_pipeline(
     run_pipeline_with_state(settings, track, raw_format, now_s, requested_source, mut state)?
 }
 
+pub fn run_pipeline_with_tag_data(
+    settings: antra.config.Settings,
+    track: antra.catalog.TrackMetadata,
+    tag_data: antra.tagger.TagData,
+    raw_format: str,
+    now_s: u64,
+    requested_source: Option<str>,
+) -> DownloadOutcome needs { std.sys.Env, std.sys.Fs, std.sys.Process, antra.upstream.UpstreamHttp } fails { antra.errors.AppError } {
+    let state: antra.resolver.ResolverState = antra.resolver.new_state()
+    run_pipeline_inner(settings, track, tag_data, raw_format, now_s, requested_source, mut state)?
+}
+
+pub fn run_pipeline_with_tag_data_and_state(
+    settings: antra.config.Settings,
+    track: antra.catalog.TrackMetadata,
+    tag_data: antra.tagger.TagData,
+    raw_format: str,
+    now_s: u64,
+    requested_source: Option<str>,
+    mut state: antra.resolver.ResolverState,
+) -> DownloadOutcome needs { std.sys.Env, std.sys.Fs, std.sys.Process, antra.upstream.UpstreamHttp } fails { antra.errors.AppError } {
+    run_pipeline_inner(settings, track, tag_data, raw_format, now_s, requested_source, mut state)?
+}
+
 pub fn run_pipeline_with_state(
     settings: antra.config.Settings,
     track: antra.catalog.TrackMetadata,
+    raw_format: str,
+    now_s: u64,
+    requested_source: Option<str>,
+    mut state: antra.resolver.ResolverState,
+) -> DownloadOutcome needs { std.sys.Env, std.sys.Fs, std.sys.Process, antra.upstream.UpstreamHttp } fails { antra.errors.AppError } {
+    let tag_data: antra.tagger.TagData = antra.tagger.tag_data_from_track(track)
+    run_pipeline_inner(settings, track, tag_data, raw_format, now_s, requested_source, mut state)?
+}
+
+priv fn run_pipeline_inner(
+    settings: antra.config.Settings,
+    track: antra.catalog.TrackMetadata,
+    tag_data: antra.tagger.TagData,
     raw_format: str,
     now_s: u64,
     requested_source: Option<str>,
@@ -1443,7 +1480,9 @@ pub fn run_pipeline_with_state(
                 continue
             },
         }
-        let (tagged_bytes, tag_res): (Vec<u8>, antra.tagger.TagResult) = apply_track_tags(move final_bytes, final_info, track)
+        let tag_opts: antra.tagger.TagOptions = antra.tagger.default_tag_options()
+        let (tagged_bytes, tag_res): (Vec<u8>, antra.tagger.TagResult) =
+            antra.tagger.apply_tags_to_bytes(move final_bytes, final_info.container, tag_data.clone(), tag_opts, "")
         let tagged: bool = tag_res.tagged
         let tag_failures: Vec<str> = tag_res.failures
         let title: str = if track.title.trim().len() > 0u64 {
@@ -1453,7 +1492,7 @@ pub fn run_pipeline_with_state(
         }
         let filename: str = antra.resolver.safe_stream_filename(
             title, extension_for_container(final_info.container))
-        let td_org: antra.tagger.TagData = antra.tagger.tag_data_from_track(track)
+        let td_org: antra.tagger.TagData = tag_data.clone()
         let library_path: str = if settings.library_organize {
             let is_album: bool = track.album.trim().len() > 0u64
             let (saved_path, saved_name): (str, str) = save_organized_to_library(
@@ -1475,7 +1514,7 @@ pub fn run_pipeline_with_state(
                     settings.sidecars.clone(),
                     if settings.max_artwork_bytes > 0i64 { settings.max_artwork_bytes.to_u64() } else { antra.tagger.MAX_COVER_BYTES },
                 )
-                let td: antra.tagger.TagData = antra.tagger.tag_data_from_track(track)
+                let td: antra.tagger.TagData = tag_data.clone()
                 let sc_res: antra.tagger.SidecarResult = antra.tagger.write_sidecars(
                     lib_root, library_path, td, antra.tagger.default_tag_options(), sc_opts, final_info.duration_ms)?
                 sidecars = sc_res.written
@@ -1492,8 +1531,8 @@ pub fn run_pipeline_with_state(
                         source: adapter.name.clone(),
                         format: spec.want.clone(),
                         container: final_info.container.clone(),
-                        isrc: (track.isrc ?? "").clone(),
-                        date: "",
+                        isrc: tag_data.isrc.clone(),
+                        date: tag_data.date.clone(),
                         library_root: lib_root,
                     }
                     let hres: antra.tagger.HookResult = antra.tagger.run_post_download_hook(cfg, hctx)
