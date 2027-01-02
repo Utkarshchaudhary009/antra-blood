@@ -2180,7 +2180,7 @@ priv fn test_settings() -> antra.config.Settings {
         spotify_market: "US",
         spotify_sp_dc: "",
         odesli_api_key: "",
-        musicbrainz_user_agent: "Antra/0.1.0 (+https://github.com/Utkarshchaudhary009/antra-blood)",
+        musicbrainz_user_agent: "Antra/0.1.1 (+https://github.com/Utkarshchaudhary009/antra-blood)",
         metadata_max_pages: 20i64,
         metadata_max_tracks: 2000i64,
         isrc_cache_max_entries: 1024i64,
@@ -2744,7 +2744,7 @@ priv const MAX_DURATION_SECONDS_SAFE: i64 = 86_400i64
 priv const MAX_MB_TRACK_COUNT_SUM: i64 = 1_000_000i64
 priv const MAX_SP_DC_BYTES: u64 = 2048u64
 priv const MAX_APPLE_PLAYLIST_HTML_BYTES: u64 = 4_194_304u64
-priv const DEFAULT_MUSICBRAINZ_UA: str = "Antra/0.1.0 (+https://github.com/Utkarshchaudhary009/antra-blood)"
+priv const DEFAULT_MUSICBRAINZ_UA: str = "Antra/0.1.1 (+https://github.com/Utkarshchaudhary009/antra-blood)"
 
 pub fn normalize_isrc(raw: str) -> Option<str> {
     let out: str = ""

@@ -4,6 +4,18 @@ All notable changes to `antra-blood` are documented here.
 
 ## Unreleased
 
+## 0.1.1 (2027-01-02)
+
+### Changed
+- Decoupled `/health`, `/api/v1/system/health`, and `/api/v1/system/status` from the legacy `ANTRA_ENGINE_PATH` directory check so Blood-native features report `status: "ok"` and `available: true` out of the box while keeping `engine_path` and truthful `engine_found`. (#100)
+- Added `.wav` to `is_supported_audio()` and the lossless `quality_rank()` tier (`3i32`), extracted `is_taggable_audio_ext()` so taggable formats (e.g. `.flac`) beat untaggable `.wav` on `quality_rank` ties in song and album dedupe, and documented exact JSON request shapes for `playlists/import`, `files/inspect`, and `files/lyrics`. (#99)
+- Aligned reported version across `package.blood`, `antra version`, `/`, `/health`, `lyrics.USER_AGENT`, MusicBrainz default user-agent, `tagger.PROVENANCE_VALUE`, docs, and issue templates to `0.1.1`.
+- Trimmed two non-blocking lint advice items (`app.blood` and `@derive(Copy)` on `ChildPollState` in `tunnel.blood`). (#98)
+
+### Fixed
+- Added `--help`/`-h` handling for `antra serve` and `antra tunnel`, printed `antra: listening on http://127.0.0.1:<port>` to stderr on bind, distinguished unset vs non-HTTPS `API_BASE`, allowed relative leading `./` in `download -o` while rejecting interior `.`/`..` and `/./`, listed valid download formats and `ANTRA_API_UPSTREAM_HOSTS` in error messages, and added `[--json]` to top-level usage. (#97)
+- Emitted a stderr warning when CLI `search --source spotify` falls back to `apple` (keeping stdout clean) and populated single-track `metadata` table `url` from `resp.url`. (#98)
+
 ## 0.1.0 (2027-01-02)
 
 ### Added

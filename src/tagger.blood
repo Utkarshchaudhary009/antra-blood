@@ -8,7 +8,7 @@ pub const MAX_FLAC_BLOCK_LEN: u64 = 16_777_215u64
 pub const MAX_FLAC_BLOCKS: u64 = 1024u64
 pub const MAX_ID3_SYNCSAFE: u64 = 268_435_455u64
 pub const MAX_MP4_DEPTH: u64 = 12u64
-pub const PROVENANCE_VALUE: str = "antra-blood/0.1.0"
+pub const PROVENANCE_VALUE: str = "antra-blood/0.1.1"
 pub const STASH_DIR_NAME: str = ".antra-stash"
 pub const MAX_STASH_ENTRIES: u64 = 16u64
 pub const MAX_STASH_ENTRIES_CAP: u64 = 256u64
@@ -3851,7 +3851,7 @@ test "flac tag writer emits all vorbis comments picture and provenance and retag
     assert bytes_contain(view, "ISWC=T-000.000.001-0")
     assert bytes_contain(view, "LYRICS=Line one\nLine two")
     assert bytes_contain(view, "SYNCEDLYRICS=[00:01.25]Line one\n[00:05.50]Line two")
-    assert bytes_contain(view, "ANTRA_PROVENANCE=antra-blood/0.1.0")
+    assert bytes_contain(view, "ANTRA_PROVENANCE=antra-blood/0.1.1")
     assert bytes_contain(view, "image/jpeg")
 
     // Retag with updated title and confirm old VORBIS_COMMENT and PICTURE blocks are replaced (no doubling).
