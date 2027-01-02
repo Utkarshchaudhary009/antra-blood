@@ -1,7 +1,26 @@
 namespace antra.main
 
 pub fn usage() -> str {
-    "antra ${antra.config.VERSION}\n\nusage:\n  antra serve [--port N]\n  antra tunnel\n  antra search [--source apple|spotify] [--kind song|album|artist] [--limit N] [--format table|json] <query>\n  antra metadata [--format table|json] <url>\n  antra download [--source SOURCE] [--format FORMAT] [-o PATH] [--json] <url>\n  antra version\n  antra help\n"
+    "antra ${antra.config.VERSION}\n\nusage:\n  antra serve [--port N]\n  antra tunnel\n  antra search [--source apple|spotify] [--kind song|album|artist] [--limit N] [--format table|json] [--json] <query>\n  antra metadata [--format table|json] [--json] <url>\n  antra download [--source SOURCE] [--format FORMAT] [-o PATH] [--json] <url>  (see 'antra download --help')\n  antra version\n  antra help\n"
+}
+
+fn serve_usage() -> str {
+    "usage: antra serve [--port N]"
+}
+
+fn tunnel_usage() -> str {
+    "usage: antra tunnel\n\nrequired env:\n  API_BASE             https://... API base URL\n  TUNNEL_SLOT          tunnel slot name\n  TUNNEL_UPDATE_TOKEN  token used to publish tunnel URL"
+}
+
+priv fn has_help_flag(args: Vec<str>) -> bool {
+    let i: u64 = 1u64
+    while i < args.len() {
+        let arg: str = args[i]
+        if arg == "--" { return false }
+        if arg == "--help" || arg == "-h" { return true }
+        i += 1u64
+    }
+    false
 }
 
 fn search_usage() -> str {
@@ -411,7 +430,7 @@ priv fn parse_download_args(args: Vec<str>) -> Result<DownloadOptions, str> {
                     return Result.Err { error: "--format requires a non-empty value" }
                 }
                 if !antra.download.is_supported_format(value) {
-                    return Result.Err { error: "format is not supported" }
+                    return Result.Err { error: "format is not supported (expected source, flac, lossless, lossless-16, lossless-24, alac, alac-16, alac-24, m4a, aac, or mp3)" }
                 }
                 opts.format = std.text.ascii_lower_str(value)
                 i += 2u64
@@ -565,6 +584,11 @@ priv fn validate_output_path(raw: str) -> Result<str, str> needs { std.sys.Fs } 
     }
     let start: u64 = if value.starts_with("/") { 1u64 } else { 0u64 }
     let rest: str = value[start..value.len()].clone()
+    if start == 0u64 {
+        while rest.starts_with("./") && rest.len() > 2u64 {
+            rest = rest[2u64..rest.len()].clone()
+        }
+    }
     for segment in rest.split("/") {
         if segment.len() == 0u64 {
             return Result.Err { error: "output path contains an empty segment" }
@@ -883,7 +907,7 @@ priv fn download_command(args: Vec<str>) -> u8 needs { std.sys.Env, std.sys.Stdi
         .Some(source) => {
             if antra.resolver.mirror_base(settings, source).len() == 0u64 {
                 return cli_error(
-                    "source '${source}' is not configured; set ${mirror_env_name(source)} and allowlist its host",
+                    "source '${source}' is not configured; set ${mirror_env_name(source)} and allowlist its host in ANTRA_API_UPSTREAM_HOSTS",
                     1u8,
                 )
             }
@@ -891,7 +915,7 @@ priv fn download_command(args: Vec<str>) -> u8 needs { std.sys.Env, std.sys.Stdi
         .None => {
             if antra.resolver.configured_adapters(settings).len() == 0u64 {
                 return cli_error(
-                    "no download source is configured; set APPLE_MIRROR_URL, QOBUZ_MIRROR_URL, TIDAL_MIRROR_URL, or an expanded source URL and allowlist its host",
+                    "no download source is configured; set APPLE_MIRROR_URL, QOBUZ_MIRROR_URL, TIDAL_MIRROR_URL, or an expanded source URL and allowlist its host in ANTRA_API_UPSTREAM_HOSTS",
                     1u8,
                 )
             }
@@ -975,6 +999,7 @@ pub fn serve_port(port: u16) -> u8 needs { std.sys.Env, std.sys.Stdio, std.sys.N
         }
     }
     defer { std.sys.Signals.close(move signals) ?? () }
+    std.sys.Stdio.eprintln("antra: listening on http://127.0.0.1:${port}")
     let settings: antra.config.Settings = antra.config.load()
     let upstream_cfg: antra.upstream.UpstreamConfig = antra.download.download_upstream_config(settings)
     provide { tls.Unaudited, http.DnsLookup, http.ClientFetch(http.ClientFetchConfig.default()) } {
@@ -1002,12 +1027,22 @@ pub fn serve_port(port: u16) -> u8 needs { std.sys.Env, std.sys.Stdio, std.sys.N
 }
 
 pub fn serve_command(args: Vec<str>) -> u8 needs { std.sys.Env, std.sys.Stdio, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Signals, std.sys.Fs, std.sys.Process, std.sys.Random, std.sys.Dns, std.sys.TlsRoots } {
+    if has_help_flag(args) {
+        return write_stdout("${serve_usage()}\n", 0u8, 1u8)
+    }
     if missing_port_value(args) {
         std.sys.Stdio.eprintln("antra: --port requires a value")
         std.sys.Stdio.eprintln(usage())
         return 2u8
     }
     serve_port(resolve_port(args))
+}
+
+priv fn tunnel_command_with_args(args: Vec<str>) -> u8 needs { std.sys.Env, std.sys.Stdio, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.Dns, std.sys.TlsRoots, std.sys.Fs, std.sys.Process } {
+    if has_help_flag(args) {
+        return write_stdout("${tunnel_usage()}\n", 0u8, 1u8)
+    }
+    tunnel_command()
 }
 
 pub fn tunnel_command() -> u8 needs { std.sys.Env, std.sys.Stdio, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.Dns, std.sys.TlsRoots, std.sys.Fs, std.sys.Process } {
@@ -1026,7 +1061,7 @@ pub fn tunnel_command() -> u8 needs { std.sys.Env, std.sys.Stdio, std.sys.Net, s
 pub fn main() -> u8 needs { std.sys.Host } {
     let args: Vec<str> = std.os.args()
     if args.len() > 0u64 && args[0u64] == "serve" { return serve_command(args) }
-    if args.len() > 0u64 && args[0u64] == "tunnel" { return tunnel_command() }
+    if args.len() > 0u64 && args[0u64] == "tunnel" { return tunnel_command_with_args(args) }
     if args.len() > 0u64 && (args[0u64] == "search" || args[0u64] == "metadata" || args[0u64] == "download") {
         return cli_live_command(args)
     }
@@ -1213,7 +1248,7 @@ test "cli usage errors exit two without upstream calls" {
         bad_format.push("https://music.apple.com/us/song/test/1")
         std.sys.Stdio.CaptureControl.clear_stderr()
         assert cli_command(bad_format) == 2u8
-        assert std.sys.Stdio.CaptureControl.stderr_text()?.starts_with("antra: format is not supported\n")
+        assert std.sys.Stdio.CaptureControl.stderr_text()?.starts_with("antra: format is not supported (expected ")
         assert antra.upstream.UpstreamStubCtrl.call_count() == 0u64
     }
 }
@@ -1274,7 +1309,7 @@ test "cli download writes atomically with safe headers and rejects unsafe output
         std.sys.Fs.make_dir_all("/downloads")?
         std.sys.Fs.write("/downloads/existing.m4a", b"KEEP")?
 
-        for bad in ["../escape.m4a", "sub/../escape.m4a", "./out.m4a", "/downloads/", "bad\\path.m4a", "/downloads/existing.m4a"] {
+        for bad in ["../escape.m4a", "sub/../escape.m4a", "sub/./out.m4a", "./../escape.m4a", "/./out.m4a", "/downloads/", "bad\\path.m4a", "/downloads/existing.m4a"] {
             let args: Vec<str> = Vec.new()
             args.push("download")
             args.push("--source")
@@ -1371,6 +1406,8 @@ test "cli download writes atomically with safe headers and rejects unsafe output
         assert std.sys.Fs.read_text("/downloads/direct.m4a")? == "DIRECT"
         let missing_parent: Result<(), str> = write_new_file_exclusive("/missing-parent/out.m4a", b"DATA")
         assert missing_parent is .Err { error: "parent directory missing" }
+        let dot_relative: Result<str, str> = validate_output_path("./out.m4a")
+        assert dot_relative is .Ok
     }
 }
 
@@ -1388,7 +1425,7 @@ test "cli download unconfigured mirrors and non-relayable formats exit one witho
         std.sys.Stdio.CaptureControl.clear_stdout()
         std.sys.Stdio.CaptureControl.clear_stderr()
         assert cli_command(qobuz_args) == 1u8
-        assert std.sys.Stdio.CaptureControl.stderr_text()? == "antra: source 'qobuz_mirror' is not configured; set QOBUZ_MIRROR_URL and allowlist its host\n"
+        assert std.sys.Stdio.CaptureControl.stderr_text()? == "antra: source 'qobuz_mirror' is not configured; set QOBUZ_MIRROR_URL and allowlist its host in ANTRA_API_UPSTREAM_HOSTS\n"
         assert std.sys.Stdio.CaptureControl.stdout_text()? == ""
 
         let default_args: Vec<str> = Vec.new()
@@ -1396,7 +1433,7 @@ test "cli download unconfigured mirrors and non-relayable formats exit one witho
         default_args.push(P65_APPLE_URL.clone())
         std.sys.Stdio.CaptureControl.clear_stderr()
         assert cli_command(default_args) == 1u8
-        assert std.sys.Stdio.CaptureControl.stderr_text()? == "antra: no download source is configured; set APPLE_MIRROR_URL, QOBUZ_MIRROR_URL, TIDAL_MIRROR_URL, or an expanded source URL and allowlist its host\n"
+        assert std.sys.Stdio.CaptureControl.stderr_text()? == "antra: no download source is configured; set APPLE_MIRROR_URL, QOBUZ_MIRROR_URL, TIDAL_MIRROR_URL, or an expanded source URL and allowlist its host in ANTRA_API_UPSTREAM_HOSTS\n"
 
         std.sys.Fs.make_dir_all("/tmp")?
         std.sys.Env.Test.set("APPLE_MIRROR_URL", "https://mirror.example")
@@ -1495,7 +1532,13 @@ test "tunnel missing required env exits two with actionable message" {
             std.sys.Stdio.CaptureControl.clear_stderr()
             assert tunnel_command() == 2u8
             let base_err: str = std.sys.Stdio.CaptureControl.stderr_text()?
-            assert base_err.contains("API_BASE")
+            assert base_err.contains("missing required env: API_BASE")
+
+            std.sys.Env.Test.set("API_BASE", "http://insecure.example.test")
+            std.sys.Stdio.CaptureControl.clear_stderr()
+            assert tunnel_command() == 2u8
+            let scheme_err: str = std.sys.Stdio.CaptureControl.stderr_text()?
+            assert scheme_err.contains("API_BASE must start with https://")
 
             std.sys.Env.Test.set("API_BASE", "https://api.example.test")
             std.sys.Env.Test.set("TUNNEL_SLOT", "primary")
@@ -1504,6 +1547,30 @@ test "tunnel missing required env exits two with actionable message" {
             let err: str = std.sys.Stdio.CaptureControl.stderr_text()?
             assert err.contains("TUNNEL_UPDATE_TOKEN")
             assert err.contains("missing required env")
+        }
+    }
+}
+
+test "serve and tunnel --help print usage and exit zero" {
+    provide {
+        std.sys.Env.Test, std.sys.Stdio.Capture, std.sys.Net.Live, std.sys.Poll.Live,
+        std.sys.Clock.Live, std.sys.Signals.Test, std.sys.MemFs, std.sys.Tty.Live,
+        std.sys.Random.Live, std.sys.Dns.Live, std.sys.TlsRoots.Empty, std.sys.Process.Test,
+    } {
+        for flag in ["--help", "-h"] {
+            let sargs: Vec<str> = Vec.new()
+            sargs.push("serve")
+            sargs.push(flag.clone())
+            std.sys.Stdio.CaptureControl.clear_stdout()
+            assert serve_command(sargs) == 0u8
+            assert std.sys.Stdio.CaptureControl.stdout_text()? == "${serve_usage()}\n"
+
+            let targs: Vec<str> = Vec.new()
+            targs.push("tunnel")
+            targs.push(flag.clone())
+            std.sys.Stdio.CaptureControl.clear_stdout()
+            assert tunnel_command_with_args(targs) == 0u8
+            assert std.sys.Stdio.CaptureControl.stdout_text()? == "${tunnel_usage()}\n"
         }
     }
 }

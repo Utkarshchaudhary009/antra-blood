@@ -147,7 +147,7 @@ test "live binary smoke covers system routes, 404, and 429 with exact assertions
             }
             assert finished.status is .Code { code: 0u8 }
             assert finished.stdout == ""
-            assert finished.stderr == ""
+            assert finished.stderr == "antra: listening on http://127.0.0.1:${port}\n"
             assert !finished.stderr.contains("SENTINEL")
             assert !finished.stdout.contains("SENTINEL")
         }
