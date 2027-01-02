@@ -60,7 +60,7 @@ Service settings (`src/config.blood`). Secrets are shown by name only and are ne
 | `OLLAMA_BASE_URL` | `http://127.0.0.1:11434/v1` |
 | `OLLAMA_MODEL` | empty (must be set explicitly when using Ollama) |
 | `OLLAMA_TIMEOUT` | `120` (positive only) |
-| `ANTRA_API_ARTWORK_HOSTS` | `mzstatic.com,scdn.co,spotifycdn.com,dzcdn.net,deezer.com,qobuz.com,tidal.com,amazon.com,media-amazon.com` |
+| `ANTRA_API_ARTWORK_HOSTS` | `mzstatic.com,scdn.co,spotifycdn.com,dzcdn.net,deezer.com,qobuz.com,tidal.com,amazon.com,media-amazon.com,i.ytimg.com` |
 | `ANTRA_JOBS_DIR` | unset (in-memory job history; keep 200, 4 workers) |
 | `ANTRA_ANALYZER_SPECTROGRAM_WIDTH` | `640` (positive only; clamped to `64..2048`) |
 | `ANTRA_ANALYZER_SPECTROGRAM_HEIGHT` | `240` (positive only; clamped to `64..1024`) |

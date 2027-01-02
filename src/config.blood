@@ -239,6 +239,7 @@ priv fn default_artwork_hosts() -> Vec<str> {
     out.push("tidal.com")
     out.push("amazon.com")
     out.push("media-amazon.com")
+    out.push("i.ytimg.com")
     out
 }
 
@@ -394,7 +395,7 @@ test "defaults match the reference contract" {
         assert s.ollama_api_key.len() == 0u64
         assert s.ollama_model.len() == 0u64
         assert s.ollama_timeout_seconds == 120i64
-        assert s.artwork_hosts.len() == 9u64
+        assert s.artwork_hosts.len() == 10u64
         assert s.artwork_hosts[0u64] == "mzstatic.com"
         assert s.artwork_hosts[1u64] == "scdn.co"
         assert s.artwork_hosts[2u64] == "spotifycdn.com"
@@ -404,6 +405,7 @@ test "defaults match the reference contract" {
         assert s.artwork_hosts[6u64] == "tidal.com"
         assert s.artwork_hosts[7u64] == "amazon.com"
         assert s.artwork_hosts[8u64] == "media-amazon.com"
+        assert s.artwork_hosts[9u64] == "i.ytimg.com"
         assert s.spotify_client_id.len() == 0u64
         assert s.spotify_client_secret.len() == 0u64
         assert s.spotify_market == "US"
@@ -427,7 +429,7 @@ test "empty and whitespace env parsing follows the reference" {
         assert s.ollama_model.len() == 0u64
         assert s.artwork_hosts.len() == 0u64
         std.sys.Env.Test.set("ANTRA_API_ARTWORK_HOSTS", "")
-        assert load().artwork_hosts.len() == 9u64
+        assert load().artwork_hosts.len() == 10u64
     }
 }
 
