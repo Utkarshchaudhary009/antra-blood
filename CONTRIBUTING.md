@@ -17,8 +17,12 @@ Thank you for contributing. Keep changes focused, minimal, and verified locally.
 Install the pinned Blood toolchain (`0.0.30`, matching CI and `package.lock`):
 
 ```sh
-curl -fsSLO https://raw.githubusercontent.com/anomalyco/blood/v0.0.30/tools/install/install.sh
-sh install.sh --version 0.0.30
+curl -fsSL --retry 3 --max-time 120 \
+  https://raw.githubusercontent.com/anomalyco/blood/v0.0.30/tools/install/install.sh \
+  -o /tmp/blood-install.sh &&
+echo "aa370ee4ec5204e7c76273840e27af55ca55a72f8171f29de323aae0ad6a2a6e  /tmp/blood-install.sh" | sha256sum -c - &&
+sh /tmp/blood-install.sh --version 0.0.30 &&
+rm -f /tmp/blood-install.sh &&
 export PATH="$HOME/.blood/bin:$PATH"
 ```
 
