@@ -4762,7 +4762,7 @@ test "opt-in live Apple iTunes search smoke is skipped unless ANTRA_LIVE_SMOKE=1
             std.sys.Env.Test.set("ANTRA_API_UPSTREAM_HOSTS", "itunes.apple.com")
             let settings: antra.config.Settings = antra.config.load()
             let upstream_cfg: antra.upstream.UpstreamConfig = antra.upstream.UpstreamConfig.from_settings(settings)
-            provide { http.DnsLookup, http.ClientFetch(http.ClientFetchConfig.default()) } {
+            provide { tls.Unaudited, http.DnsLookup, http.ClientFetch(http.ClientFetchConfig.default()) } {
                 provide { antra.upstream.PublicHostLookup } {
                     provide { antra.upstream.LiveUpstreamHttp(upstream_cfg) } {
                         provide { AntraApp } {
@@ -4856,7 +4856,7 @@ test "opt-in live configured-mirror download smoke is skipped unless ANTRA_LIVE_
             return
         }
         let upstream_cfg: antra.upstream.UpstreamConfig = antra.download.download_upstream_config(settings)
-        provide { http.DnsLookup, http.ClientFetch(http.ClientFetchConfig.default()) } {
+        provide { tls.Unaudited, http.DnsLookup, http.ClientFetch(http.ClientFetchConfig.default()) } {
             provide { antra.upstream.PublicHostLookup } {
                 provide { antra.upstream.LiveUpstreamHttp(upstream_cfg) } {
                     provide { AntraApp } {
